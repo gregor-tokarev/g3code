@@ -1,0 +1,192 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag matching Cargo.toml
+        required: true
+        type: string
+      dry_run:
+        description: Package this commit ad hoc without signing credentials or publication
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.dry_run && github.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          persist-credentials: false
+      - id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Expected tag v$version to match Cargo.toml"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      BUILD_VERSION: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Import Developer ID Application certificate
+        if: ${{ !inputs.dry_run }}
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -eu
+          for key in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::Missing release secret $key"
+              exit 1
+            fi
+          done
+          [[ "$APPLE_TEAM_ID" == P2M3JQ4DR5 ]] || { echo "::error::Incorrect signing team"; exit 1; }
+          cert="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$cert"' EXIT
+          chain="$RUNNER_TEMP/g3code.keychain-db"
+          pass=$(openssl rand -hex 24)
+          printf %s "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert"
+          security create-keychain -p "$pass" "$chain"
+          security set-keychain-settings -lut 21600 "$chain"
+          security unlock-keychain -p "$pass" "$chain"
+          security import "$cert" -k "$chain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$chain" >/dev/null
+          security list-keychains -d user -s "$chain"
+          identity=$(security find-identity -v -p codesigning "$chain" |
+            awk '/Developer ID Application:.*\(P2M3JQ4DR5\)/ {print $2; exit}')
+          [[ -n "$identity" ]] || { echo "::error::Developer ID Application identity missing"; exit 1; }
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - run: ./scripts/build-macos.sh
+      - name: Package ad-hoc build
+        if: inputs.dry_run
+        run: ./scripts/package-macos.sh
+      - name: Notarize, staple and assess the app and disk image
+        if: ${{ !inputs.dry_run }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          : "${SIGN_IDENTITY:?Missing signing identity}"
+          ./scripts/package-macos.sh
+      - name: Remove temporary keychain
+        if: ${{ always() && !inputs.dry_run }}
+        run: security delete-keychain "$RUNNER_TEMP/g3code.keychain-db" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-macos
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.app.zip
+            dist/*.tar.gz
+            dist/g3code-update-macos-arm64.json
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Install build and packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            cmake clang pkg-config dpkg-dev rpm file patchelf libfontconfig-dev libfreetype-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
+            libvulkan1 librsvg2-bin desktop-file-utils
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - run: ./scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-linux
+          if-no-files-found: error
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/g3code-update-*.json
+
+  publish:
+    needs: [prepare, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Compute release checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            flags=()
+            if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$TAG" dist/* --verify-tag --generate-notes "${flags[@]}"
+          fi

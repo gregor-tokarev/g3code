@@ -31,6 +31,7 @@ mod workflows;
 mod workspace;
 mod worktree_cleanup;
 pub use protocol::*;
+pub use reqwest as http_client;
 pub use workspace::compare_file_names;
 
 use anyhow::{Context, Result, ensure};

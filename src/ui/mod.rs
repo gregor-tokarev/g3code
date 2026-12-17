@@ -8,6 +8,8 @@ mod github_prompt;
 mod host_pressure;
 mod inbox;
 mod linked;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_links;
 mod locale;
 mod math;
 mod menus;
@@ -20,6 +22,7 @@ mod source;
 mod terminal;
 mod textarea;
 mod thread_search;
+mod updates;
 mod window_state;
 mod workflows;
 
@@ -42,6 +45,7 @@ use std::{
     path::PathBuf,
 };
 use terminal::Console;
+use updates::Updates;
 
 fn canonicalize_startup_path(
     remote: bool,
@@ -87,9 +91,10 @@ fn init_app(cx: &mut App) {
 
 pub fn launch(client: Client, path: Option<PathBuf>) -> anyhow::Result<()> {
     let path = canonicalize_startup_path(client.remote, path)?;
-    kit::application().with_assets(ChromeAssets).run(move |cx| {
+    let (app, links) = application();
+    app.run(move |cx| {
         init_app(cx);
-        open_workspace(client, path, cx).detach_and_log_err(cx);
+        open_workspace(client, path, links, cx).detach_and_log_err(cx);
     });
     Ok(())
 }
@@ -102,7 +107,8 @@ pub fn launch_pending(
     let startup_error: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let err_slot = startup_error.clone();
-    kit::application().with_assets(ChromeAssets).run(move |cx| {
+    let (app, links) = application();
+    app.run(move |cx| {
         init_app(cx);
         let client = match pending.wait() {
             Ok(client) => client,
@@ -112,7 +118,7 @@ pub fn launch_pending(
                 return;
             }
         };
-        open_workspace(client, path, cx).detach_and_log_err(cx);
+        open_workspace(client, path, links, cx).detach_and_log_err(cx);
     });
     if let Some(err) = startup_error.lock().unwrap().take() {
         return Err(err);
@@ -120,11 +126,40 @@ pub fn launch_pending(
     Ok(())
 }
 
+// Launch Services can deliver a URL before the first window exists.
+struct ThreadLinks {
+    rx: async_channel::Receiver<Id>,
+    #[cfg(target_os = "linux")]
+    tx: async_channel::Sender<Id>,
+}
+
+fn application() -> (Application, ThreadLinks) {
+    let app = kit::application().with_assets(ChromeAssets);
+    let (tx, rx) = async_channel::unbounded();
+    let links = ThreadLinks {
+        rx,
+        #[cfg(target_os = "linux")]
+        tx: tx.clone(),
+    };
+    app.on_open_urls(move |urls| {
+        for id in urls.iter().filter_map(|url| composer::thread::link_id(url)) {
+            let _ = tx.try_send(id);
+        }
+    });
+    (app, links)
+}
+
 fn open_workspace(
     client: Client,
     path: Option<PathBuf>,
+    links: ThreadLinks,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<settings::Desktop>)>> {
+    let base = client.recovery_dir.parent().unwrap().to_path_buf();
+    #[cfg(target_os = "linux")]
+    if let Err(e) = linux_links::listen(&base, links.tx) {
+        eprintln!("Cannot receive thread links from other processes: {e}");
+    }
     let placement = window_state::Placement::load(&client, cx);
     let options = WindowOptions {
         window_bounds: Some(placement.initial_bounds()),
@@ -140,14 +175,32 @@ fn open_workspace(
     };
     let task = kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
+            Updates::start(base, cx);
             placement.observe(window, cx);
             settings::Desktop::new(client, path, window, cx)
         })
     });
     cx.spawn(async move |cx| {
         let res = task.await;
-        if res.is_ok() {
-            let _ = cx.update(|cx| cx.activate(true));
+        if let Ok((handle, _)) = &res {
+            crate::updater::confirm_startup();
+            let handle = *handle;
+            cx.update(|cx| {
+                cx.activate(true);
+                cx.spawn(async move |cx| {
+                    while let Ok(id) = links.rx.recv().await {
+                        if handle
+                            .update(cx, |_, window, cx| {
+                                settings::Desktop::open_link(id, window, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            });
         }
         res
     })
@@ -307,6 +360,7 @@ struct Document {
 }
 
 struct PendingClose {
+    restart: bool,
     serial: u64,
     confirmed_running: bool,
     generation: u64,
@@ -1539,9 +1593,13 @@ impl Workspace {
                     Some(crate::client::Endpoint::Direct(_))
                 ) && snapshot.threads.iter().any(|thread| thread.running);
                 if !pending.confirmed_running && (started || self.desktop_running_agents(cx)) {
-                    self.show_menu(Menu::ConfirmQuit, window, cx);
+                    self.show_menu(
+                        Menu::ConfirmQuit { restart: pending.restart },
+                        window,
+                        cx,
+                    );
                 } else if self.desktop_ready_to_close(window, cx) {
-                    window.remove_window();
+                    self.finish_quit(true, pending.restart, window, cx);
                 }
                 return true;
             }

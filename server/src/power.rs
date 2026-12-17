@@ -48,11 +48,9 @@ pub async fn read_power() -> Power {
 #[cfg(not(target_os = "macos"))]
 async fn read_power_uncached() -> Power {
     let session = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".into());
+    let session_args = ["show-session", &session, "-p", "LockedHint", "--value"];
     let (locked_out, low_out, battery) = tokio::join!(
-        read_status(
-            "/usr/bin/loginctl",
-            &["show-session", &session, "-p", "LockedHint", "--value"],
-        ),
+        read_status("/usr/bin/loginctl", &session_args),
         read_status("/usr/bin/powerprofilesctl", &["get"]),
         async {
             tokio::task::spawn_blocking(|| {

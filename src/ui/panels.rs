@@ -414,6 +414,15 @@ impl Workspace {
         Some(review_quote(text, context?))
     }
     pub(super) fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.prepare_quit(false, window, cx)
+    }
+
+    pub(super) fn prepare_quit(
+        &mut self,
+        restart: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.desktop_ready_to_close(window, cx) || self.workflow_quit(cx) {
             return false;
         }
@@ -431,7 +440,7 @@ impl Workspace {
             || self.unfinished_diff(cx)
             || self.desktop_running_agents(cx)
         {
-            self.show_menu(Menu::ConfirmQuit, window, cx);
+            self.show_menu(Menu::ConfirmQuit { restart }, window, cx);
             cx.notify();
             return false;
         }
@@ -474,6 +483,7 @@ impl Workspace {
                 match self.client.send(Request::Snapshot) {
                     Ok(key) => {
                         self.closing = Some(PendingClose {
+                            restart: false,
                             serial: key,
                             confirmed_running: self.desktop_running_agents(cx),
                             generation: self.draft_generation,
