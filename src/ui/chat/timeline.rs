@@ -2442,7 +2442,6 @@ impl Workspace {
             });
             if !side
                 && !m.agent_origin
-                && !m.imported
                 && !rejected
                 && !thread.running
                 && thread.queue.is_empty()
@@ -2451,7 +2450,7 @@ impl Workspace {
                 tools = tools.child(control(
                     "pencil",
                     Act::Menu(Menu::ConfirmRewind(thread.id, m.id)),
-                    "Edit from here",
+                    "Rewind and edit this prompt",
                 ));
             }
             if !m.text.is_empty() {

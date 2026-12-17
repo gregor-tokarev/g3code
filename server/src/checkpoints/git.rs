@@ -1,11 +1,12 @@
-//! A Git checkout already has an immutable baseline for all its clean files.
-//! Keep just the dirty paths in memory and read missing originals by blob id.
+//! Reuse Git blobs for clean paths unless a checkout conversion could have
+//! changed their bytes. Read dirty and converted files directly from disk.
 use super::*;
 use std::collections::BTreeSet;
 use tokio::io::AsyncWriteExt;
 
 type Paths = BTreeSet<PathBuf>;
-pub(super) struct Checkout {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Checkout {
     head: String,
     captured: i64,
     dirty: Paths,
@@ -73,6 +74,10 @@ impl Checkout {
             .trim()
             .to_owned();
         let diff = [
+            #[cfg(unix)]
+            "-c",
+            #[cfg(unix)]
+            "core.fileMode=true",
             "diff",
             "--name-only",
             "-z",
@@ -105,6 +110,54 @@ impl Checkout {
             captured,
             dirty,
         })
+    }
+
+    // A clean Git status does not guarantee that a blob contains the bytes
+    // on disk. Never run a smudge filter while constructing a checkpoint.
+    pub(super) async fn include_converted(&mut self, root: &Path) -> Option<()> {
+        let (tracked, autocrlf) = tokio::join!(
+            git(root, &["ls-files", "-z", "--cached", "--", "."]),
+            git(
+                root,
+                &["config", "--default", "false", "--get", "core.autocrlf"]
+            )
+        );
+        let tracked = tracked?;
+        if tracked.is_empty() {
+            return Some(());
+        }
+        let attrs = read(
+            root,
+            &["check-attr", "-z", "--all", "--stdin"],
+            tracked.as_bytes(),
+            8 * 1024 * 1024,
+        )
+        .await?;
+        let mut fields = std::str::from_utf8(&attrs).ok()?.split_terminator('\0');
+        while let Some(path) = fields.next() {
+            let attr = fields.next()?;
+            let value = fields.next()?;
+            if matches!(
+                attr,
+                "filter" | "ident" | "working-tree-encoding" | "eol" | "crlf"
+            ) && value != "unset"
+            {
+                self.dirty.insert(path.into());
+            }
+        }
+        if matches!(
+            autocrlf?.trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1"
+        ) {
+            let endings = git(root, &["ls-files", "--eol", "-z", "--", "."]).await?;
+            for item in endings.split_terminator('\0') {
+                let (info, path) = item.split_once('\t')?;
+                if info.contains("w/crlf") || info.contains("w/mixed") {
+                    self.dirty.insert(path.into());
+                }
+            }
+        }
+        Some(())
     }
 
     // A pull, branch change or rebase can replace thousands of clean files
@@ -182,13 +235,18 @@ impl Checkout {
             let mut fields = info.split_whitespace();
             let oid = fields.nth(2)?;
             let size = fields.next()?.parse::<usize>().ok()?;
-            if size > MAX_PATCH as usize {
-                continue;
+            if !safe_relative(path) {
+                return None;
             }
+            let mode = if info.starts_with("100755") {
+                0o755
+            } else {
+                0o644
+            };
             budget = budget.checked_sub(size)?;
             requests.push_str(oid);
             requests.push('\n');
-            wanted.push((path, size));
+            wanted.push((path, size, mode));
         }
         let mut originals = Files::new();
         if wanted.is_empty() {
@@ -202,16 +260,20 @@ impl Checkout {
         )
         .await?;
         let mut data = batch.as_slice();
-        for (path, size) in wanted {
+        for (path, size, mode) in wanted {
             let n = data.iter().position(|b| *b == b'\n')?;
             let header = std::str::from_utf8(&data[..n]).ok()?;
             if !header.ends_with(&format!(" blob {size}")) {
                 return None;
             }
             let bytes = data.get(n + 1..n + 1 + size)?;
-            if is_text(bytes) {
-                originals.insert(path.to_owned(), bytes.to_vec());
-            }
+            originals.insert(
+                path.to_owned(),
+                FileState {
+                    bytes: bytes.to_vec(),
+                    mode,
+                },
+            );
             data = data.get(n + size + 2..)?;
         }
         Some(originals)

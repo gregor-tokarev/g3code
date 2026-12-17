@@ -334,6 +334,7 @@ pub enum Update {
         arguments: Value,
         reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
     },
+    Baseline(tokio::sync::oneshot::Sender<()>),
     Checkpoint(crate::checkpoints::Patch),
     PreparedTask(crate::schedule::PreparedTask),
     Title(Id, Result<String>),
@@ -407,11 +408,28 @@ pub fn start(
                 | ProviderCommand::Show
                 | ProviderCommand::Pause
                 | ProviderCommand::Feedback(_),
-            ) => None,
+            ) => {
+                // A known no-op still covers this turn in a longer rewind.
+                if let Ok(cwd) = tokio::fs::canonicalize(&thread.cwd).await {
+                    let patch = crate::checkpoints::Patch {
+                        cwd,
+                        ..Default::default()
+                    };
+                    let _ = events.send((id, Update::Checkpoint(patch))).await;
+                }
+                None
+            }
             _ => crate::checkpoints::capture(&thread.cwd, &data_dir).await,
         };
         if let Some(snapshot) = &before {
             let _ = live.set(snapshot.clone());
+            // Persist before launching the provider so a server restart can
+            // finalize an interrupted turn just like an explicit Stop.
+            let (ready, wait) = tokio::sync::oneshot::channel();
+            if events.send((id, Update::Baseline(ready))).await.is_err() {
+                return;
+            }
+            let _ = wait.await;
         }
         let result = execute(
             provider,
