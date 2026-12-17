@@ -1,0 +1,214 @@
+use super::*;
+
+impl Menu {
+    pub(in crate::ui) fn asks_confirmation(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmTerminal(_)
+                | Self::ConfirmDelete(_)
+                | Self::ConfirmOrganize(..)
+                | Self::ConfirmSelection(_)
+        )
+    }
+}
+
+impl Workspace {
+    pub(in crate::ui) fn confirmation_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            "escape" => self.act(Act::Dismiss, window, cx),
+            "tab" => {
+                self.cursor = usize::from(self.cursor == 0);
+                self.menu_navigated = true;
+            }
+            "left" | "right" => self.menu_navigated = true,
+            "space" | "enter" => {
+                let selected = self
+                    .items(cx)
+                    .get(self.cursor)
+                    .map_or(Act::Dismiss, |i| i.action.clone());
+                self.act(selected, window, cx);
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirmation_view(&self, menu: Menu, cx: &Context<Self>) -> Stateful<Div> {
+        let thread_name = |id| {
+            self.state
+                .threads
+                .iter()
+                .find(|t| t.id == id)
+                .map_or("this thread", |t| t.title.as_str())
+        };
+        let terminal_detail;
+        let (heading, detail, destructive) = match menu {
+            Menu::ConfirmTerminal(id)
+                if self
+                    .panel_state
+                    .terminal_close
+                    .as_ref()
+                    .is_some_and(|close| close.token == id) =>
+            {
+                let (heading, detail) = self.terminal_close_text(id).unwrap();
+                terminal_detail = detail;
+                (heading, terminal_detail.as_str(), true)
+            }
+            Menu::ConfirmTerminal(id) => {
+                let number = self
+                    .consoles
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|active| {
+                        self.consoles
+                            .iter()
+                            .filter(|c| c.thread == active.thread)
+                            .position(|c| c.id == id)
+                    });
+                (
+                    number.map_or_else(
+                        || "Terminal closed".into(),
+                        |n| format!("Close terminal \"{}\"?", self.terminal_label(id, n)),
+                    ),
+                    "This stops the running process and clears its history.",
+                    true,
+                )
+            }
+            Menu::ConfirmSelection(op) => {
+                let delete = op == sidebar::selection::Operation::Delete;
+                let count = if delete {
+                    self.thread_selection.target_count()
+                } else {
+                    self.state
+                        .threads
+                        .iter()
+                        .filter(|t| {
+                            self.thread_selection.has_targets(t.id)
+                                && t.underlying_section() == Section::Pinned
+                        })
+                        .count()
+                };
+                let action = if delete { "Delete" } else { "Unpin" };
+                (
+                    format!(
+                        "{action} {count} thread{}?",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    if delete {
+                        "This permanently clears conversation history for these threads."
+                    } else {
+                        "This will move these threads out of your pinned section."
+                    },
+                    delete,
+                )
+            }
+            Menu::ConfirmDelete(id) if self.panel == Some(Panel::Side(id)) => (
+                format!("Delete side chat \"{}\"?", self.side_title(id)),
+                "This permanently clears its conversation history.",
+                true,
+            ),
+            Menu::ConfirmDelete(id) => (
+                format!("Delete thread \"{}\"?", thread_name(id)),
+                "This permanently clears conversation history for this thread.",
+                true,
+            ),
+            Menu::ConfirmOrganize(id, Section::Archived) => (
+                format!("Archive thread \"{}\"?", thread_name(id)),
+                "This moves the thread to your archive.",
+                false,
+            ),
+            Menu::ConfirmOrganize(id, _) => (
+                format!("Unpin thread \"{}\"?", thread_name(id)),
+                "This will move the thread out of your pinned section.",
+                false,
+            ),
+            _ => unreachable!(),
+        };
+        let actions = self.items(cx);
+        let mut buttons = row()
+            .justify_end()
+            .gap(px(8.))
+            .py(px(16.))
+            .px(px(24.))
+            .bg(rgba(0x8888880b))
+            .border_t_1()
+            .border_color(self.edge());
+        for (index, item) in actions.into_iter().enumerate() {
+            let label = if index == 0 { "Cancel" } else { "Confirm" };
+            buttons = buttons.child(
+                self.button_base(format!("confirm-{index}"), item.action, cx)
+                    .aria_label(label)
+                    .relative()
+                    .px(px(11.))
+                    .h(px(32.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(self.fg().opacity(0.14))
+                    .when(index == 0, |s| s.bg(self.surface()))
+                    .when(index != 0, |s| {
+                        s.bg(if destructive {
+                            rgb(0xff4149)
+                        } else {
+                            self.scheme_color("accent", rgb(0x346bf1))
+                        })
+                        .text_color(rgb(0xffffff))
+                    })
+                    .when(self.menu_navigated && self.cursor == index, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(7.))
+                                .border_2()
+                                .border_color(self.scheme_color("accent", rgb(0x346bf1))),
+                        )
+                    })
+                    .hover(|s| s.opacity(0.84))
+                    .child(label),
+            );
+        }
+        col()
+            .id("confirm-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .items_center()
+            .justify_center()
+            .bg(self.dialog_tint(false, 0x000000c0))
+            .on_click(cx.listener(|this, _, w, cx| this.act(Act::Dismiss, w, cx)))
+            .child(
+                col()
+                    .id("confirmation")
+                    .w(px(512.))
+                    .max_w(relative(0.95))
+                    .max_h(relative(0.95))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(self.edge())
+                    .bg(self.bg())
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        col()
+                            .id("confirm-copy")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(24.))
+                            .gap(px(8.))
+                            .child(title(heading).text_size(px(20.)).line_height(px(28.)))
+                            .child(
+                                div()
+                                    .line_height(px(20.))
+                                    .text_color(self.dim())
+                                    .child(detail.to_owned()),
+                            ),
+                    )
+                    .child(buttons.flex_none()),
+            )
+    }
+}

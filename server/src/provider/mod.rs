@@ -1,0 +1,814 @@
+mod acp;
+mod claude;
+mod codex;
+mod orchestration;
+mod suggestions;
+use crate::protocol::*;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    process::Stdio,
+    sync::{Arc, OnceLock},
+};
+pub(crate) use suggestions::{Pending, Sample};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{ChildStdin, ChildStdout, Command},
+    sync::mpsc,
+};
+
+const PROVIDERS: &[(&str, &str, &str, &[&str])] = &[
+    ("Claude", "claude", "claudeAgent", &[]),
+    ("Codex", "codex", "codex", &["app-server", "--stdio"]),
+    ("Antigravity", "agy", "antigravity", &["acp"]),
+    ("OpenCode", "opencode", "opencode", &["acp"]),
+    (
+        "Kiro",
+        "kiro-cli",
+        "kiro",
+        &["acp", "--agent-engine=v3", "--auth-method=cli"],
+    ),
+    ("fx", "fx", "fx", &["acp"]),
+];
+
+pub fn discover(mut custom: Vec<Provider>, db: &crate::store::Store) -> Result<Vec<Provider>> {
+    for provider in &mut custom {
+        provider.installed = which::which(&provider.executable).is_ok();
+    }
+    // The bundled catalog is derived from T3's provider/model-manifest.json.
+    // Include only options the local adapters can actually send.
+    #[derive(serde::Deserialize)]
+    struct Model {
+        id: String,
+        label: Option<String>,
+        efforts: Option<Vec<String>>,
+        default_effort: Option<String>,
+    }
+    let mut models: std::collections::BTreeMap<String, Vec<Model>> =
+        serde_json::from_str(include_str!("models.json")).expect("model manifest");
+    let mut providers: Vec<_> = PROVIDERS
+        .iter()
+        .map(|&(name, executable, key, args)| {
+            let mut provider = Provider {
+                health: Default::default(),
+                arguments: args.iter().map(|v| v.to_string()).collect(),
+                custom: false,
+                driver: None,
+                auth_method: None,
+                name: name.into(),
+                executable: executable.into(),
+                installed: which::which(executable).is_ok(),
+                ready: false,
+                version: None,
+                efforts: Default::default(),
+                default_efforts: Default::default(),
+                model_labels: Default::default(),
+                controls: Default::default(),
+                effort_descriptions: Default::default(),
+                models: vec![],
+            };
+            for model in models.remove(key).unwrap_or_default() {
+                if let Some(label) = model.label {
+                    provider.model_labels.insert(model.id.clone(), label);
+                }
+                if let Some(levels) = model.efforts {
+                    provider.efforts.insert(model.id.clone(), levels);
+                }
+                if let Some(level) = model.default_effort {
+                    provider.default_efforts.insert(model.id.clone(), level);
+                }
+                provider.models.push(model.id);
+            }
+            provider
+        })
+        .collect();
+    // Additional instances inherit the bundled catalog, never the live cache
+    // of the account that happened to be active when they were created.
+    for instance in &mut custom {
+        if let Some(driver) = instance.driver.as_ref()
+            && let Some(base) = providers.iter().find(|p| p.name == *driver)
+        {
+            instance.models.clone_from(&base.models);
+            instance.efforts.clone_from(&base.efforts);
+            instance.default_efforts.clone_from(&base.default_efforts);
+            instance.model_labels.clone_from(&base.model_labels);
+            instance.controls.clear();
+            instance.effort_descriptions.clear();
+            instance.ready = false;
+            instance.version = None;
+            instance.health = Default::default();
+        }
+    }
+    providers.extend(custom);
+    for p in &mut providers {
+        if matches!(p.driver_name(), "Codex" | "Claude") {
+            let runtime = Runtime::load(db, p)?;
+            p.installed = which::which(&runtime.executable).is_ok();
+            if p.installed && p.driver_name() == "Codex" {
+                load_codex_catalog(p, &runtime);
+            }
+        }
+    }
+    Ok(providers)
+}
+
+mod health;
+mod runtime;
+pub(super) use health::{check_provider, codex_skills};
+pub(crate) use runtime::Runtime;
+
+/// Codex prints "codex-cli X.Y.Z", Claude prints "X.Y.Z (Claude Code)".
+/// Keep only a numeric release string; never expose arbitrary CLI output.
+pub(super) async fn installed_version(runtime: &Runtime) -> Option<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        Command::new(&runtime.executable)
+            .envs(&runtime.env)
+            .arg("--version")
+            .env_remove("G3_TOKEN")
+            .env_remove("G3_READ_TOKEN")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_whitespace()
+        .find(|s| s.split('.').count() == 3 && s.split('.').all(|n| n.parse::<u32>().is_ok()))
+        .map(str::to_owned)
+}
+
+// Use only the public model and reasoning metadata. The CLI refreshes this
+// cache on its own schedule. Missing caches fall back to the bundled manifest.
+fn load_codex_catalog(provider: &mut Provider, runtime: &Runtime) {
+    use std::path::PathBuf;
+    let Some(home) = runtime
+        .env
+        .get("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| {
+            runtime
+                .env
+                .get("HOME")
+                .map(PathBuf::from)
+                .or_else(dirs::home_dir)
+                .map(|p| p.join(".codex"))
+        })
+    else {
+        return;
+    };
+    let path = home.join("models_cache.json");
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() < 16 * 1024 * 1024)
+    {
+        return;
+    }
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        models: Vec<CodexModel>,
+    }
+    let Some(catalog) = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Catalog>(&bytes).ok())
+    else {
+        return;
+    };
+    apply_codex_models(provider, catalog.models);
+}
+
+// The on-disk cache and app-server list use different spellings for the
+// same public metadata. Never retain the full CLI response in a snapshot.
+#[derive(serde::Deserialize)]
+struct CodexModel {
+    #[serde(alias = "model")]
+    slug: String,
+    visibility: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(alias = "displayName")]
+    display_name: Option<String>,
+    #[serde(alias = "defaultReasoningEffort")]
+    default_reasoning_level: Option<String>,
+    #[serde(alias = "additionalSpeedTiers")]
+    additional_speed_tiers: Option<Vec<String>>,
+    #[serde(alias = "serviceTiers")]
+    service_tiers: Option<Vec<Tier>>,
+    #[serde(alias = "defaultServiceTier")]
+    default_service_tier: Option<String>,
+    #[serde(alias = "availableAccessPrograms")]
+    available_access_programs: Option<Access>,
+    #[serde(default)]
+    #[serde(alias = "supportedReasoningEfforts")]
+    supported_reasoning_levels: Vec<Reasoning>,
+}
+#[derive(serde::Deserialize)]
+struct Tier {
+    id: String,
+    description: Option<String>,
+}
+#[derive(serde::Deserialize)]
+struct Access {
+    cyber: Option<Vec<String>>,
+}
+#[derive(serde::Deserialize)]
+struct Reasoning {
+    #[serde(alias = "reasoningEffort")]
+    effort: String,
+    description: Option<String>,
+}
+
+fn apply_codex_models(provider: &mut Provider, catalog: Vec<CodexModel>) {
+    let mut models = std::collections::HashSet::new();
+    let mut entries = catalog
+        .into_iter()
+        .filter(|m| {
+            !m.hidden
+                && m.visibility.as_deref().is_none_or(|v| v == "list")
+                && !m.slug.is_empty()
+                && m.slug != "default"
+                && models.insert(m.slug.clone())
+        })
+        .peekable();
+    if entries.peek().is_none() {
+        return;
+    }
+    provider.models.clear();
+    provider.controls.clear();
+    provider.model_labels.clear();
+    provider.default_efforts.clear();
+    provider.efforts.clear();
+    provider.effort_descriptions.clear();
+    for model in entries {
+        if model.service_tiers.is_some()
+            || model.additional_speed_tiers.is_some()
+            || model.available_access_programs.is_some()
+        {
+            let fast_description = model
+                .service_tiers
+                .as_ref()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|tier| matches!(tier.id.as_str(), "priority" | "fast"))
+                })
+                .and_then(|tier| tier.description.clone());
+            let tiers = model
+                .service_tiers
+                .filter(|list| !list.is_empty())
+                .map(|list| list.into_iter().map(|t| t.id).collect::<Vec<_>>())
+                .or(model.additional_speed_tiers)
+                .unwrap_or_default();
+            let standard_access = model
+                .available_access_programs
+                .and_then(|a| a.cyber)
+                .is_some_and(|programs| programs.iter().any(|v| v == "standard"));
+            provider.controls.insert(
+                model.slug.clone(),
+                ModelControls {
+                    fast_description,
+                    priority: tiers.iter().any(|t| t == "priority"),
+                    fast_default: model.default_service_tier.is_some_and(|id| {
+                        matches!(id.as_str(), "fast" | "priority") && tiers.contains(&id)
+                    }),
+                    fast: tiers
+                        .iter()
+                        .any(|t| matches!(t.as_str(), "fast" | "priority")),
+                    ultrafast: tiers.iter().any(|t| t == "ultrafast"),
+                    standard_access,
+                },
+            );
+        }
+        if model.slug == "gpt-6-astra" {
+            provider
+                .default_efforts
+                .insert(model.slug.clone(), "medium".into());
+        } else if let Some(level) = model.default_reasoning_level {
+            provider.default_efforts.insert(model.slug.clone(), level);
+        }
+        if let Some(label) = model.display_name.filter(|label| !label.trim().is_empty()) {
+            provider.model_labels.insert(model.slug.clone(), label);
+        }
+        let descriptions = model
+            .supported_reasoning_levels
+            .iter()
+            .filter_map(|r| Some((r.effort.clone(), r.description.clone()?)))
+            .collect();
+        provider
+            .effort_descriptions
+            .insert(model.slug.clone(), descriptions);
+        provider.efforts.insert(
+            model.slug.clone(),
+            model
+                .supported_reasoning_levels
+                .into_iter()
+                .map(|o| o.effort)
+                .collect(),
+        );
+        provider.models.push(model.slug);
+    }
+}
+
+pub enum Update {
+    Orchestration {
+        name: String,
+        arguments: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    },
+    Checkpoint(crate::checkpoints::Patch),
+    PreparedTask(crate::schedule::PreparedTask),
+    Title(Id, Result<String>),
+    CreatedPull(Id, std::path::PathBuf, Box<LinkedPull>),
+    UsageLimit(Option<i64>),
+    UsageBlocked,
+    Session(String),
+    CodexSession(String, tokio::sync::oneshot::Sender<()>),
+    Steered(Result<()>),
+    ForgetSession,
+    PromptCacheExpiry(i64),
+    Html(Box<HtmlRender>),
+    Part(String, Role, String, bool, Option<Box<str>>),
+    AgentTasks(Vec<AgentTask>),
+    Goal(Option<Box<ThreadGoal>>),
+    Usage {
+        usage: Usage,
+        cost_usd: Option<f64>,
+        context_window: Option<ContextWindow>,
+    },
+    Question(Question),
+    Done(Result<()>, Option<Box<Sample>>),
+    Suggestion(Id, Option<String>),
+}
+
+pub type Replies = mpsc::UnboundedSender<(Id, String)>;
+pub struct PendingSteer {
+    pub text: String,
+    pub queued: Option<Id>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Event>>,
+}
+
+pub struct Run {
+    pub baseline: Arc<OnceLock<Arc<crate::checkpoints::Snapshot>>>,
+    pub limit_reset: Option<i64>,
+    pub blocked: bool,
+    pub id: Id,
+    pub answers: Replies,
+    pub task: tokio::task::JoinHandle<()>,
+    pub pending: Option<Question>,
+    pub steer: Option<mpsc::Sender<String>>,
+    pub steering: Option<PendingSteer>,
+    pub pause_queue: bool,
+}
+
+pub fn start(
+    provider: (Provider, Runtime),
+    thread: Thread,
+    prompt: Prompt,
+    fallback: Option<String>,
+    events: mpsc::Sender<(Id, Update)>,
+    data_dir: std::path::PathBuf,
+) -> Run {
+    let (answers, replies) = mpsc::unbounded_channel();
+    let id = prompt.id;
+    let (steer, steering) = mpsc::channel(1);
+    let steer = (provider.0.driver_name() == "Codex").then_some(steer);
+    let baseline = Arc::new(OnceLock::new());
+    let live = baseline.clone();
+    let task = tokio::spawn(async move {
+        // These commands do not modify workspace files.
+        // Do not attribute unrelated edits to them while the user decides.
+        let before = match ProviderCommand::for_driver(
+            provider.0.driver_name(),
+            &prompt.text,
+            &prompt.files,
+        ) {
+            Some(
+                ProviderCommand::Compact
+                | ProviderCommand::Clear
+                | ProviderCommand::Show
+                | ProviderCommand::Pause
+                | ProviderCommand::Feedback(_),
+            ) => None,
+            _ => crate::checkpoints::capture(&thread.cwd, &data_dir).await,
+        };
+        if let Some(snapshot) = &before {
+            let _ = live.set(snapshot.clone());
+        }
+        let result = execute(
+            provider,
+            thread,
+            prompt,
+            fallback,
+            replies,
+            steering,
+            events.clone(),
+        )
+        .await;
+        if let Some(before) = before
+            && let Some(patch) = before.finish().await
+        {
+            let _ = events.send((id, Update::Checkpoint(patch))).await;
+        }
+        let (status, sample) = match result {
+            Ok(sample) => (Ok(()), sample),
+            Err(error) => (Err(error), None),
+        };
+        let _ = events.send((id, Update::Done(status, sample))).await;
+    });
+    Run {
+        baseline,
+        id,
+        blocked: false,
+        limit_reset: None,
+        answers,
+        task,
+        pending: None,
+        steer,
+        steering: None,
+        pause_queue: false,
+    }
+}
+
+struct Session {
+    tools: crate::gateway::Session,
+    codex_open: bool,
+    completed_turn: Option<(String, String)>,
+    run_id: Id,
+    thread: Thread,
+    prompt: Prompt,
+    fallback: Option<String>,
+    input: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    replies: mpsc::UnboundedReceiver<(Id, String)>,
+    events: mpsc::Sender<(Id, Update)>,
+}
+
+async fn execute(
+    provider: (Provider, Runtime),
+    thread: Thread,
+    prompt: Prompt,
+    fallback: Option<String>,
+    replies: mpsc::UnboundedReceiver<(Id, String)>,
+    steering: mpsc::Receiver<String>,
+    events: mpsc::Sender<(Id, Update)>,
+) -> Result<Option<Box<Sample>>> {
+    let selection = &prompt.selection;
+    let (provider, runtime) = provider;
+    let driver = provider.driver_name().to_owned();
+    let name = driver.as_str();
+    let exe = runtime.executable.as_str();
+    let args = provider.arguments;
+    let program = which::which(exe).context("Agent executable no longer available")?;
+    let mut command = Command::new(program);
+    command.envs(&runtime.env);
+    command
+        .env_remove("G3_TOKEN")
+        .env_remove("G3_READ_TOKEN")
+        .args(args)
+        .args(&runtime.arguments)
+        .current_dir(&thread.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for var in [
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_TOOL_CALL_ID",
+        "T3CODE_THREAD_ID",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ] {
+        command.env_remove(var);
+    }
+    let mut tools = crate::gateway::Session::open(runtime.gateway).await?;
+    let bridge = if thread.delegation.is_none() {
+        match orchestration::serve(&mut tools, prompt.id, events.clone()).await {
+            Ok(bridge) => Some(bridge),
+            Err(_) => {
+                // A disabled loopback listener should not prevent ordinary chat.
+                let warning = Update::Part(
+                    "subagent-setup".into(),
+                    Role::Activity,
+                    "Subagents unavailable. Could not open the local tool connection.".into(),
+                    false,
+                    None,
+                );
+                let _ = events.send((prompt.id, warning)).await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if name == "Claude" {
+        tools.claude(&mut command)?;
+        // Preserve explicit system prompt overrides in custom launch arguments.
+        if let Some(instructions) = orchestration::instructions(&tools, &thread)
+            && !command
+                .as_std()
+                .get_args()
+                .any(|arg| arg.to_string_lossy().starts_with("--append-system-prompt"))
+        {
+            command.args(["--append-system-prompt", &instructions]);
+        }
+        claude::configure(&mut command, &thread, selection, runtime.compact);
+        if runtime.suggest {
+            command.args(["--prompt-suggestions", "true"]);
+        }
+    }
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "Cannot start {exe} in {}. Check installation and workspace.",
+            thread.cwd.display()
+        )
+    })?;
+    let stderr = child.stderr.take().unwrap();
+    let (lease, secret) = bridge.unzip();
+    let errors = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.is_empty() && secret.as_ref().is_none_or(|s| !line.contains(s)) {
+                last = line.chars().take(1024).collect();
+            }
+        }
+        last
+    });
+    let mut session = Session {
+        tools,
+        codex_open: false,
+        completed_turn: None,
+        run_id: prompt.id,
+        thread,
+        prompt,
+        fallback,
+        replies,
+        events,
+        input: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+    };
+    let result = match name {
+        "Codex" => {
+            let controls = provider.controls.get(&session.prompt.selection.model);
+            codex::run(&mut session, steering, controls).await
+        }
+        "Claude" => claude::run(&mut session, runtime.ask_resume).await,
+        _ => acp::run(&mut session, provider.auth_method.as_deref()).await,
+    };
+    drop(lease);
+    if runtime.suggest && result.is_ok() && (name == "Claude" || session.completed_turn.is_some()) {
+        return Ok(Some(Box::new(Sample::new(child, session))));
+    }
+    let opening_codex = name == "Codex" && !session.codex_open;
+    drop(session);
+    let exit = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await
+    {
+        Ok(Ok(status)) => status.code(),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            let _ = child.kill().await;
+            None
+        }
+    };
+    if let Err(e) = result {
+        if e.to_string() == "Turn interrupted" {
+            return Err(e);
+        }
+        if opening_codex
+            && e.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                )
+            })
+            && let Some(code) = exit
+        {
+            // The provider may print account details or secrets on stderr.
+            // Keep the actual exit status in history instead of that text.
+            bail!(
+                "The provider session could not be opened: the provider process exited with code {code}. Check the server logs for the provider's output, then retry the turn."
+            );
+        }
+        if !runtime.private
+            && let Ok(Ok(last)) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), errors).await
+            && !last.is_empty()
+        {
+            return Err(e.context(format!("{name}: {last}")));
+        }
+        return Err(e);
+    }
+    Ok(None)
+}
+
+// Only successful tool completions may attach a PR. A URL quoted by the
+// assistant, or printed by another command in a shell pipeline, is not a link.
+fn pull_creations(command: &str) -> usize {
+    let Some(args) = shlex::split(command.trim()) else {
+        return 0;
+    };
+    let script = match args.as_slice() {
+        [shell, option, script]
+            if matches!(shell.rsplit('/').next(), Some("sh" | "zsh" | "bash"))
+                && matches!(option.as_str(), "-lc" | "-c") =>
+        {
+            script.as_str()
+        }
+        _ => command,
+    };
+    // Split only real shell separators. A quoted multiline body can contain
+    // arbitrary examples, including 'gh pr create' and command separators.
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0;
+    let mut count = 0;
+    for (i, c) in script
+        .char_indices()
+        .chain(std::iter::once((script.len(), '\n')))
+    {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            ';' | '|' | '&' | '\n' => {
+                let part = &script[start..i];
+                start = i + 1;
+                let Some(words) = shlex::split(part) else {
+                    return 0;
+                };
+                let mut words = words
+                    .iter()
+                    .map(String::as_str)
+                    .skip_while(|w| w.contains('=') || *w == "env");
+                if words.next().and_then(|s| s.rsplit('/').next()) == Some("gh")
+                    && words.next() == Some("pr")
+                {
+                    match words.next() {
+                        Some("create") if !words.any(|w| w.starts_with("--dry-run")) => count += 1,
+                        Some("view" | "list" | "status" | "create") => return 0,
+                        _ => {}
+                    }
+                } else if part.contains("/pull/") || part.contains("<<") {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+impl Session {
+    async fn set_goal(&mut self, next: Option<Box<ThreadGoal>>) -> Result<()> {
+        if next != self.thread.goal {
+            self.emit(Update::Goal(next.clone())).await?;
+            self.thread.goal = next;
+        }
+        Ok(())
+    }
+
+    async fn created_pulls(&self, command: &str, output: &str) {
+        let count = pull_creations(command);
+        if count == 0 {
+            return;
+        }
+        let mut links = std::collections::BTreeMap::new();
+        for url in output.lines().map(str::trim) {
+            if let Ok((repo, n)) = LinkedPull::reference(url, None)
+                && url == format!("https://github.com/{repo}/pull/{n}")
+            {
+                links.insert(url.to_ascii_lowercase(), LinkedPull::pending(&repo, n));
+                if links.len() > count {
+                    return;
+                }
+            }
+        }
+        for pull in links.into_values() {
+            let _ = self
+                .emit(Update::CreatedPull(
+                    self.thread.id,
+                    self.thread.cwd.clone(),
+                    Box::new(pull),
+                ))
+                .await;
+        }
+    }
+    fn previous(&self) -> Option<&str> {
+        self.thread
+            .sessions
+            .get(&self.prompt.selection.provider)
+            .map(String::as_str)
+    }
+    fn text(&self) -> String {
+        let mut text = self.prompt.text.clone();
+        for path in &self.prompt.files {
+            let kind = if path.is_dir() { "folder" } else { "file" };
+            text.push_str(&format!("\nAttached {kind}: {}", path.display()));
+        }
+        if self.prompt.selection.plan
+            && !matches!(self.prompt.selection.provider.as_str(), "Claude" | "Codex")
+        {
+            text.insert_str(
+                0,
+                "Create a plan only. Do not modify any files or run mutating commands.\n\n",
+            );
+        }
+        text
+    }
+    async fn send(&mut self, value: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&value)?;
+        bytes.push(b'\n');
+        self.input.write_all(&bytes).await?;
+        self.input.flush().await?;
+        Ok(())
+    }
+    async fn call(&mut self, id: u64, method: &str, params: Value) -> Result<()> {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await
+    }
+    async fn next(&mut self) -> Result<Value> {
+        let value = self.read_frame().await?;
+        Self::check_frame(value)
+    }
+    async fn read_frame(&mut self) -> Result<Value> {
+        let line = self.lines.next_line().await?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Agent exited before finishing the turn",
+            )
+        })?;
+        serde_json::from_str(&line).context("Invalid agent response")
+    }
+    fn check_frame(value: Value) -> Result<Value> {
+        if !value["error"].is_null() {
+            bail!(
+                "{}",
+                value["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Provider request failed")
+            );
+        }
+        Ok(value)
+    }
+    async fn emit(&self, event: Update) -> Result<()> {
+        self.events
+            .send((self.run_id, event))
+            .await
+            .map_err(|_| anyhow::anyhow!("Server closed"))
+    }
+    async fn part(&self, key: &str, role: Role, text: &str, append: bool) -> Result<()> {
+        if !text.is_empty() {
+            self.emit(Update::Part(key.into(), role, text.into(), append, None))
+                .await?;
+        }
+        Ok(())
+    }
+    async fn activity(&self, text: &str) -> Result<()> {
+        self.part(&Id::new_v4().to_string(), Role::Activity, text, false)
+            .await
+    }
+    async fn ask(&mut self, prompt: String, choices: Vec<String>) -> Result<String> {
+        let id = Id::new_v4();
+        self.emit(Update::Question(Question {
+            turn: self.run_id,
+            id,
+            thread: self.thread.id,
+            prompt,
+            choices,
+        }))
+        .await?;
+        while let Some((key, value)) = self.replies.recv().await {
+            if key == id {
+                return Ok(value);
+            }
+        }
+        bail!("Question cancelled")
+    }
+}
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+fn n(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}

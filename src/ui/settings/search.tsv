@@ -1,0 +1,145 @@
+Worktrees	Keep worktrees with local changes	any local files uncommitted changes edited tracked files ignored env build output cleanup
+Maintenance	Delete now	storage cleanup run now results report removed kept failed
+Worktrees	Worktree cleanup	Delete worktrees with deleted threads	disk storage automatic delete deleted archived threads old inactive merged settled unchanged worktrees retention days project inherit off custom
+Worktrees	Worktree location	worktree location folder directory path drive external disk
+Maintenance	Artifacts and logs	disk storage delete old browser artifacts screenshots captures rotated logs cleanup retention
+Threads	Project defaults and overrides	model workspace environments projects inheritance checkout
+Projects	Project overview	Pin	Pinned projects come first in project pickers.	name icon emoji image checkout remove delete
+Threads	Default model	new thread project provider reasoning effort
+Threads	Fallback model	fallback agent provider out of usage new threads
+Threads	Permissions	new thread default runtime mode supervised approvals auto accept edits full access
+Appearance	Color scheme	appearance light dark system mode
+Appearance	Themes	appearance colors palette custom import
+Appearance	Contrast	colors borders interface
+Appearance	Glass opacity	transparent transparency solid menus dialogs composer
+Diffs & pull requests	Diff colors	red green blue orange additions deletions changes counts palette colorblind
+Appearance	Chat width	wide full width column layout messages composer monitor
+Appearance	HTML preview width	wide full width inline page render chart dashboard artifact centered
+Appearance	Thread details	customize show hide panel card environment editor scripts branch pull request git changes servers automations lineage usage limits 5 hour weekly quota tokens context window
+Appearance	Sidebar thread rows	customize layout sidebar thread row card line branch worktree environment machine project pull request issues terminals agents hide move
+Appearance	Effort display	reasoning effort thinking bars graph word label level composer
+Appearance	Render math	latex tex katex equations formulas markdown
+Appearance	Panel animations
+Appearance	Environment identification	dev nightly latest channel artwork pill label hide none
+Appearance	Interface font	typography family size system sans
+Appearance	Prompt font	typography family size composer input
+Appearance	Code font	typography family size monospace code blocks diffs file previews
+Appearance	Terminal font	typography family size monospace output
+Appearance	Separate fonts	typography advanced prompt code terminal font family size individually
+Appearance	Font smoothing	typography text grayscale anti aliasing macos thin
+Appearance	Word wrap	long lines code blocks diffs file previews
+Appearance	Composer context
+General	Project grouping	combine matching repositories environments sidebar
+General	Navigation entries	hide show sidebar tabs pull requests issues usage
+General	Project order	sort projects sidebar manual created recent
+Threads	Snooze options	snooze presets times later tonight tomorrow next week remind
+Threads	Snooze until limits reset	usage quota rate limit reset wake recover continue
+Threads	Resume after usage limits	usage quota rate limit reset recover continue
+General	Working section	hide fold running monitoring threads inbox sidebar shelf
+Labs	Boring sidebar (group by project)	beta folders project tree classic sidebar
+Chat	Tool calls in chat	hide tool calls commands edits searches work log activity quiet chat zen final answers only
+Chat	Screen reader announcements	accessibility a11y screen reader nvda jaws voiceover orca narrator announce messages activity steps
+Chat	Screen reader window title	accessibility a11y screen reader nvda jaws voiceover orca narrator window title tab title alt tab taskbar thread status order working approval
+Labs	Guest links	beta share guest invite link teammate watch t3 connect tunnel
+Labs	Linked environments	beta link another machine vps peer agents work there delegate
+Labs	Workflows	beta workflow durable runs automation steps schedule webhook folder
+Labs	Skipped runs kept	workflow history retention delete old skipped runs webhook
+Labs	Suggest next prompt	beta tab autocomplete predict next message claude codex ghost text
+Labs	MCP gateway	beta mcp server gateway sign in oauth token claude codex connector proxy
+Threads	Auto-settle inactive threads	sidebar inactivity days no activity automatically
+Providers	Compact idle threads	claude context compaction idle cache tokens usage summary resume
+Threads	Auto-settle merged threads	pull request merge closed automatically sidebar
+Threads	Keep threads with a PR	pull request inactivity auto-settle merge close sidebar
+Threads	Days of inactivity before auto-settle	thread timeout activity sidebar
+General	Thread notifications	notification sound alert completion input approval desktop
+General	In-app notifications	notification toast popup completion input approval failure
+General	Language	locale translation english deutsch german español spanish français french português portuguese brasil brazilian chinese 中文 japanese 日本語 korean 한국어 russian русский swedish svenska sprache idioma langue 语言 言語 언어 язык
+General	Time format	timestamp clock locale system browser os 12 hour 24 hour
+Threads	Response streaming	output token paragraph buffered wait turn legacy
+Diffs & pull requests	Hide whitespace changes	diff ignore spaces edits default
+Diffs & pull requests	Default diff file state	collapsed expanded collapse expand files pull request pr code tab
+Diffs & pull requests	Diff layout	stacked split side by side unified inline view
+Diffs & pull requests	Open pull requests and changes panels proactively	proactive automatically open diff pull request pr right panel agent completion
+Chat	Show skills in slash menu	command menu dollar $ slash /
+Chat	Rich text composer	composer rich text tiptap bold italic markdown styled wysiwyg
+Chat	Send shortcut	enter return command ctrl multiline prompt new line composer
+Chat	Follow-up behavior	queue steer running turn send default behavior composer
+Chat	Open subagents and side chats in	subagent side chat linked thread click right panel side panel main view command ctrl middle click
+Maintenance	Provider update checks	installed cli versions newer available codex claude cursor grok fx kiro opencode
+Maintenance	Continue threads after restarts	resume running active interrupted work restart reboot machine crash desktop update automatically
+Maintenance	Keep awake while agents work	caffeinate sleep prevent stay awake power laptop lid inhibit
+Maintenance	Background activity	balanced performance battery saver advanced git fetch provider health refresh host power monitor idle policy
+Threads	New threads	default workspace mode draft local worktree
+Worktrees	Submodules	git submodule init recursive top-level none worktree t3.json
+Worktrees	Start from remote	new worktrees start remote origin latest fetched branch local
+Threads	Add project starts in	base directory folder browser path home
+Threads	Clone into host folders	ghq clone destination host owner repository root layout
+General	Unpin confirmation	ask before thread pinned section
+General	Archive confirmation	ask before thread second click inline action
+General	Delete confirmation	ask before thread chat history
+General	Terminal close confirmation	ask before delete stop process shell console history
+General	Quit shortcut	confirmation desktop app exit direct hold double click press twice
+Threads	Text generation model	generated thread titles source control content default provider
+Threads	Thread title instructions	generated thread titles prompt custom style naming rename regenerate
+About	Version	about check for updates download install upgrade release
+About	Update track	release channel stable latest nightly prerelease
+About	t3 command	cli terminal shell path install command line
+About	Mobile app	phone tablet iPhone iPad iOS Android App Store Google Play QR
+About	Welcome page	onboarding setup first run getting started agents import projects
+About	Privacy policy	telemetry analytics usage data tracking legal opt out
+Maintenance	Diagnostics	logs traces processes resource history failures spans cpu memory	Live Processes	Latest Failures	Most Common Failures	Slowest Spans	Top Span Names
+About	Open source licenses	Third-party notices
+Keybindings	Keybindings	keyboard shortcuts hotkeys commands bindings json
+Providers	Providers	ChatGPT account	agents cli codex claude cursor grok fx kiro opencode antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory codex_home shadow home endpoint arguments environment variables display name accent color custom favorite hidden auto compact native sessions import resume	ACP Registry
+Providers	Usage providers	usage sources CLIProxyAPI CLI proxy hub quota subscription limits management key add remove
+Providers	Text generators	model api api key openai openrouter anthropic ollama lm studio custom endpoint base url thread titles commit messages
+Providers	Health check interval	refresh availability versions auth state models background probes seconds off
+Scheduled tasks	Scheduled tasks
+Tools	MCP servers	tools mcp server add edit remove sign in sign out oauth gateway connector token revoke	import mcp servers claude codex grok cursor kiro antigravity config
+Browser	Agent browser access	allow disable enable open drive preview tools sessions project override
+Devices	Device sources	device hosts ssh remote mac mini identity key connection eas expo cloud simlock pool gateway local simulators
+Devices	Agents can use devices	allow simulator emulator ios android drive tools sessions
+Devices	Use devices	device hub simulator emulator ios android install start version
+Devices	Local simulators	simulator support xcode android studio sdk avd runtime
+Browser	Browser profiles
+Browser	Default browser profile
+Browser	Default browser viewport	preview size width height device desktop mobile rotate
+Browser	Default browser zoom	preview page scale tabs percent
+Browser	Default browser appearance	preview color scheme light dark system os
+Browser	Browser recording frame rate
+Browser	Show key presses in recordings	browser preview keyboard shortcuts keystrokes overlay capture
+Browser	Show mouse presses in recordings	browser preview clicks buttons drag overlay capture
+Browser	Open links in	links default browser in-app browser external open
+Browser	Search engine	address bar duckduckgo google bing brave kagi ecosia custom url
+Diffs & pull requests	Open pull requests in T3 Code	pr commit links GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps browser external click default pull request view panel
+Browser	Auto-show floating preview	agent opens browser device simulator pop into view hide
+Source control & issues	Automatically pull	auto pull default branch current checkout fast forward upstream
+Source control & issues	Remove agent credits when merging	pull request GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps squash co-authored-by attribution claude codex generated
+Source control & issues	Default merge method	pull request merge squash rebase last selected
+Source control & issues	Source control	Version Control	Server environment	version control git GitHub ghes enterprise Cursor Origin GitLab GitCafe TanStack Source src Forgejo gitea gt codeberg Bitbucket Azure DevOps hosting integrations credentials scan server environment
+Maintenance	Git fetch interval	automatic remote branch refresh background credentials security keys seconds off
+Worktrees	Worktree branch naming	static semantic prefix custom prompt instructions feat fix refactor chore
+Source control & issues	GitHub accounts and token	GitHub ghes enterprise gh auth account login user host switch multiple accounts disable sign in token personal access token pat api key credential
+Source control & issues	GitCafe credentials	GitCafe token credentials sign in
+Source control & issues	Bitbucket credentials	Bitbucket accessToken email apiToken token credentials sign in
+Source control & issues	Commit and pull request writing	repository conventions conventional commits custom instructions commit messages change pr pull request merge request titles descriptions body style prompt write my own
+Source control & issues	Follow pull request templates	repository pr pull request merge request change request description structure
+Source control & issues	Source control writer model	override generated commit change request pr titles descriptions branch bookmark
+Source control & issues	Review guides (beta)	pull request pr guided review guide tour beta experimental
+Source control & issues	Review guide model	pull request pr guided review guide brief maintainer
+Source control & issues	Review guide instructions	pull request pr guided review guide preferences taste prompt custom
+Projects	Actions	commands scripts setup run dev server checkout worktree t3.json import
+Projects	Repositories	tracked folders multi repo workspace code-workspace rescan add folder
+Sharing & access	Environment icon	machine glyph sidebar mac mini studio laptop desktop server cloud vm
+Environments	Local environment	turn off on disable enable local server agents remote only restart
+Sharing & access	Network access	expose backend remote pairing local machine interfaces host restart
+Sharing & access	Tailscale HTTPS	serve magicdns endpoint remote secure network
+Sharing & access	T3 Connect	managed tunnel cloud other devices remote tunnels limit t3 chat
+Sharing & access	Publish agent activity	mobile notifications live activities without t3 connect
+Sharing & access	MCP URL	outside agents chatgpt claude codex hosted bot oauth server address copy
+Sharing & access	Preview tunnel	localhost loopback port forwarding open on this device browser tabs stream security
+Sharing & access	This machine	connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint
+Environments	Linked environments	link peer another machine vps agents work there handoff pairing code
+Environments	Environments	add pair backend host code ssh config agent tunnel saved t3 connect
+Environments	Pull request sharing	pull request routing trusted environments shared credentials permissions read actions source control GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps
+Archive	Archived threads	restore reopen deleted history projects

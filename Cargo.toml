@@ -1,0 +1,79 @@
+[workspace]
+members = ["server"]
+resolver = "3"
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+[package]
+name = "g3code"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+g3-server = { path = "server" }
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "syntect"] }
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+clap.workspace = true
+async-channel = "2"
+base64 = "0.22"
+flate2 = "1.1"
+tempfile = "3"
+libc = "0.2"
+sha2 = "0.10"
+url = "2"
+tokio-util = { version = "0.7", features = ["codec"] }
+shlex = "1.3"
+glob = "0.3"
+regex = "1"
+markdown = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+neo_frizbee = { version = "0.13.3", features = ["match_end_col"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+open = "5"
+percent-encoding = "2"
+vt100 = "0.16"
+image = {version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"]}
+resvg = {version = "0.49", default-features = false, features = ["text"]}
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+mathra = { version = "1.12.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", features = ["composite"] }
+
+# GPUI's Metal renderer exposes its offscreen texture through this feature.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-kit = { version = "0.13", default-features = false, features = ["test-support"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+
+[features]
+capture = ["gpui-kit/test-support"]
+
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1

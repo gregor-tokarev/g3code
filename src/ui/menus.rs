@@ -1,0 +1,1968 @@
+use super::actions::ThreadSubmenu;
+mod branches;
+mod confirm;
+use super::*;
+pub(super) use branches::BranchCopy;
+mod commit;
+mod context;
+pub(super) use context::DesktopMenu;
+mod default_ref;
+mod edit;
+pub(super) use commit::{ChangeDraft, PushReview};
+pub(super) use edit::EditMenu;
+mod custom;
+mod folders;
+mod layout;
+mod move_thread;
+mod navigation;
+pub(super) use layout::branch_label;
+pub(super) use move_thread::MoveThread;
+pub(super) use navigation::MenuNavigation;
+mod palette;
+pub(super) use palette::{PaletteQuery, PaletteSearch};
+mod picker;
+mod projects;
+pub(super) use projects::DraftProjectPicker;
+mod search;
+pub(super) use custom::CustomSnooze;
+pub(super) use folders::{FolderBrowser, ProjectSources};
+pub(super) use picker::{MODES, ModelPickerState, model_rank};
+pub(super) use search::ProjectSearch;
+
+#[derive(Clone)]
+pub(super) struct Item {
+    pub(super) icon: &'static str,
+    pub(super) title: String,
+    pub(super) hint: String,
+    pub action: Act,
+}
+impl Workspace {
+    pub(super) fn disabled_result(&self, action: &Act) -> bool {
+        (matches!(self.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
+            && (!self.thread_action_enabled(action)
+                || matches!(action, Act::Panel(Panel::Linked)) && !self.has_links()
+                || matches!(action, Act::Panel(Panel::Agents)) && !self.has_subagents()))
+            || (self.menu == Some(Menu::AddProject)
+                && matches!(action, Act::Settings("Source control & issues")))
+    }
+
+    pub(super) fn move_menu_selection(&mut self, up: bool, cx: &App) {
+        let items = self.items(cx);
+        let count = items.len();
+        let mut pos = self.cursor;
+        for _ in 0..count {
+            pos = if pos >= count {
+                if up { count - 1 } else { 0 }
+            } else {
+                (pos + if up { count - 1 } else { 1 }) % count
+            };
+            if !self.disabled_result(&items[pos].action) {
+                self.menu_navigated = true;
+                self.cursor = pos;
+                if pos == 0 && self.menu != Some(Menu::Files)
+                    || self.menu == Some(Menu::Field(Field::Create)) && pos == 1
+                {
+                    self.menu_scroll.set_offset(Point::default());
+                } else if self.menu == Some(Menu::Models)
+                    && pos + 1 == count
+                    && let Some(entry) = self.menu_scroll.bounds_for_item(pos)
+                {
+                    // Keyboard navigation only reveals the final row. A wheel
+                    // can continue into the remaining bottom padding.
+                    let mut offset = self.menu_scroll.offset();
+                    let full_slot = self.model_picker.setting.is_some()
+                        && matches!(self.settings, Some("Threads" | "Projects"))
+                        && matches!(items[pos].action, Act::ToggleLegacyModels);
+                    let bottom =
+                        self.menu_scroll.bounds().bottom() - px(if full_slot { 0. } else { 4. });
+                    offset.y = offset
+                        .y
+                        .min(bottom - entry.bottom())
+                        .max(-self.menu_scroll.max_offset().y);
+                    self.menu_scroll.set_offset(offset);
+                } else if pos + 1 == count {
+                    self.menu_scroll.scroll_to_bottom();
+                } else if matches!(
+                    self.menu,
+                    Some(
+                        Menu::Palette
+                            | Menu::PaletteThread(..)
+                            | Menu::AddProject
+                            | Menu::Files
+                            | Menu::NewThread
+                    )
+                ) && let Some(entry) = self.menu_scroll.bounds_for_item(pos)
+                {
+                    // Keep the selected command inside the list's two fades.
+                    let view = self.menu_scroll.bounds();
+                    // In Ctrl+P the project name and the first file share a
+                    // layout entry. Only the file is a selectable result.
+                    let first_file = pos == 0 && self.menu == Some(Menu::Files);
+                    let top = entry.top() + if first_file { px(28.) } else { px(0.) };
+                    let pad =
+                        px(24.).min(((view.size.height - (entry.bottom() - top)) / 2.).max(px(0.)));
+                    let mut offset = self.menu_scroll.offset();
+                    if entry.bottom() + offset.y > view.bottom() - pad {
+                        offset.y = view.bottom() - pad - entry.bottom();
+                    } else if top + offset.y < view.top() + pad {
+                        offset.y = view.top() + pad - top;
+                    }
+                    offset.y = offset.y.clamp(-self.menu_scroll.max_offset().y, px(0.));
+                    self.menu_scroll.set_offset(offset);
+                } else {
+                    self.menu_scroll.scroll_to_item(pos);
+                }
+                if self.menu == Some(Menu::Models) {
+                    self.reveal_picker_row(
+                        pos,
+                        matches!(items[pos].action, Act::ToggleLegacyModels),
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    pub(in crate::ui) fn menu_navigation_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.menu else { return false };
+        if matches!(
+            menu,
+            Menu::Palette
+                | Menu::PaletteThread(..)
+                | Menu::AddProject
+                | Menu::Field(Field::Create | Field::Clone(_))
+        ) && self.palette_form_key(menu, key, window, cx)
+        {
+            return true;
+        }
+        if let Menu::Snooze(id) = menu
+            && key.key == "tab"
+            && self
+                .custom_snooze
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.thread == id)
+        {
+            self.act(Act::Dismiss, window, cx);
+            self.move_snooze_focus(id, key.modifiers.shift, window, cx);
+            return true;
+        }
+        if menu == Menu::Attachments && matches!(key.key.as_str(), "escape" | "tab") {
+            let primary = !self.model_picker.is_side();
+            self.act(Act::Dismiss, window, cx);
+            if primary {
+                self.area_focus.navigation["paperclip"].focus(window, cx);
+                if key.key == "tab"
+                    && !key.modifiers.shift
+                    && !self.draft_strip_key(key, window, cx)
+                {
+                    window.focus_next(cx);
+                }
+            }
+            return true;
+        }
+        if matches!(
+            menu,
+            Menu::DraftWorkspace | Menu::DraftHost | Menu::Attachments
+        ) {
+            let rows = self.items(cx);
+            let labels = rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>();
+            if let Some(next) = self.select_nav.next(key, self.cursor, &labels) {
+                self.cursor = next;
+                self.menu_navigated = true;
+                cx.notify();
+                return true;
+            }
+            if matches!(key.key.as_str(), "enter" | "space") {
+                if let Some(row) = rows.get(self.cursor) {
+                    self.act(row.action.clone(), window, cx);
+                }
+                return true;
+            }
+            if key.key == "tab" {
+                self.act(Act::Dismiss, window, cx);
+                return true;
+            }
+        }
+        if key.key == "escape"
+            && self.flyout.is_none()
+            && let Menu::Title(id) = menu
+            && self.selected == Some(id)
+        {
+            self.act(Act::Dismiss, window, cx);
+            self.area_focus.navigation["title"].focus(window, cx);
+            return true;
+        }
+        if menu == Menu::Branches && self.branch_picker_key(key, window, cx) {
+            return true;
+        }
+        if !matches!(
+            menu,
+            Menu::Palette
+                | Menu::NewThread
+                | Menu::Themes
+                | Menu::Appearance
+                | Menu::PaletteThread(..)
+                | Menu::AddProject
+                | Menu::Field(Field::Clone(_) | Field::Project | Field::Create)
+        ) {
+            return self.thread_menu_key(&key.key, window, cx);
+        }
+        let empty = self.query.read(cx).value().is_empty();
+        if key.key == "backspace" && empty && !self.back_menu.is_empty() {
+            self.pop_palette(menu, true, window, cx);
+            return true;
+        }
+        if matches!(
+            menu,
+            Menu::Palette
+                | Menu::AddProject
+                | Menu::NewThread
+                | Menu::Themes
+                | Menu::Appearance
+                | Menu::PaletteThread(..)
+        ) && !key.modifiers.modified()
+            && matches!(key.key.as_str(), "home" | "end")
+        {
+            // Start outside the list to reach the first or last enabled row.
+            self.cursor = usize::MAX;
+            self.move_menu_selection(key.key == "end", cx);
+            cx.notify();
+            // The key also moves the caret when the search field has focus.
+            return !self.query.read(cx).focus_handle(cx).is_focused(window);
+        }
+        // A typed filter and a pushed view clear the highlight. Enter still
+        // accepts the leading match, but the first Down should land on it.
+        if matches!(menu, Menu::Palette | Menu::PaletteThread(..))
+            && key.key == "enter"
+            && (self.cursor == usize::MAX || (self.cursor == 0 && !self.menu_navigated))
+        {
+            if let Some(first) = self
+                .items(cx)
+                .into_iter()
+                .find(|item| !self.disabled_result(&item.action))
+            {
+                self.activate(first.action, window, cx);
+            }
+            return true;
+        }
+        if key.key == "down"
+            && self.cursor == 0
+            && !self.menu_navigated
+            && (matches!(
+                menu,
+                Menu::Themes | Menu::Appearance | Menu::PaletteThread(..)
+            ) || ((menu == Menu::AddProject || menu == Menu::Palette && !empty)
+                && self.query.read(cx).focus_handle(cx).is_focused(window)))
+        {
+            self.menu_navigated = true;
+            self.menu_scroll.set_offset(Point::default());
+            if matches!(
+                menu,
+                Menu::Palette | Menu::PaletteThread(..) | Menu::AddProject
+            ) && self
+                .items(cx)
+                .first()
+                .is_some_and(|item| self.disabled_result(&item.action))
+            {
+                self.move_menu_selection(false, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        if menu == Menu::Palette && key.modifiers.modified() {
+            let chord = shortcuts::chord(key);
+            let command = self.bound_command(&chord, window, cx);
+            let binding = self
+                .state
+                .options
+                .keybindings
+                .get("thread.pin")
+                .map_or("Mod+Shift+P", String::as_str);
+            if binding == chord
+                && let Some(Item {
+                    icon: "palette-project" | "palette-new",
+                    action: Act::New(Some(id)),
+                    ..
+                }) = self.items(cx).get(self.cursor)
+            {
+                self.toggle_project_pin(*id);
+                cx.notify();
+                return true;
+            }
+            if let Some(n) = (1..=9).find(|&n| self.jump_binding(n) == chord)
+                && let Some(&Some(id)) = self.picker_projects.get(n - 1)
+                && self.items(cx).iter().any(|item| {
+                    item.icon == "palette-new" && matches!(item.action,Act::New(Some(p)) if p==id)
+                })
+            {
+                self.act(Act::New(Some(id)), window, cx);
+                return true;
+            }
+            let choice = self.items(cx).into_iter().find(|item| match item.action {
+                Act::Menu(Menu::NewThread) => command == Some("chat.new"),
+                Act::New(_) if item.icon == "square-pen" => command == Some("chat.newLocal"),
+                Act::New(None) => command == Some("chat.newWithoutProject"),
+                _ => false,
+            });
+            if let Some(item) = choice {
+                self.activate(item.action, window, cx);
+                return true;
+            }
+            if command == Some("chat.copy") {
+                self.act(Act::CopyReference, window, cx);
+                return true;
+            }
+            if self.current().is_some_and(|t| !t.unsent) && command == Some("chat.find") {
+                self.act(Act::Menu(Menu::FindHere), window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pop_palette(
+        &mut self,
+        from: Menu,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let show_first = match from {
+            Menu::NewThread => self.cursor != usize::MAX,
+            // Opening a directory clears its visible highlight. Back still
+            // remembers that the user navigated until they edit the path.
+            Menu::AddProject | Menu::PaletteThread(..) | Menu::Field(Field::Project) => {
+                self.menu_navigated
+            }
+            Menu::Field(Field::Create) => {
+                self.cursor > 0
+                    || self
+                        .folders
+                        .controls
+                        .as_ref()
+                        .is_some_and(|buttons| buttons.name_option != 0)
+            }
+            _ => false,
+        };
+        self.act(Act::MenuBack, window, cx);
+        // A highlighted project option keeps the highlight visible when the
+        // preceding query is restored. Wait for its input-change notification.
+        if show_first
+            && let Some(previous @ (Menu::Palette | Menu::PaletteThread(..) | Menu::AddProject)) =
+                self.menu
+        {
+            cx.defer_in(window, move |this, _, cx| {
+                if this.menu == Some(previous) {
+                    this.cursor = 0;
+                    this.menu_navigated = true;
+                    cx.notify();
+                }
+            });
+            return;
+        }
+        if self.menu != Some(Menu::Palette)
+            || !keyboard && !matches!(from, Menu::AddProject | Menu::PaletteThread(..))
+        {
+            return;
+        }
+        // The input change triggered by replacing the query resets the cursor.
+        // Apply the restored selection after that notification.
+        cx.defer_in(window, |this, _, cx| {
+            if this.menu == Some(Menu::Palette) && this.query.read(cx).value().is_empty() {
+                this.cursor = usize::MAX;
+                this.menu_navigated = false;
+                cx.notify();
+            }
+        });
+    }
+
+    pub(super) fn show_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu(menu, None, window, cx);
+    }
+
+    pub(super) fn composer_menu(
+        &mut self,
+        menu: Menu,
+        side: Option<Id>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu(menu, side, String::new(), window, cx);
+    }
+
+    pub(super) fn open_menu(
+        &mut self,
+        menu: Menu,
+        side: Option<Id>,
+        filter: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_picker.side = side;
+        self.prepare_thread_menu(menu, cx);
+        self.folders.palette_query = false;
+        self.flyout = None;
+        self.find = if menu == Menu::FindHere {
+            Default::default()
+        } else {
+            self.suspended_find(cx)
+        };
+        self.highlight = None;
+        self.menu_anchor = if matches!(menu, Menu::Title(_)) {
+            let b = self.title_bounds.get();
+            point(b.left() + px(4.), b.bottom() + px(1.))
+        } else {
+            window.mouse_position()
+        };
+        self.menu_scroll = ScrollHandle::new();
+        let focus_effort = menu == Menu::Effort;
+        let menu = if focus_effort { Menu::Models } else { menu };
+        if matches!(menu, Menu::Palette | Menu::Files | Menu::Contents) {
+            self.area_focus.palette_return = window.focused(cx).filter(|focus| {
+                focus != &self.focus && focus != &self.query.read(cx).focus_handle(cx)
+            });
+        }
+        self.menu = Some(menu);
+        if menu == Menu::ConfirmPush && !self.prepare_push() {
+            self.menu = None;
+            self.toast = Some("No push destination. Check your remote and branch.".into());
+            return;
+        }
+        if matches!(
+            menu,
+            Menu::Snooze(_)
+                | Menu::Thread(_)
+                | Menu::Header(_)
+                | Menu::Title(_)
+                | Menu::Palette
+                | Menu::PaletteThread(_, ThreadSubmenu::Snooze)
+        ) {
+            self.custom_snooze.origin = None;
+            // The visible times stay fixed during navigation. Relative durations
+            // are still resolved against the clock at the time of selection.
+            self.custom_snooze.preset_times = self
+                .snooze_options()
+                .into_iter()
+                .map(|(label, time, _)| (label, time))
+                .collect();
+        }
+        if let Menu::Thread(id) | Menu::Title(id) | Menu::Header(id) = menu
+            && self.selected != Some(id)
+            && self
+                .state
+                .threads
+                .iter()
+                .any(|t| t.id == id && t.has_checkout_selection() && t.project.is_some())
+        {
+            self.request(Request::Workspace(id, WorkspaceAction::Status));
+        }
+        if matches!(menu, Menu::Mcp | Menu::DeviceSetup) {
+            self.back_menu.clear();
+            self.focus.focus(window, cx);
+            return;
+        }
+        self.find_offset = 0;
+        self.menu_navigated = false;
+        self.cursor = 0;
+        if menu.asks_confirmation() || self.default_ref_warning().is_some() {
+            self.menu_navigated = window.last_input_was_keyboard();
+            self.focus.focus(window, cx);
+            return;
+        }
+        if matches!(menu, Menu::Title(_) | Menu::Attachments) && window.last_input_was_keyboard() {
+            self.menu_navigated = true;
+        } else if matches!(
+            menu,
+            Menu::Attachments
+                | Menu::Thread(_)
+                | Menu::Header(_)
+                | Menu::Title(_)
+                | Menu::Snooze(_)
+        ) {
+            self.cursor = usize::MAX;
+        }
+        if matches!(menu, Menu::Projects | Menu::NewThread) {
+            self.start_project_picker(menu, cx);
+        } else if menu == Menu::Palette {
+            // The scratch destination has its own shortcut and does not
+            // take a number from the project suggestions.
+            self.start_project_picker(Menu::Palette, cx);
+            self.cursor = 0;
+        }
+        self.palette_search = Default::default();
+        let mut text = match menu {
+            Menu::Palette | Menu::PaletteThread(..) => filter,
+            Menu::AddProject => std::mem::take(&mut self.project_sources.source_filter),
+            _ => String::new(),
+        };
+        let search_placeholder;
+        let placeholder = match menu {
+            Menu::Models => "Search models...",
+            Menu::FilterProjects => "Search projects...",
+            Menu::Projects => "Search projects…",
+            Menu::Move(_) => {
+                self.move_thread = Default::default();
+                "Search projects"
+            }
+            Menu::Themes
+            | Menu::Appearance
+            | Menu::PaletteThread(..)
+            | Menu::AddProject
+            | Menu::NewThread => "Search...",
+            Menu::Palette => "Search commands, projects, and threads…",
+            Menu::FindHere if self.panel == Some(Panel::Diff) => "Find in diff…",
+            Menu::FindHere => "Find in thread",
+            Menu::Field(field) => match field {
+                Field::AttachFolder => "Folder path on server",
+                Field::Import => {
+                    "Full path to a Codex, Claude or Pi JSONL transcript on the server"
+                }
+                Field::Compare => "Base branch or commit to compare with HEAD",
+                Field::CommitDiff => "Commit hash",
+                Field::Promote(_) => "Project name",
+                Field::Wake(_) => {
+                    self.custom_snooze.reset_dialog();
+                    self.query.update(cx, |q, cx| {
+                        q.set_value("2", window, cx);
+                        q.set_placeholder("", window, cx);
+                    });
+                    self.focus.focus(window, cx);
+                    return;
+                }
+                Field::ProjectName(id) => {
+                    text = self.project_name(Some(id));
+                    "Project name"
+                }
+                Field::Schedule => "Delay in minutes, daily HH:MM, or every 30m",
+                Field::Project => {
+                    text = self.project_root();
+                    "Search..."
+                }
+                Field::Create => "Project name",
+                Field::Clone(false) => "Enter Git clone URL",
+                Field::Clone(true) => "Enter GitHub repository (owner/repo)",
+
+                Field::Labels(id) => {
+                    if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
+                        text = t.labels.join(", ");
+                    }
+                    "Labels separated by commas"
+                }
+                Field::Model => "Model ID",
+                Field::Ask(..) => "Your answer",
+                Field::Comment(_) => "Write a review comment for the agent…",
+                Field::Commit => "Commit message for staged changes",
+                Field::CommitChanges => "Leave empty to auto-generate",
+                Field::Worktree => {
+                    text = self.start_worktree(cx);
+                    "New branch name"
+                }
+                Field::Attach => "File path on server",
+                Field::Pr => "Pull request title",
+                Field::LinkPull(_) => "Pull request URL or #42",
+            },
+            Menu::Branches => {
+                self.workspace(WorkspaceAction::Branches);
+                "Search refs..."
+            }
+            Menu::Files | Menu::Contents => {
+                search_placeholder = self.begin_search(menu, cx);
+                &search_placeholder
+            }
+            Menu::Scripts => {
+                self.workspace(WorkspaceAction::Scripts);
+                "Project actions"
+            }
+            Menu::ConfirmOrganize(_, Section::Archived) => "Archive this thread?",
+            Menu::ConfirmOrganize(..) => "Unpin this thread?",
+            Menu::ConfirmTerminal(_) => "Close this terminal and stop any running processes?",
+            Menu::ConfirmQuit if self.desktop_running_agents(cx) => {
+                "Quitting can stop running agents on this device or over SSH. Quit anyway?"
+            }
+            Menu::ConfirmQuit if self.disconnected => {
+                "Disconnected. Save unsent work locally before quitting?"
+            }
+            Menu::ConfirmQuit
+                if self.unfinished_diff(cx) || self.docs.values().any(|doc| doc.reviewing(cx)) =>
+            {
+                "Discard unfinished file comments and quit?"
+            }
+            Menu::ConfirmQuit => "Unsaved files or running agents. Quit anyway?",
+            Menu::ConfirmReload(id) if self.docs.get(&id).is_some_and(|doc| doc.reviewing(cx)) => {
+                "Discard the unfinished comment and reopen from disk?"
+            }
+            Menu::ConfirmReload(_) => "Discard changes and reopen from disk?",
+            Menu::ConfirmRewind(..) => "Remove this prompt and later messages? Files are kept.",
+            Menu::ConfirmPush => "Push changes?",
+            Menu::ConfirmDelete(_) => "Delete this conversation permanently?",
+            Menu::ConfirmScript(_) => "Run this command in your workspace?",
+            _ => "Search…",
+        };
+        if menu == Menu::DraftWorkspace && self.previous_worktree().is_some() {
+            self.workspace(WorkspaceAction::Branches);
+        }
+        if matches!(
+            menu,
+            Menu::DraftWorkspace | Menu::DraftHost | Menu::Attachments
+        ) {
+            self.select_nav = Default::default();
+            if menu != Menu::Attachments {
+                self.cursor = self.draft_selection(menu, cx);
+            }
+            self.focus.focus(window, cx);
+            return;
+        }
+        if menu == Menu::FilterProjects {
+            self.picker_projects = self.scope_project_ids().into_iter().map(Some).collect();
+            self.cursor = self.scope_cursor();
+        }
+        if menu == Menu::Field(Field::Project) {
+            self.start_folders(&text, None);
+        }
+        if matches!(menu, Menu::AddProject | Menu::Field(Field::Create)) {
+            self.request(Request::ProjectSources);
+        }
+        if menu == Menu::AddProject
+            && matches!(self.back_menu.last(), Some((Menu::Field(Field::Create), _)))
+        {
+            // Add existing project replaces New project. Repeatedly switching
+            // between these two views must not grow the Back stack.
+            self.back_menu.pop();
+            if matches!(self.back_menu.last(), Some((Menu::AddProject, _))) {
+                self.back_menu.pop();
+                // Restore the first row only when returning to the source
+                // picker. Opening it from the palette starts unselected.
+                cx.defer_in(window, |this, _, cx| {
+                    if this.menu == Some(Menu::AddProject) {
+                        this.cursor = 0;
+                        this.menu_navigated = true;
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        if matches!(menu, Menu::Field(Field::Clone(_) | Field::Create)) {
+            self.folders = Default::default();
+        }
+        self.query.update(cx, |q, cx| {
+            q.set_value(text, window, cx);
+            if menu == Menu::Field(Field::Project) {
+                q.set_scroll_offset(point(px(-1_000_000.), px(0.)), cx);
+            }
+            q.set_placeholder(placeholder.to_owned(), window, cx);
+            if matches!(menu, Menu::Files | Menu::Contents) && self.current().is_none() {
+                self.focus.focus(window, cx);
+            } else {
+                q.focus(window, cx);
+            }
+            if menu == Menu::Field(Field::Worktree) {
+                q.select_all(window, cx);
+            }
+        });
+        if let Menu::Field(field @ (Field::CommitChanges | Field::Pr)) = menu {
+            self.start_change(field == Field::Pr, window, cx);
+        }
+        if matches!(menu, Menu::Models | Menu::Permissions) {
+            self.start_picker(focus_effort, side, window, cx);
+        }
+    }
+    pub(super) fn submit_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Menu::Field(field)) = self.menu else {
+            return;
+        };
+        let value = self.query.read(cx).value().trim().to_string();
+        if value.is_empty() && !matches!(field, Field::Labels(_) | Field::Wake(_)) {
+            return;
+        }
+        let action = match field {
+            Field::Import => {
+                let id = Id::new_v4();
+                self.pending = Some(id);
+                Act::Request(Request::Import {
+                    id,
+                    project: self.current().and_then(|t| t.project),
+                    path: value.into(),
+                })
+            }
+            Field::Compare => Act::Work(WorkspaceAction::Compare(
+                value,
+                self.state.options.ignore_whitespace,
+            )),
+            Field::CommitDiff => Act::Work(WorkspaceAction::ShowCommit(value)),
+            Field::Promote(id) => Act::Request(Request::Edit(id, Edit::Promote(value))),
+            Field::Wake(id) => return self.submit_snooze(id, &value, window, cx),
+            Field::ProjectName(id) => Act::Request(Request::RenameProject(id, value)),
+            Field::Schedule => {
+                let Some(id) = self.selected else {
+                    return;
+                };
+                let prompt = self.composer.read(cx).value().to_string();
+                if prompt.trim().is_empty() {
+                    self.toast =
+                        Some("Write a prompt in the composer before scheduling it.".into());
+                    cx.notify();
+                    return;
+                }
+                let schedule = if let Some(clock) = value.strip_prefix("daily ") {
+                    Schedule::FixedTime {
+                        time_of_day: clock.into(),
+                        weekdays: Vec::new(),
+                    }
+                } else if let Some(minutes) = value
+                    .strip_prefix("every ")
+                    .and_then(|t| t.trim_end_matches('m').parse::<u64>().ok())
+                {
+                    Schedule::Interval {
+                        every_ms: minutes.saturating_mul(60000),
+                    }
+                } else if let Ok(minutes) = value.parse::<u32>()
+                    && (1..=5256000).contains(&minutes)
+                {
+                    Schedule::Once {
+                        run_at: (chrono::Utc::now() + chrono::Duration::minutes(minutes.into()))
+                            .to_rfc3339(),
+                    }
+                } else {
+                    self.toast = Some("Use a delay in minutes, daily 09:00, or every 30m.".into());
+                    cx.notify();
+                    return;
+                };
+                if let Err(err) = schedule.after(now()) {
+                    self.toast = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                self.settings = Some("Scheduled tasks");
+                Act::Request(Request::Task(
+                    id,
+                    TaskAction::Create(
+                        Box::new(schedule),
+                        api::Prompt {
+                            agent_origin: false,
+                            id: Id::new_v4(),
+                            text: self.reply_prompt(id, &prompt),
+                            files: self.attachments.get(&id).cloned().unwrap_or_default(),
+                            selection: self.selection.clone(),
+                        },
+                    ),
+                ))
+            }
+            Field::Create => {
+                self.create_named_project(value, cx);
+                return;
+            }
+            Field::Clone(github) => {
+                self.clone_destination(value, github, window, cx);
+                return;
+            }
+            Field::Project => {
+                self.submit_folder(cx);
+                return;
+            }
+
+            Field::Labels(id) => Act::Request(Request::Edit(
+                id,
+                Edit::Label(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ),
+            )),
+            Field::Model => Act::Choose(Selection {
+                model: value,
+                ..self.picker_selection().clone()
+            }),
+            Field::Ask(id, q) => Act::Request(Request::Answer(id, q, value)),
+            Field::Comment(id) => {
+                if self.selected != Some(id) {
+                    return;
+                }
+                let Some(context) = self.review_line.take() else {
+                    return;
+                };
+                Act::AppendComment(format!("{context}\n{value}"))
+            }
+            Field::Commit => Act::Work(WorkspaceAction::Commit(value)),
+            Field::Worktree => {
+                let Some(action) = self.worktree_action(&value) else {
+                    return;
+                };
+                Act::Work(action)
+            }
+            Field::Attach | Field::AttachFolder => Act::AddFile(PathBuf::from(value)),
+            Field::LinkPull(id) => {
+                if self.selected != Some(id)
+                    || self.linking.is_some()
+                    || LinkedPull::reference(&value, self.status.github.as_deref()).is_err()
+                {
+                    return;
+                }
+                match self
+                    .client
+                    .send(Request::Workspace(id, WorkspaceAction::LinkPull(value)))
+                {
+                    Ok(key) => self.linking = Some(key),
+                    Err(err) => self.toast = Some(err.to_string()),
+                }
+                cx.notify();
+                return;
+            }
+            Field::Pr | Field::CommitChanges => return,
+        };
+        self.act(action, window, cx);
+    }
+    pub(super) fn draft_selection(&self, menu: Menu, cx: &App) -> usize {
+        if menu == Menu::DraftHost {
+            self.draft_hosts(cx)
+                .iter()
+                .position(|h| h.current)
+                .unwrap_or_default()
+        } else {
+            usize::from(self.current().is_some_and(|t| t.planned_worktree.is_some()))
+        }
+    }
+    pub(super) fn items(&self, cx: &App) -> Vec<Item> {
+        match self.menu {
+            Some(menu @ (Menu::AddProject | Menu::PaletteThread(..))) => {
+                self.submenu_results(menu, cx).1
+            }
+            Some(menu) => self.items_for(menu, cx),
+            None => Vec::new(),
+        }
+    }
+    pub(super) fn items_for(&self, menu: Menu, cx: &App) -> Vec<Item> {
+        use Menu as M;
+        const APPEARANCE_MODES: [(&str, &str); 3] =
+            [("monitor", "System"), ("sun", "Light"), ("moon", "Dark")];
+        // Context menus are also the source of the palette's thread commands.
+        // Filter the resulting palette rows, never their source menu.
+        let query = match menu {
+            Menu::Header(_) | Menu::CopyThread(_) | Menu::Snooze(_) | Menu::AutoSettle(_) => {
+                String::new()
+            }
+            _ => self.query.read(cx).value().to_lowercase(),
+        };
+        let mut items = Vec::new();
+        let mut candidates = Vec::new();
+        let mut add = |icon: &'static str, title: &str, hint: &str, action: Act| {
+            let aliases = match action {
+                Act::Menu(M::Field(Field::Create)) if menu == M::AddProject => {
+                    "new project create empty repository git init"
+                }
+                Act::Menu(M::Field(Field::Create)) => {
+                    "new project create project empty repository repo git init"
+                }
+                Act::Menu(M::NewThread) => "new thread project pick choose select",
+                Act::New(_) if icon == "square-pen" => "new thread chat create draft",
+                Act::New(None) => "new thread no project without project none chat",
+                Act::Menu(M::Field(Field::Project)) if menu == M::AddProject => {
+                    "local folder directory browse"
+                }
+                Act::Menu(M::Field(Field::Clone(_))) if menu == M::AddProject => {
+                    "clone remote repository repo git"
+                }
+                Act::Settings("Source control & issues") if menu == M::AddProject => {
+                    "clone remote repository repo git github setup required"
+                }
+                Act::Menu(M::AddProject) => {
+                    "folder directory browse clone remote repository repo git github cursor origin gitlab gitcafe tanstack source forgejo gitea bitbucket azure devops url environment"
+                }
+                Act::Menu(M::Mcp) => {
+                    "connector another app poke claude chatgpt grok muse instinct openclaw hermes"
+                }
+                Act::Menu(M::Files) => "open file file picker find file quick open",
+                Act::Menu(M::Themes) => "appearance colors palette",
+                Act::CopyReference if title == "Copy PR link" => "copy pull request link reference",
+                Act::CopyReference => "copy thread thread id reference",
+                Act::Menu(M::Field(Field::LinkPull(_))) => "link pull request pr attach stack",
+                Act::Panel(Panel::Linked) => "pull requests issues linked stack prs",
+                Act::Panel(Panel::Agents) => "agents delegated children lineage",
+                Act::Request(Request::Edit(_, Edit::ClearSession)) => {
+                    "restart reset reload agent session skills plugins mcp"
+                }
+                Act::Menu(M::Appearance) => "light dark system mode toggle",
+                Act::Settings("Create theme") => "appearance colors palette customize",
+                Act::Appearance(_) => "mode",
+                Act::Menu(M::Contents) => {
+                    "search project find in files grep content search text search"
+                }
+                Act::Inbox(false) => "bugs tracker github triage",
+                Act::Inbox(true) => {
+                    "pr prs merge requests mr mrs github cursor origin gitlab gitcafe tanstack source forgejo bitbucket azure devops review branch"
+                }
+                Act::Workflows => "workflows workflow runs automation definitions schedule",
+                Act::CopyPromptLink(_) if title.ends_with("and model") => {
+                    "copy share prompt link repository model"
+                }
+                Act::CopyPromptLink(_) => "copy share prompt link",
+                Act::ProjectSettings(_) => {
+                    "project settings name icon scripts model workspace grouping checkout remove t3.json"
+                }
+                _ => "",
+            };
+            if matches!(menu, M::Palette | M::AddProject) && !query.trim().is_empty() {
+                candidates.push((
+                    Item {
+                        icon,
+                        title: title.into(),
+                        hint: hint.into(),
+                        action,
+                    },
+                    aliases,
+                ));
+                return;
+            }
+            if matches!(
+                menu,
+                M::Field(_)
+                    | M::Attachments
+                    | M::DraftWorkspace
+                    | M::DraftHost
+                    | M::ConfirmRewind(..)
+                    | M::ConfirmOrganize(..)
+                    | M::ConfirmTerminal(_)
+                    | M::ConfirmQuit
+                    | M::ConfirmReload(_)
+                    | M::ConfirmDelete(_)
+                    | M::ConfirmSelection(_)
+                    | M::ConfirmPush
+                    | M::ConfirmScript(_)
+            ) || matches!(action, Act::FindPage(_) | Act::Setting(..))
+                || matches!(&action,Act::Choose(sel) if sel.model.to_lowercase().contains(&query))
+                || format!("{title} {hint} {aliases}")
+                    .to_lowercase()
+                    .contains(query.trim_start_matches('>').trim())
+            {
+                items.push(Item {
+                    icon,
+                    title: title.into(),
+                    hint: hint.into(),
+                    action,
+                });
+            }
+        };
+        match menu {
+            M::Mcp | M::DeviceSetup => {}
+            M::Attachments => {
+                add("file", "Files…", "", Act::Browse(false));
+                add("folder", "Folder…", "", Act::BrowseFolder);
+            }
+            M::FindHere if self.panel == Some(Panel::Diff) => {
+                const PAGE: usize = 100;
+                if self.find_offset > 0 {
+                    add(
+                        "chevron-left",
+                        "Previous matches",
+                        "",
+                        Act::FindPage(self.find_offset.saturating_sub(PAGE)),
+                    );
+                }
+                let mut results = self
+                    .diff
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| !line.is_empty() && line.to_lowercase().contains(&query))
+                    .skip(self.find_offset);
+                for (index, line) in results.by_ref().take(PAGE) {
+                    add(
+                        "file-diff",
+                        line,
+                        &format!("Line {}", index + 1),
+                        Act::RevealLine(index),
+                    );
+                }
+                if results.next().is_some() {
+                    add(
+                        "chevron-right",
+                        "More matches",
+                        "",
+                        Act::FindPage(self.find_offset + PAGE),
+                    );
+                }
+            }
+            M::FindHere => {}
+            M::FilterProjects => return self.project_scope_items(&query),
+            M::Themes => {
+                for &theme in settings::THEMES {
+                    add(
+                        "palette",
+                        theme,
+                        if theme == self.preference("theme-name", "T3 Code") {
+                            "Current"
+                        } else {
+                            ""
+                        },
+                        Act::Theme(theme),
+                    );
+                }
+            }
+            M::Appearance => {
+                let chosen = self.appearance_mode();
+                for (icon, name) in APPEARANCE_MODES {
+                    add(
+                        icon,
+                        name,
+                        if name == chosen { "Current" } else { "" },
+                        Act::Appearance(name),
+                    );
+                }
+            }
+            M::AddProject => {
+                add(
+                    "folder-git-2",
+                    "New project",
+                    "Start a new Git repository from a name",
+                    Act::Menu(M::Field(Field::Create)),
+                );
+                add(
+                    "folder-plus",
+                    "Local folder",
+                    &if self.other_hosts(cx).is_empty() && !self.client.remote {
+                        "Browse a folder on disk".into()
+                    } else {
+                        format!("Browse folders on {}", self.desktop_host_name(cx))
+                    },
+                    Act::Menu(M::Field(Field::Project)),
+                );
+                add(
+                    "link",
+                    "Git URL",
+                    "Clone from a remote URL",
+                    Act::Menu(M::Field(Field::Clone(false))),
+                );
+                if self.offer_github() {
+                    add(
+                        "github",
+                        "GitHub repository",
+                        "Clone GitHub owner/repo",
+                        if self.project_sources.github_available() {
+                            Act::Menu(M::Field(Field::Clone(true)))
+                        } else {
+                            Act::Settings("Source control & issues")
+                        },
+                    );
+                }
+                for (id, host) in self.other_hosts(cx) {
+                    add(
+                        host.machine_glyph(),
+                        &format!("Add project on {}…", host.desktop_host_name(cx)),
+                        "Choose a folder or clone a repository",
+                        Act::HostAdd(id),
+                    );
+                }
+                if !candidates.is_empty() {
+                    return ProjectSources::filter(candidates, &query);
+                }
+            }
+            M::Projects | M::NewThread => return self.project_picker_items(menu, &query, cx),
+            M::Pull(id, key) => {
+                if let Some(pull) = self
+                    .current()
+                    .filter(|t| t.id == id)
+                    .and_then(|t| t.linked_pulls.iter().find(|p| p.key == key))
+                {
+                    add("link", "Copy link", "", Act::Copy(pull.url.clone()));
+                    add(
+                        "arrow-up-right",
+                        "Open",
+                        "",
+                        Act::OpenPull(pull.url.clone()),
+                    );
+                    add(
+                        "unlink-2",
+                        "Unlink from thread",
+                        "",
+                        Act::Request(Request::Edit(id, Edit::UnlinkPull(pull.url.clone()))),
+                    );
+                }
+            }
+            M::Palette => {
+                for (id, host) in self.other_hosts(cx) {
+                    add(
+                        host.machine_glyph(),
+                        &format!("Open {}", host.desktop_host_name(cx)),
+                        "Environments",
+                        Act::HostOpen(id),
+                    );
+                }
+                for (i, data) in self.recovery.iter().enumerate() {
+                    add(
+                        "copy",
+                        &format!("Copy unsaved work {}", i + 1),
+                        "Recovery",
+                        Act::Copy(data.clone()),
+                    );
+                }
+                if let Some(t) = self.current() {
+                    add(
+                        "square-pen",
+                        &format!("New thread in {}", self.project_name(t.project)),
+                        &shortcuts::label(self.binding("chat.newLocal")),
+                        Act::New(t.project),
+                    );
+                }
+                if self.selected.is_some() || !self.state.projects.is_empty() {
+                    add(
+                        "square-pen",
+                        "New thread in...",
+                        "›",
+                        Act::Menu(M::NewThread),
+                    );
+                }
+                if self.state.scratch_workspace_root.is_some() {
+                    add(
+                        "message-square-dashed",
+                        "New thread without a project",
+                        &shortcuts::label(self.binding("chat.newWithoutProject")),
+                        Act::New(None),
+                    );
+                }
+                add(
+                    "bug",
+                    "Triage an issue",
+                    "An agent investigates a T3 Code problem and helps file an issue",
+                    Act::Triage,
+                );
+                if self.current().is_some_and(|t| !t.unsent) {
+                    add(
+                        "text-search",
+                        "Find in current thread",
+                        &shortcuts::label(self.binding("chat.find")),
+                        Act::Menu(Menu::FindHere),
+                    );
+                }
+                if let Some(t) = self.current()
+                    && let Some(prompt) =
+                        chat::link_prompt(&api::prompt_label(&self.composer.read(cx).value()))
+                {
+                    add(
+                        "link",
+                        "Copy prompt link",
+                        "",
+                        Act::CopyPromptLink(chat::prompt_url(prompt, None, None)),
+                    );
+                    if let Some(repo) = self
+                        .state
+                        .projects
+                        .iter()
+                        .find(|p| Some(p.id) == t.project)
+                        .and_then(|p| p.repository.as_ref())
+                        .and_then(ProjectRepository::prompt_link_target)
+                        .or_else(|| self.status.github.clone())
+                    {
+                        let selection = (self.has_composer_model(t, &self.selection)
+                            || self.retained_unavailable_model(t))
+                        .then(|| {
+                            let driver = match self.driver_for(&self.selection.provider) {
+                                "Codex" => "codex",
+                                "Claude" => "claudeAgent",
+                                "OpenCode" => "opencode",
+                                "Cursor" => "cursor",
+                                "Kiro" => "kiro",
+                                "Pi" => "pi",
+                                "Grok" => "grok",
+                                "Muse" => "muse",
+                                _ => "acpRegistry",
+                            };
+                            (driver, self.selection.model.as_str())
+                        });
+                        add(
+                            "link",
+                            "Copy prompt link with repo and model",
+                            "",
+                            Act::CopyPromptLink(chat::prompt_url(prompt, Some(&repo), selection)),
+                        );
+                    }
+                }
+                if let Some(target) = self.active_reference() {
+                    add(
+                        "link",
+                        target.title,
+                        &target.description,
+                        Act::CopyReference,
+                    );
+                }
+                if let Some(t) = self.current().filter(|t| !t.unsent) {
+                    add(
+                        "link-2",
+                        "Link pull request to thread",
+                        "",
+                        Act::Menu(M::Field(Field::LinkPull(t.id))),
+                    );
+                    add("link-2", "Show linked items", "", Act::Panel(Panel::Linked));
+                    add("bot", "Show subagents", "", Act::Panel(Panel::Agents));
+                    add(
+                        "rotate-ccw",
+                        "Restart agent session",
+                        "",
+                        Act::Request(Request::Edit(t.id, Edit::ClearSession)),
+                    );
+                    self.add_thread_commands(t.id, &query, cx, &mut add);
+                }
+                add(
+                    "file-search",
+                    "Go to file",
+                    &shortcuts::label(self.binding("files.open")),
+                    Act::Menu(M::Files),
+                );
+                add(
+                    "text-search",
+                    "Search project contents",
+                    &shortcuts::label(self.binding("files.search")),
+                    Act::Menu(M::Contents),
+                );
+                add(
+                    "folder-git-2",
+                    "New project",
+                    "",
+                    Act::Menu(M::Field(Field::Create)),
+                );
+                add("folder-plus", "Add project", "", Act::Menu(M::AddProject));
+                add(
+                    "palette",
+                    "Change theme",
+                    &shortcuts::label(self.binding("theme.choose")),
+                    Act::Menu(M::Themes),
+                );
+                add(
+                    "monitor",
+                    "Change appearance",
+                    &shortcuts::label(self.binding("appearance.choose")),
+                    Act::Menu(M::Appearance),
+                );
+                add(
+                    "palette",
+                    "Toggle theme editor",
+                    &shortcuts::label(self.binding("theme.editor")),
+                    Act::Settings("Create theme"),
+                );
+                add(
+                    PULL_REQUEST_ICON,
+                    "Open pull requests",
+                    "",
+                    Act::Inbox(true),
+                );
+                add("circle-dot", "Open issues", "", Act::Inbox(false));
+                add(
+                    "plug",
+                    "Use T3 Code in another app (MCP)",
+                    "",
+                    Act::Menu(M::Mcp),
+                );
+                add(
+                    "chart-no-axes-column",
+                    "Open usage",
+                    &shortcuts::label(self.binding("usage.open")),
+                    Act::Settings("Usage"),
+                );
+                for (forward, key, name) in [
+                    (
+                        true,
+                        "workspace.focusNextAlternate",
+                        "Focus Next Workspace Area",
+                    ),
+                    (
+                        false,
+                        "workspace.focusPreviousAlternate",
+                        "Focus Previous Workspace Area",
+                    ),
+                ] {
+                    // The palette shows the Ctrl+F6 variant unless the user
+                    // supplied their own shortcut for this command.
+                    let command = shortcuts::external_command(key);
+                    let binding = if self.primary_rule(command).is_some()
+                        || self.state.options.keybindings.contains_key(command)
+                    {
+                        self.binding(command)
+                    } else {
+                        self.binding(key)
+                    };
+                    add(
+                        "monitor",
+                        name,
+                        &shortcuts::label(binding),
+                        Act::FocusArea(forward),
+                    );
+                }
+                add("settings", "Open settings", "", Act::Settings("General"));
+                if let Some(project) = self.current().and_then(|t| t.project) {
+                    if query.contains("rename") {
+                        add(
+                            "pencil",
+                            "Rename project",
+                            &self.project_name(Some(project)),
+                            Act::Menu(M::Field(Field::ProjectName(project))),
+                        );
+                    }
+                    let pinned = self.project_pinned(project);
+                    add(
+                        if pinned { "pin-off" } else { "pin" },
+                        if pinned {
+                            "Unpin project"
+                        } else {
+                            "Pin project"
+                        },
+                        &self.project_name(Some(project)),
+                        Act::PinProject(project),
+                    );
+                }
+                if let Some(project) = self.current().map(|t| t.project).or_else(|| {
+                    self.active_projects()
+                        .first()
+                        .map(|project| Some(project.id))
+                }) {
+                    add(
+                        "folder",
+                        "Project settings",
+                        &self.project_name(project),
+                        Act::ProjectSettings(project),
+                    );
+                }
+                // The initial palette contains the root commands and twelve
+                // recently used conversations. Other actions remain searchable.
+                if query.is_empty() {
+                    let mut recent: Vec<_> = self
+                        .state
+                        .threads
+                        .iter()
+                        .filter(|t| {
+                            !t.unsent
+                                && !t.side_chat
+                                && t.section != Section::Archived
+                                && Some(t.id) != self.selected
+                        })
+                        .collect();
+                    recent
+                        .sort_by_key(|t| std::cmp::Reverse(self.thread_search.usage.recent_use(t)));
+                    for t in recent.into_iter().take(12) {
+                        add(
+                            "message-square",
+                            &t.title,
+                            &self.project_name(t.project),
+                            Act::Open(t.id),
+                        );
+                    }
+                    return items;
+                }
+                // Keep import available for JSONL files without a history directory.
+                add(
+                    "import",
+                    "Import conversation…",
+                    "JSONL",
+                    Act::Menu(M::Field(Field::Import)),
+                );
+                // Direct commands remain reachable without crowding searches
+                // for a setting or a thread with duplicated control names.
+                if query.starts_with('>') || query.contains("text size") {
+                    add("zoom-in", "Increase chat text size", "", Act::TextSize(1));
+                    add("zoom-out", "Decrease chat text size", "", Act::TextSize(-1));
+                }
+                if query.starts_with('>') || query.contains("toggle") {
+                    add(
+                        "panel-left",
+                        "Toggle sidebar",
+                        &shortcuts::label(self.binding("sidebar.toggle")),
+                        Act::Sidebar,
+                    );
+                    if self.current().is_some() {
+                        add(
+                            "terminal",
+                            "Toggle terminal",
+                            &shortcuts::label(self.binding("terminal.toggle")),
+                            Act::Terminal,
+                        );
+                    }
+                }
+                if self.current().is_some() {
+                    if let Some(t) = self.current()
+                        && (query.starts_with('>')
+                            || query.contains("labels")
+                            || query.starts_with("edit lab"))
+                    {
+                        add(
+                            "tags",
+                            "Edit labels",
+                            "",
+                            Act::Menu(M::Field(Field::Labels(t.id))),
+                        );
+                    }
+                    if query.starts_with('>') || query.contains("attach") {
+                        add(
+                            "paperclip",
+                            "Attach file by path",
+                            "",
+                            Act::Menu(M::Field(Field::Attach)),
+                        );
+                    }
+                    if query.starts_with('>')
+                        || query.contains("script")
+                        || query.contains("actions")
+                    {
+                        add("list-checks", "Project actions", "", Act::Menu(M::Scripts));
+                    }
+                    if query.starts_with('>') || query.contains("schedul") {
+                        add(
+                            "calendar-clock",
+                            "Schedule current draft…",
+                            "",
+                            Act::Menu(M::Field(Field::Schedule)),
+                        );
+                    }
+                }
+                if self.state.options.workflows_enabled()
+                    && !matches!(query.as_str(), "workflow" | "workflows")
+                {
+                    add("workflow", "Open workflows", "", Act::Workflows);
+                }
+                if query.starts_with('>') {
+                    return self.palette_items(candidates, &query);
+                }
+                if !query.is_empty() {
+                    let chosen = self.appearance_mode();
+                    for (icon, name) in APPEARANCE_MODES {
+                        add(
+                            icon,
+                            &format!("Change appearance: {name}"),
+                            if name == chosen { "Current" } else { "" },
+                            Act::Appearance(name),
+                        );
+                    }
+                    for theme in settings::THEMES
+                        .iter()
+                        .copied()
+                        .filter(|name| format!("theme {name}").to_lowercase().contains(&query))
+                        .take(3)
+                    {
+                        add(
+                            "palette",
+                            &format!("Change theme: {theme}"),
+                            if theme == self.preference("theme-name", "T3 Code") {
+                                "Current"
+                            } else {
+                                ""
+                            },
+                            Act::Theme(theme),
+                        );
+                    }
+                    if self.state.options.workflows_enabled()
+                        && matches!(query.as_str(), "workflow" | "workflows")
+                    {
+                        add("workflow", "Open workflows", "", Act::Workflows);
+                    }
+                }
+                if !query.trim().is_empty() {
+                    return self.palette_items(candidates, &query);
+                }
+            }
+            M::Field(field) => {
+                let name = match field {
+                    Field::Import => "Import conversation into current workspace",
+                    Field::Compare => "Compare branch",
+                    Field::CommitDiff => "Show commit",
+                    Field::ProjectName(_) => "Rename project",
+                    Field::Promote(_) => "Turn into project",
+                    Field::Wake(_) => "Snooze until",
+                    Field::Schedule => "Schedule the current draft",
+                    Field::Project => "Add project",
+                    Field::Create => "New project",
+                    Field::Clone(_) => "Clone repository",
+                    Field::Model => "Use model",
+                    Field::Ask(..) => "Reply",
+                    Field::Comment(_) => "Add comment to draft",
+
+                    Field::Worktree => "Create worktree",
+                    Field::Commit => "Commit staged changes",
+                    Field::CommitChanges => "Commit changes",
+                    Field::Labels(_) => "Save labels",
+                    Field::Attach => "Attach file",
+                    Field::AttachFolder => "Attach folder",
+                    Field::Pr => "Create pull request",
+                    Field::LinkPull(_) => "Link pull request",
+                };
+                if field == Field::Create {
+                    let value = self.query.read(cx).value();
+                    let title = value.trim();
+                    let root = self
+                        .project_sources
+                        .root
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "server projects".into());
+                    let slug = new_project_folder(title);
+                    let desc = if title.is_empty() {
+                        format!("Goes in {root}")
+                    } else {
+                        format!("Creates {root}/{slug}")
+                    };
+                    add(
+                        "folder-git-2",
+                        if title.is_empty() { name } else { title },
+                        &desc,
+                        Act::Submit,
+                    );
+                    if self.offer_github() && self.project_sources.github_available() {
+                        let target = match (&self.project_sources.github, title.is_empty()) {
+                            (Some(owner), true) => owner.clone(),
+                            (Some(owner), false) => format!("{owner}/{slug}"),
+                            (None, true) => "Your GitHub account".into(),
+                            (None, false) => slug,
+                        };
+                        add(
+                            "github",
+                            "Create private repository on GitHub",
+                            &target,
+                            Act::TogglePublish,
+                        );
+                    }
+                    add(
+                        "folder-plus",
+                        "Add existing project",
+                        "Open a folder or clone a repository",
+                        Act::Menu(M::AddProject),
+                    );
+                } else {
+                    add("check", name, "Enter", Act::Submit);
+                }
+                if matches!(field, Field::Comment(_))
+                    && let Some(line) = &self.review_line
+                {
+                    add("message-square", &line.replace('\n', "  "), "", Act::Submit);
+                }
+            }
+            M::Header(id) if self.current().is_some_and(|t| t.id == id && t.unsent) => {
+                add(
+                    "settings",
+                    "Project settings",
+                    "",
+                    Act::ProjectSettings(self.current().map(|t| t.project.unwrap_or_default())),
+                );
+            }
+            M::Thread(id) if self.thread_selection.has_targets(id) => {
+                self.selection_menu(id, &mut add);
+            }
+            M::Thread(id) | M::Title(id) | M::Header(id) => {
+                let header = matches!(menu, M::Title(_) | M::Header(_));
+                if header {
+                    add("search", "Find in thread", "", Act::Menu(M::FindHere));
+                }
+                if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
+                    let organize =
+                        |section| Act::Request(Request::Edit(id, Edit::Organize(section, None)));
+                    if !t.unsent {
+                        if header
+                            && t.has_checkout_selection()
+                            && let Some(project) = t.project
+                            && let Some(branch) =
+                                self.checkout_branches.get(&t.cwd).filter(|b| !b.is_empty())
+                        {
+                            add(
+                                "message-square-plus",
+                                &format!("New thread on {branch}"),
+                                "",
+                                Act::NewOnCheckout(project, id),
+                            );
+                        }
+                        let pinned = t.underlying_section() == Section::Pinned;
+                        add(
+                            "pin",
+                            if pinned { "Unpin thread" } else { "Pin thread" },
+                            "",
+                            if pinned && self.pref_on("confirm-unpin", false) {
+                                Act::Menu(M::ConfirmOrganize(id, Section::Active))
+                            } else if pinned {
+                                Act::Request(Request::Edit(id, Edit::Unpin))
+                            } else {
+                                organize(Section::Pinned)
+                            },
+                        );
+                        let settled = t.section == Section::Settled;
+                        add(
+                            "check",
+                            if settled {
+                                "Un-settle thread"
+                            } else {
+                                "Settle thread"
+                            },
+                            "",
+                            Act::Settle(id, !settled),
+                        );
+                        if t.section == Section::Snoozed {
+                            add(
+                                "alarm-clock-off",
+                                "Wake thread",
+                                "",
+                                organize(Section::Active),
+                            );
+                        } else {
+                            add("clock", "Snooze", "›", Act::Menu(M::Snooze(id)));
+                        }
+                        add("pencil", "Rename thread", "", Act::Rename(id, header));
+                        add(
+                            "refresh-cw",
+                            "Regenerate title",
+                            "",
+                            Act::Request(Request::Edit(id, Edit::RegenerateTitle)),
+                        );
+                        if !t.running && t.has_completed_run == Some(true) {
+                            add("circle", "Mark unread", "", Act::MarkUnread(id));
+                        }
+                        add("folder", "Move to project…", "", Act::Menu(M::Move(id)));
+                        if !header {
+                            add(
+                                "funnel",
+                                &format!("Filter by {}", self.project_name(t.project)),
+                                "",
+                                Act::Filter(Some(t.project.unwrap_or_default())),
+                            );
+                        }
+                        if self.state.can_promote_thread(t) {
+                            add(
+                                "folder",
+                                "Turn into project",
+                                "",
+                                Act::Menu(M::Field(Field::Promote(id))),
+                            );
+                        }
+                        add(
+                            "clock",
+                            "Auto-settle behavior",
+                            "›",
+                            Act::Menu(M::AutoSettle(id)),
+                        );
+                    }
+                    add("copy", "Copy", "›", Act::Menu(M::CopyThread(id)));
+                    add(
+                        "settings",
+                        "Project settings",
+                        "",
+                        Act::ProjectSettings(Some(t.project.unwrap_or_default())),
+                    );
+                    if !t.unsent {
+                        add(
+                            "archive",
+                            "Archive thread",
+                            "",
+                            if self.pref_on("confirm-archive", false) {
+                                Act::Menu(M::ConfirmOrganize(id, Section::Archived))
+                            } else {
+                                organize(Section::Archived)
+                            },
+                        );
+                    }
+                    add(
+                        "trash",
+                        if t.unsent { "Discard draft" } else { "Delete" },
+                        "",
+                        if t.unsent {
+                            Act::DiscardDraft(id)
+                        } else if self.pref_on("confirm-delete", true) {
+                            Act::Menu(M::ConfirmDelete(id))
+                        } else {
+                            Act::Request(Request::Edit(id, Edit::Delete))
+                        },
+                    );
+                }
+            }
+            M::PaletteThread(id, submenu) => return self.palette_submenu(id, submenu, &query, cx),
+            M::CopyThread(id) => {
+                if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
+                    add("folder", "Path", "", Act::Copy(t.cwd.display().to_string()));
+                    if t.has_checkout_selection()
+                        && let Some(branch) =
+                            self.checkout_branches.get(&t.cwd).filter(|b| !b.is_empty())
+                    {
+                        add("git-branch", "Branch", "", Act::Copy(branch.clone()));
+                    }
+                    if !t.unsent {
+                        add(
+                            "message-square",
+                            "Thread",
+                            "",
+                            Act::Copy(composer::thread::url(id)),
+                        );
+                        add("hash", "Thread ID", "", Act::Copy(id.to_string()));
+                    }
+                }
+            }
+            M::AutoSettle(id) => {
+                if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
+                    for (never, label) in [(false, "Follow settings"), (true, "Never")] {
+                        add(
+                            if never == t.never_settle { "check" } else { "" },
+                            label,
+                            "",
+                            Act::Request(Request::Edit(id, Edit::NeverSettle(never))),
+                        );
+                    }
+                }
+            }
+            M::Snooze(id) => {
+                for (label, hint, wake) in self.snooze_options() {
+                    let shown = self
+                        .custom_snooze
+                        .preset_times
+                        .iter()
+                        .find(|(name, _)| name == &label)
+                        .map_or(hint.as_str(), |(_, time)| time.as_str());
+                    add(
+                        "clock",
+                        &label,
+                        shown,
+                        Act::Request(Request::Edit(id, Edit::Organize(Section::Snoozed, wake))),
+                    );
+                }
+                add("clock", "Custom…", "", Act::Menu(M::Field(Field::Wake(id))));
+            }
+            M::Move(_) => {}
+            M::ConfirmOrganize(id, section) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                add(
+                    "check",
+                    if section == Section::Archived {
+                        "Archive thread"
+                    } else {
+                        "Unpin thread"
+                    },
+                    "",
+                    Act::Request(Request::Edit(
+                        id,
+                        if section == Section::Active {
+                            Edit::Unpin
+                        } else {
+                            Edit::Organize(section, None)
+                        },
+                    )),
+                );
+            }
+            M::ConfirmTerminal(id) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                if self
+                    .panel_state
+                    .terminal_close
+                    .as_ref()
+                    .is_some_and(|close| close.token == id)
+                {
+                    add(
+                        "terminal",
+                        "Close terminals",
+                        "",
+                        Act::CloseTerminalTabs(id),
+                    );
+                } else if let Some(t) = self.consoles.iter().find(|t| t.id == id) {
+                    add(
+                        "terminal",
+                        "Close terminal",
+                        "",
+                        Act::Request(Request::Terminal(t.thread, id, TerminalAction::Close)),
+                    );
+                }
+            }
+            M::ConfirmSelection(op) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                add("check", "Confirm", "", Act::ApplySelection(op));
+            }
+            M::ConfirmDelete(id) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                add(
+                    "trash",
+                    "Delete thread",
+                    "Files are kept",
+                    Act::Request(Request::Edit(id, Edit::Delete)),
+                );
+            }
+            M::ConfirmQuit => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                for (id, doc) in &self.docs {
+                    if doc.dirty(cx) || doc.reviewing(cx) {
+                        add(
+                            "file-pen",
+                            &doc.path.display().to_string(),
+                            "Review",
+                            Act::Review(*id),
+                        );
+                    }
+                }
+                add(
+                    "power",
+                    if self.disconnected {
+                        "Save recovery files and quit"
+                    } else {
+                        "Discard edits and quit"
+                    },
+                    "",
+                    Act::DiscardAndQuit,
+                );
+            }
+            M::ConfirmReload(id) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                add("refresh-cw", "Discard and reopen", "", Act::Reload(id));
+            }
+            M::ConfirmRewind(id, key) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                add(
+                    "undo-2",
+                    "Rewind and edit",
+                    "Keep file changes",
+                    Act::Request(Request::Edit(id, Edit::Rewind(key))),
+                );
+            }
+            M::ConfirmPush => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                if let Some(label) = self.push_label() {
+                    add("arrow-up", &label, "HEAD", Act::Work(WorkspaceAction::Push));
+                }
+            }
+            M::ConfirmScript(i) => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                if let Some((_, cmd)) = self.scripts.get(i) {
+                    add("play", cmd, "Run", Act::Script(i));
+                }
+            }
+            M::Models | M::Effort => return self.model_items(query.trim()),
+            M::Permissions => {}
+            M::Git => {
+                if self.status.branch.is_empty() {
+                    add(
+                        "git-branch",
+                        "Initialize Git",
+                        "",
+                        Act::Work(WorkspaceAction::Init),
+                    );
+                } else {
+                    add(
+                        "git-branch",
+                        "Switch branch",
+                        &self.status.branch,
+                        Act::Menu(M::Branches),
+                    );
+                    add(
+                        "folder-git-2",
+                        "New worktree",
+                        "",
+                        Act::Menu(M::Field(Field::Worktree)),
+                    );
+                    add(
+                        "file-diff",
+                        "Review changes",
+                        "",
+                        Act::Panel(Panel::Changes),
+                    );
+                    add(
+                        "git-commit-horizontal",
+                        "Commit staged changes…",
+                        "",
+                        Act::Menu(M::Field(Field::Commit)),
+                    );
+                    add(
+                        "git-compare",
+                        "Compare with branch…",
+                        "",
+                        Act::Menu(M::Field(Field::Compare)),
+                    );
+                    add(
+                        "git-commit-horizontal",
+                        "Show commit…",
+                        "",
+                        Act::Menu(M::Field(Field::CommitDiff)),
+                    );
+                    add(
+                        "rotate-ccw-clock",
+                        "Commit history",
+                        "",
+                        Act::Work(WorkspaceAction::History),
+                    );
+                    add(
+                        "arrow-down",
+                        "Pull",
+                        "Fast-forward only",
+                        Act::Work(WorkspaceAction::Pull),
+                    );
+                    add("arrow-up", "Push…", "", Act::Menu(M::ConfirmPush));
+                    add(
+                        PULL_REQUEST_ICON,
+                        "Pull requests",
+                        "GitHub",
+                        Act::Inbox(true),
+                    );
+                    add(
+                        "git-pull-request-create",
+                        "Create pull request…",
+                        "GitHub",
+                        Act::Menu(M::Field(Field::Pr)),
+                    );
+                }
+            }
+            M::DraftHost => {
+                for host in self.draft_hosts(cx) {
+                    add(host.glyph, &host.name, "", host.action);
+                }
+            }
+            M::DraftWorkspace => {
+                if let Some(t) = self.current() {
+                    let linked = self
+                        .state
+                        .projects
+                        .iter()
+                        .any(|p| Some(p.id) == t.project && p.path != t.cwd);
+                    add(
+                        if linked { "folder-git" } else { "folder" },
+                        if linked {
+                            "Current worktree"
+                        } else {
+                            "Current checkout"
+                        },
+                        "",
+                        Act::Request(Request::Edit(t.id, Edit::PlanWorktree(None))),
+                    );
+                    add(
+                        "folder-git-2",
+                        "New worktree",
+                        "",
+                        Act::Request(Request::Edit(
+                            t.id,
+                            Edit::PlanWorktree(Some(t.planned_worktree.clone().unwrap_or_else(
+                                || {
+                                    let mut plan = self.default_worktree();
+                                    if linked && !self.status.branch.is_empty() {
+                                        plan.start_ref = Some(self.status.branch.clone());
+                                    }
+                                    plan
+                                },
+                            ))),
+                        )),
+                    );
+                    if let Some(path) = self.previous_worktree() {
+                        let branch = self
+                            .checkout_branches
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_default();
+                        add(
+                            "history",
+                            "Previous worktree",
+                            &branch,
+                            Act::Work(WorkspaceAction::UsePreviousCheckout(path)),
+                        );
+                    }
+                }
+            }
+            M::Branches => return self.branch_items(&self.query.read(cx).value()),
+            M::Files | M::Contents => return self.search_items(menu),
+            M::Scripts => {
+                for (i, (name, cmd)) in self.scripts.iter().enumerate() {
+                    add("play", name, cmd, Act::Menu(M::ConfirmScript(i)));
+                }
+            }
+        }
+        items
+    }
+}

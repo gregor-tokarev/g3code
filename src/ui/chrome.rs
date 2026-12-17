@@ -1,0 +1,2030 @@
+use super::*;
+
+pub(super) mod project_icons;
+
+pub(super) const PULL_REQUEST_ICON: &str = "git-pull-request-arrow";
+
+pub(super) struct ChromeAssets;
+
+// GPUI advances three 20px lines per X11 wheel notch. Apply the other
+// 60px of Chromium's step only for vertical, discrete wheel events.
+#[cfg(target_os = "linux")]
+pub(super) fn adjust_wheel_step(scroll: &ScrollHandle, event: &ScrollEvent) {
+    if let ScrollDelta::Lines(lines) = event.delta
+        && lines.x == 0.
+        && !event.modifiers.control
+    {
+        let mut offset = scroll.offset();
+        offset.y += px(20.) * lines.y;
+        scroll.set_offset(offset);
+    }
+}
+
+pub(super) struct HoverHint {
+    pub(super) trigger: SharedString,
+    visible: bool,
+    _delay: Task<()>,
+}
+
+// When the breadcrumb gets tight, keep the project suffix beside the ellipsis.
+// GPUI measures the whole name before applying the affix, so short labels stay intact.
+fn project_overflow(name: &str) -> TextOverflow {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let last_segment = name.rsplit_once('/').map(|(_, tail)| tail.chars().count());
+    let keep = last_segment.filter(|n| (1..=16).contains(n)).unwrap_or(10);
+    if name.chars().count() <= keep + 4 {
+        return TextOverflow::Truncate("…".into());
+    }
+    let (cut, _) = name.char_indices().rev().nth(keep - 1).unwrap();
+    let mut split = cut;
+    if !name[..cut].ends_with(['-', '_', '.', '/']) {
+        let mut words = name
+            .match_indices(['-', '_', '.', '/'])
+            .map(|(index, _)| index + 1)
+            .filter(|&index| (4..=16).contains(&name[index..].chars().take(17).count()));
+        split = words
+            .clone()
+            .find(|&index| index > cut)
+            .or_else(|| words.rfind(|&index| index < cut && name[..index].chars().count() > 4))
+            .unwrap_or(cut);
+    }
+    let tail = name
+        .grapheme_indices(true)
+        .rev()
+        .find(|&(index, _)| index <= split)
+        .map_or(cut, |(index, _)| index);
+    TextOverflow::Truncate(format!("…{}", &name[tail..]).into())
+}
+
+impl AssetSource for ChromeAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        use std::borrow::Cow;
+        if let Some(name) = path
+            .strip_prefix("project-icons/")
+            .and_then(|s| s.strip_suffix(".svg"))
+        {
+            return Ok(project_icons::svg(name).map(Cow::Owned));
+        }
+        if path == "t3-wordmark.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../assets/t3-wordmark.svg"
+            ))));
+        }
+        let data = kit::assets::AllAssets.load(path)?;
+        // The desktop stylesheet renders Lucide's default 2-unit paths at 1.75 units.
+        if path.starts_with("icons/")
+            && let Some(bytes) = data.as_ref()
+            && let Ok(svg) = std::str::from_utf8(bytes)
+            && svg.contains(r#"stroke-width="2""#)
+        {
+            return Ok(Some(Cow::Owned(
+                svg.replace(r#"stroke-width="2""#, r#"stroke-width="1.75""#)
+                    .into_bytes(),
+            )));
+        }
+        Ok(data)
+    }
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        kit::assets::AllAssets.list(path)
+    }
+}
+
+pub(super) fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+pub(super) fn col() -> Div {
+    div().flex().flex_col()
+}
+pub(super) fn spacer() -> Div {
+    div().flex_1()
+}
+pub(super) fn send_arrow() -> Svg {
+    svg()
+        .data(include_bytes!("../../assets/send-arrow.svg").as_slice())
+        .size(px(14.))
+        .flex_none()
+}
+pub(super) fn icon(name: &'static str) -> Svg {
+    let image = match name {
+        "github" => svg().data(include_bytes!("../../assets/providers/github.svg").as_slice()),
+        "machine-linux" => svg().data(include_bytes!("../../assets/machine-linux.svg").as_slice()),
+        "machine-mini" => svg().data(include_bytes!("../../assets/machine-mini.svg").as_slice()),
+        "machine-studio" => {
+            svg().data(include_bytes!("../../assets/machine-studio.svg").as_slice())
+        }
+        _ => svg().path(project_icons::path(name)),
+    };
+    image.text_color(rgb(0x969696)).size(px(16.)).flex_none()
+}
+pub(super) fn weight() -> FontWeight {
+    FontWeight::MEDIUM
+}
+pub(super) fn small() -> Div {
+    div().text_size(px(12.)).line_height(px(17.))
+}
+pub(super) fn title(label: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(16.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.into())
+}
+pub(super) fn muted_label(text: impl Into<SharedString>) -> Div {
+    small().text_color(rgb(0x888888)).child(text.into())
+}
+
+fn sidebar_grain(chat: bool) -> impl IntoElement {
+    use std::sync::{Arc, LazyLock};
+
+    // These are Chromium's rasters of the upstream --surface-grain SVGs.
+    // On Retina, linear filtering reaches past the last pixel into the
+    // next image in GPUI's atlas. Wrap one pixel around all four edges.
+    fn tile(png: &[u8]) -> Arc<RenderImage> {
+        let source = image::load_from_memory(png)
+            .expect("embedded sidebar grain")
+            .into_rgba8();
+        let (w, h) = source.dimensions();
+        let padded = image::RgbaImage::from_fn(w + 2, h + 2, |x, y| {
+            let mut pixel = source[((x + w - 1) % w, (y + h - 1) % h)];
+            pixel.0.swap(0, 2); // GPUI expects BGRA.
+            pixel
+        });
+        Arc::new(RenderImage::new([image::Frame::new(padded)]))
+    }
+    static DEFAULT: LazyLock<Arc<RenderImage>> =
+        LazyLock::new(|| tile(include_bytes!("../../assets/grain-256.png")));
+    static CHAT: LazyLock<Arc<RenderImage>> =
+        LazyLock::new(|| tile(include_bytes!("../../assets/grain-128.png")));
+    let image = if chat { &*CHAT } else { &*DEFAULT };
+    let period = image.size(0).map(|length| px((length.0 - 2) as f32));
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let mut y = bounds.top();
+                while y < bounds.bottom() {
+                    let mut x = bounds.left();
+                    while x < bounds.right() {
+                        // Only the unpadded interior contributes to layout.
+                        let rect = Bounds::new(point(x, y), period);
+                        let _ = window.paint_image(
+                            rect,
+                            rect.dilate(px(1.)),
+                            Corners::default(),
+                            image.clone(),
+                            0,
+                            false,
+                        );
+                        x += period.width;
+                    }
+                    y += period.height;
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+impl Workspace {
+    // A row can own the action (New project, pairing) or attach an
+    // independent click target to the mark (Git file selection).
+    pub(super) fn checkbox_mark(&self, checked: bool, mixed: bool, compact: bool) -> Div {
+        let mark = row()
+            .justify_center()
+            .size(px(if compact { 18. } else { 16. }))
+            .flex_none()
+            .rounded(px(4.));
+        let size = px(if compact { 14. } else { 12. });
+        if checked && !mixed {
+            // The indicator covers the whole control including its border.
+            return mark.bg(self.settings_accent()).child(
+                svg()
+                    .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5.252 12.7 10.2 18.63 18.748 5.37" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/></svg>"#.as_slice())
+                    .size(size)
+                    .text_color(rgb(0xffffff)),
+            );
+        }
+        let light = self.state.options.light;
+        let input = self.scheme_color(
+            "edge",
+            if light {
+                rgb(0xd4d4d8)
+            } else {
+                rgba(0xffffff1c)
+            },
+        );
+        let inset = if light {
+            rgba(0x0000000a)
+        } else {
+            rgba(0xffffff0f)
+        };
+        mark.bg(if light { self.bg() } else { input.opacity(0.32) })
+            .border_1()
+            .border_color(input)
+            .shadow(vec![
+                BoxShadow {
+                    color: rgba(0x0000000d).into(),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: inset.into(),
+                    offset: point(px(0.), px(if light { -1. } else { 1. })),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: true,
+                },
+            ])
+            .when(mixed, |s| s.child(
+                svg()
+                    .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5.252 12h13.496" stroke="currentColor" stroke-linecap="round" stroke-width="3"/></svg>"#.as_slice())
+                    .size(size)
+                    .text_color(self.fg()),
+            ))
+    }
+
+    /// The check fills the entire square. Draw the contrasting focus line
+    /// inside its blue edge so the check cannot paint over an inset shadow.
+    pub(super) fn focus_checkbox(&self, mark: Div, checked: bool) -> Div {
+        if !checked {
+            return mark.border_2().border_color(self.settings_accent());
+        }
+        mark.relative().child(
+            div()
+                .absolute()
+                .inset(px(2.))
+                .rounded(px(2.))
+                .border_1()
+                .border_color(self.bg()),
+        )
+    }
+
+    pub(super) fn inset_focus_ring(&self, offset: f32) -> Vec<BoxShadow> {
+        let accent = self.scheme_color(
+            "accent",
+            rgb(if self.state.options.light {
+                0x1b4ed8
+            } else {
+                0x346bf1
+            }),
+        );
+        [(accent, offset + 2.), (self.bg(), offset)]
+            .into_iter()
+            .filter(|(_, spread)| *spread > 0.)
+            .map(|(color, spread)| BoxShadow {
+                color: color.into(),
+                spread_radius: px(spread),
+                offset: Point::default(),
+                blur_radius: px(0.),
+                inset: true,
+            })
+            .collect()
+    }
+
+    pub(super) fn outline_fill(&self) -> Rgba {
+        self.scheme_color(
+            "surface",
+            rgb(if self.state.options.light {
+                0xffffff
+            } else {
+                0x090909
+            }),
+        )
+    }
+
+    pub(super) fn bg(&self) -> Rgba {
+        self.scheme_color(
+            "bg",
+            rgb(if self.state.options.light {
+                0xfcfcfc
+            } else {
+                0x000000
+            }),
+        )
+    }
+    pub(super) fn fg(&self) -> Rgba {
+        self.text_contrast(self.base_fg())
+    }
+    pub(super) fn base_fg(&self) -> Rgba {
+        self.base_color(
+            "fg",
+            rgb(if self.state.options.light {
+                0x18181b
+            } else {
+                0xf5f5f5
+            }),
+        )
+    }
+    pub(super) fn dim(&self) -> Rgba {
+        self.scheme_color(
+            "dim",
+            rgb(if self.state.options.light {
+                0x71717a
+            } else {
+                0xa1a1a1
+            }),
+        )
+    }
+    pub(super) fn edge(&self) -> Rgba {
+        self.scheme_color(
+            "edge",
+            rgb(if self.state.options.light {
+                0xe4e4e7
+            } else {
+                0x191919
+            }),
+        )
+    }
+    pub(super) fn surface(&self) -> Rgba {
+        self.scheme_color(
+            "surface",
+            rgb(if self.state.options.light {
+                0xffffff
+            } else {
+                0x0e0e0e
+            }),
+        )
+    }
+    pub(super) fn over(&self) -> Rgba {
+        self.scheme_color(
+            "over",
+            rgb(if self.state.options.light {
+                0xe7e7e9
+            } else {
+                0x1a1a1a
+            }),
+        )
+    }
+    pub(super) fn button(
+        &self,
+        id: impl Into<SharedString>,
+        action: Act,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.button_base(id, action, cx)
+            .hover(|s| s.bg(self.over()))
+    }
+    pub(super) fn button_base(
+        &self,
+        id: impl Into<SharedString>,
+        action: Act,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        row()
+            .id(id.into())
+            .cursor_pointer()
+            .justify_center()
+            .flex_none()
+            .h(px(28.))
+            .rounded(px(7.))
+            .gap(px(5.))
+            .px(px(8.))
+            .font_weight(weight())
+            .whitespace_nowrap()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.activate(action.clone(), window, cx);
+            }))
+    }
+    pub(super) fn shortcut_hint(&self, label: &str, command: &str) -> String {
+        let label = self.localized(label);
+        let key = self.binding(command);
+        if key.is_empty() {
+            label.into()
+        } else {
+            format!("{label} ({})", shortcuts::label(key))
+        }
+    }
+
+    pub(super) fn start_hover_hint(&mut self, trigger: SharedString, cx: &mut Context<Self>) {
+        let hover_delay = if trigger == "submit-project" {
+            700
+        } else {
+            350
+        };
+        let observed = trigger.clone();
+        let delay = cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(hover_delay))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(hint) = &mut this.hint
+                    && hint.trigger == observed
+                {
+                    hint.visible = true;
+                    cx.notify();
+                }
+            });
+        });
+        self.hint = Some(HoverHint {
+            trigger,
+            visible: false,
+            _delay: delay,
+        });
+    }
+
+    // Keep the label centered on its trigger even when the pointer moves.
+    pub(super) fn with_hint(
+        &self,
+        button: Stateful<Div>,
+        trigger: impl Into<SharedString>,
+        label: String,
+        above: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let trigger = trigger.into();
+        let anchor = if trigger.starts_with("thread-control-restore-") {
+            Anchor::LeftCenter
+        } else if trigger.starts_with("details-git-disabled-") {
+            Anchor::RightCenter
+        } else if trigger == "host-pressure" {
+            Anchor::BottomLeft
+        } else if trigger == "details-git-blocked" {
+            Anchor::TopRight
+        } else if above {
+            Anchor::BottomCenter
+        } else {
+            Anchor::TopCenter
+        };
+        self.placed_hint(button, trigger, label, anchor, cx)
+    }
+
+    pub(super) fn placed_hint(
+        &self,
+        button: Stateful<Div>,
+        trigger: SharedString,
+        label: String,
+        anchor: Anchor,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let branch_help = trigger == "start-ref-toggle";
+        let selected_hint = trigger.starts_with("term-")
+            || matches!(trigger.as_ref(), "panel-left-close" | "panel-left");
+        let beside = anchor == Anchor::LeftCenter;
+        let before = anchor == Anchor::RightCenter;
+        let align_end = anchor == Anchor::TopRight;
+        let align_start = anchor == Anchor::BottomLeft;
+        let above = anchor == Anchor::BottomCenter;
+        let file_option = trigger.starts_with("file-option-");
+        let file_path = file_option || trigger.starts_with("file-path-");
+        let side_gap = if file_option { 4. } else { 6. };
+        let max_width = if branch_help {
+            288.
+        } else if (before && !file_option) || align_end {
+            448.
+        } else {
+            320.
+        };
+        let keyboard = self.area_focus.keyboard_hint == Some(trigger.as_ref())
+            && self.area_focus.dismissed_hint != self.area_focus.keyboard_hint;
+        if keyboard {
+            self.area_focus.hint_shown.set(true);
+        }
+        let show = keyboard
+            || self
+                .hint
+                .as_ref()
+                .is_some_and(|h| h.trigger == trigger && h.visible);
+        let gap = match trigger.as_ref() {
+            "title" => 0.,
+            "panel-left" | "panel-left-close" | "square-menu" | "panel-bottom" | "panel-right" => {
+                6.
+            }
+            _ => 4.,
+        };
+        button
+            .relative()
+            .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
+                if *hover {
+                    this.start_hover_hint(trigger.clone(), cx);
+                } else if this.hint.as_ref().is_some_and(|h| h.trigger == trigger) {
+                    this.hint = None;
+                    cx.notify();
+                }
+            }))
+            .when(show, |b| {
+                let content = div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .line_height(px(if branch_help || file_path { 16.5 } else { 17. }))
+                    .px(px(if branch_help { 7. } else { 8. }))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if self.state.options.light {
+                        self.edge()
+                    } else {
+                        rgb(0x2c2c2c)
+                    })
+                    .bg(if self.state.options.light {
+                        self.bg()
+                    } else {
+                        rgb(0x101010)
+                    })
+                    .text_color(self.fg())
+                    .max_w(px(max_width))
+                    .whitespace_normal()
+                    .child(if selected_hint {
+                        self.desktop_tooltip(label)
+                    } else if file_path {
+                        // Keep a path component together until the component
+                        // itself exceeds the full width of the tooltip.
+                        row()
+                            .items_start()
+                            .flex_wrap()
+                            .max_w(px(max_width - 18.))
+                            .children(label.split_inclusive(['/', '\\']).map(|part| {
+                                div()
+                                    .flex_none()
+                                    .max_w(px(max_width - 18.))
+                                    .child(part.to_owned())
+                            }))
+                            .into_any_element()
+                    } else {
+                        label.into_any_element()
+                    });
+                b.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .when(beside, |s| s.right(px(-side_gap)).top(relative(0.5)))
+                            .when(before, |s| s.left(px(-side_gap)).top(relative(0.5)))
+                            .when(align_start, |s| s.left_0().top(px(-4.)))
+                            .when(!beside && !before && !align_start, |s| {
+                                s.left(relative(if align_end { 1. } else { 0.5 }))
+                                    .when(above, |s| s.top(px(-4.)))
+                                    .when(!above, |s| s.bottom(px(-gap)))
+                            })
+                            .child(
+                                anchored()
+                                    .anchor(anchor)
+                                    .snap_to_window_with_margin(px(5.))
+                                    .child(content),
+                            ),
+                    )
+                    .priority(6),
+                )
+            })
+    }
+
+    pub(super) fn tool(
+        &self,
+        name: &'static str,
+        action: Act,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.navigation_tool(name, action, icon(name), false, cx)
+    }
+
+    pub(super) fn navigation_tool(
+        &self,
+        name: &'static str,
+        action: Act,
+        glyph: Svg,
+        illustrated: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let glyph = glyph
+            .when(matches!(action, Act::Back | Act::Forward), |s| {
+                s.size(px(14.))
+            })
+            .when(illustrated, |s| s.text_color(rgba(0xffffffe6)));
+        if (matches!(action, Act::Back)
+            && self.back.is_empty()
+            && self.inbox.is_none()
+            && self.workflows.is_none())
+            || (matches!(action, Act::Forward) && self.forward.is_empty())
+        {
+            return row()
+                .id(name)
+                .flex_none()
+                .size(px(28.))
+                .justify_center()
+                .opacity(0.64)
+                .child(glyph);
+        }
+        let (tip, command, above) = match (&action, name) {
+            (Act::Sidebar, _) => ("Toggle main sidebar", "sidebar.toggle", false),
+            (Act::Back, _) => ("Go back", "navigation.back", false),
+            (Act::Forward, _) => ("Go forward", "navigation.forward", false),
+            (Act::Menu(Menu::FilterProjects), _) => ("Projects", "", false),
+            (Act::NewDefault, _) => ("New thread", "chat.newAlternate", false),
+            (Act::Settings("General"), _) => ("Settings", "", true),
+            (Act::Settings("Usage"), _) => ("Usage", "", true),
+            (Act::Inbox(true), _) => ("Pull requests", "", true),
+            (Act::Inbox(false), _) => ("Issues", "", true),
+            (Act::CheckUpdates, _) => ("Check for updates", "", true),
+            (Act::Panel(Panel::Details), _) => {
+                ("Toggle thread details", "threadPanel.toggle", false)
+            }
+            (Act::Panel(Panel::Launcher) | Act::HidePanel, "panel-right") => {
+                ("Toggle right panel", "rightPanel.toggle", false)
+            }
+            (Act::Terminal, "panel-bottom") => ("Toggle terminal drawer", "terminal.toggle", false),
+            (Act::Menu(Menu::Attachments), "paperclip") => ("Attach files or a folder", "", true),
+            _ => ("", "", false),
+        };
+        let button = self
+            .button_base(name, action, cx)
+            .when_some(self.area_focus.navigation.get(name), |s, focus| {
+                s.track_focus(focus).tab_index(0).focus_visible(|s| {
+                    let inset = match name {
+                        "panel-left" | "panel-left-close" | "square-menu" | "panel-bottom"
+                        | "panel-right" => 0.,
+                        "paperclip" => 2.,
+                        _ => 1.,
+                    };
+                    s.shadow(self.inset_focus_ring(inset))
+                })
+            })
+            .hover(|s| {
+                s.bg(if illustrated {
+                    rgba(0xffffff1a)
+                } else if above && name != "paperclip" {
+                    self.sidebar_hover()
+                } else if above || name == "folder" || name == "panel-right" {
+                    self.surface()
+                } else {
+                    self.over()
+                })
+            })
+            .p_0()
+            .size(px(if above && name != "paperclip" {
+                32.
+            } else {
+                28.
+            }))
+            .text_color(self.dim())
+            .group(name)
+            .child(glyph.group_hover(name, |s| {
+                s.text_color(if illustrated {
+                    rgb(0xffffff)
+                } else {
+                    self.fg()
+                })
+            }));
+        if tip.is_empty() {
+            return button;
+        }
+        self.with_hint(
+            button.aria_label(tip),
+            name,
+            self.shortcut_hint(tip, command),
+            above,
+            cx,
+        )
+    }
+    pub(super) fn primary(
+        &self,
+        id: &'static str,
+        action: Act,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.button_base(id, action, cx)
+            .bg(self.scheme_color("accent", rgb(0x3265f5)))
+            .text_color(rgb(0xffffff))
+            .hover(|s| s.bg(rgb(0x4779ff)))
+    }
+    pub(super) fn border_button(
+        &self,
+        id: impl Into<SharedString>,
+        action: Act,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.button(id, action, cx)
+            .bg(self.surface())
+            .border_1()
+            .border_color(self.edge())
+    }
+    pub(super) fn controls(&self, cx: &Context<Self>) -> Div {
+        let mut controls = row().gap(px(13.)).px(px(10.)).ml(px(4.));
+        if cfg!(target_os = "linux") {
+            let restore = self.maximized;
+            for (name, act, label, path) in [
+                ("minus", Act::Minimize, "Minimize", "M2 8.5h8"),
+                if restore {
+                    (
+                        "square",
+                        Act::Maximize,
+                        "Restore",
+                        "M2.5 4.5h5v5h-5z M4 2.5h5.5V8",
+                    )
+                } else {
+                    ("square", Act::Maximize, "Maximize", "M2.5 2.5h7v7h-7z")
+                },
+                ("x", Act::Quit, "Close", "M2.5 2.5l7 7M9.5 2.5l-7 7"),
+            ] {
+                let glyph = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" width="12" height="12" fill="none"><path stroke="currentColor" d="{path}"/></svg>"#
+                );
+                let hover = if self.settings.is_some() {
+                    rgba(if self.state.options.light {
+                        0x00000028
+                    } else {
+                        0xffffff26
+                    })
+                } else if self.state.options.light {
+                    rgb(0xd5d5d5)
+                } else if self.sidebar_drawer {
+                    rgb(0x393939)
+                } else {
+                    rgb(0x262626)
+                };
+                controls = controls.child(
+                    self.button_base(format!("win-{name}"), act, cx)
+                        .aria_label(label)
+                        .size(px(24.))
+                        .p_0()
+                        .bg(if self.settings.is_some() {
+                            // The native caption tint lets clipped popovers
+                            // remain readable behind the window controls.
+                            rgba(if self.state.options.light {
+                                0x00000012
+                            } else {
+                                0xffffff19
+                            })
+                        } else if self.sidebar_drawer && !self.state.options.light {
+                            self.scheme_color("over", rgb(0x2a2a2a))
+                        } else {
+                            self.over()
+                        })
+                        .hover(move |s| s.bg(hover))
+                        .rounded_full()
+                        .child(
+                            svg()
+                                .data(glyph.as_bytes())
+                                .size(px(12.))
+                                .text_color(self.fg()),
+                        ),
+                );
+            }
+        }
+        controls
+    }
+    fn sidebar_limits(&self, window: &Window) -> (f32, f32) {
+        let font = self
+            .preference("interface-size", "16")
+            .parse::<f32>()
+            .unwrap_or(16.)
+            .clamp(11., 24.);
+        let min = (font * 13.).max(208.);
+        (
+            min,
+            (f32::from(window.viewport_size().width) - 640.).max(min),
+        )
+    }
+
+    pub(super) fn focus_project_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.area_focus.project_filter.focus(window, cx);
+        self.hint = None;
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_space(&self, window: &Window) -> f32 {
+        if self.sidebar && window.viewport_size().width >= px(768.) {
+            let (min, max) = self.sidebar_limits(window);
+            self.sidebar_width.clamp(min, max)
+        } else {
+            0.
+        }
+    }
+
+    fn sidebar_view(&mut self, window: &Window, cx: &Context<Self>) -> Div {
+        let (min, max) = self.sidebar_limits(window);
+        let compact = window.viewport_size().width < px(768.);
+        let width = if compact {
+            f32::from(window.viewport_size().width) - 12.
+        } else {
+            self.sidebar_width.clamp(min, max)
+        };
+        let full_page = self.inbox.is_some() || self.workflows.is_some();
+        let mut rows = sidebar::SidebarRows::default();
+        let list = if self.thread_search.active(cx) {
+            self.thread_results(window, cx)
+        } else {
+            self.thread_list(&mut rows, window, cx)
+        };
+        self.area_focus.rows = rows;
+        let artwork = self.stage_art(false);
+        let illustrated = artwork.is_some();
+        let controls =
+            |name, action| self.navigation_tool(name, action, icon(name), illustrated, cx);
+        col()
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .border_r_1()
+            .border_color(self.edge())
+            .bg(self.scheme_color(
+                "sidebar",
+                rgb(if self.state.options.light {
+                    0xfafafa
+                } else if compact {
+                    0x121212
+                } else {
+                    0x000000
+                }),
+            ))
+            .child(sidebar_grain(
+                self.preference("theme-name", "T3 Code") == "T3 Chat",
+            ))
+            .children(artwork)
+            .child(
+                row()
+                    .h(px(52.))
+                    .when(illustrated, |s| s.text_color(rgb(0xffffff)))
+                    .flex_none()
+                    .pl(px(if cfg!(target_os = "macos") { 82. } else { 10. }))
+                    .child(controls("panel-left-close", Act::Sidebar))
+                    .when(!compact, |s| {
+                        s.child(
+                            self.button_base("home", Act::Home, cx)
+                                .tab_index(0)
+                                .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
+                                .aria_label("T3 Code home")
+                                .when(cfg!(target_os = "linux"), |s| {
+                                    s.capture_any_mouse_down(cx.listener(Self::title_edit_menu))
+                                })
+                                .px_0()
+                                .ml(px(12.))
+                                .mr(px(3.))
+                                .gap(px(3.))
+                                .child(
+                                    svg()
+                                        .path("t3-wordmark.svg")
+                                        .w(px(17.))
+                                        .h(px(10.))
+                                        .text_color(if illustrated {
+                                            rgb(0xffffff)
+                                        } else {
+                                            self.fg()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(weight())
+                                        .text_color(if illustrated {
+                                            rgba(0xffffffb3)
+                                        } else {
+                                            self.dim()
+                                        })
+                                        .child(self.desktop_label("Code")),
+                                ),
+                        )
+                        .child(controls("arrow-left", Act::Back))
+                        .child(controls("arrow-right", Act::Forward))
+                    })
+                    .child(drag_region(cx))
+                    .when(compact, |s| s.child(self.controls(cx).mr(px(-12.)))),
+            )
+            .child(
+                row()
+                    .h(px(48.))
+                    .flex_none()
+                    .px(px(8.))
+                    .child(self.thread_search_box(window, cx))
+                    .when(
+                        !self.state.projects.is_empty() || self.has_scratch_project(),
+                        |s| {
+                            s.child(
+                                self.scope_trigger(window, cx)
+                                    .track_focus(&self.area_focus.project_filter)
+                                    .focus(|s| s.border_2().border_color(rgb(0x3265f5))),
+                            )
+                        },
+                    )
+                    .child(self.tool("square-pen", Act::NewDefault, cx).opacity(
+                        if self.selected.is_none() && self.state.projects.is_empty() {
+                            0.55
+                        } else {
+                            1.
+                        },
+                    )),
+            )
+            .child(list)
+            .children(self.pressure_notice(cx))
+            .child(
+                row()
+                    .h(px(48.))
+                    .flex_none()
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .when(full_page, |s| {
+                        s.child(
+                            self.button("leave-inbox", Act::InboxBack, cx)
+                                .gap(px(8.))
+                                .text_color(self.dim())
+                                .child(icon("arrow-left"))
+                                .child("Back"),
+                        )
+                    })
+                    .when(!full_page, |s| {
+                        s.child(self.tool("settings", Act::Settings("General"), cx))
+                    })
+                    .when(!full_page && self.nav_enabled("Pull requests"), |s| {
+                        s.child(self.tool(PULL_REQUEST_ICON, Act::Inbox(true), cx))
+                    })
+                    .when(!full_page && self.nav_enabled("Issues"), |s| {
+                        s.child(self.tool("circle-dot", Act::Inbox(false), cx))
+                    })
+                    .when(!full_page && self.nav_enabled("Usage"), |s| {
+                        s.child(self.tool("chart-no-axes-column", Act::Settings("Usage"), cx))
+                    })
+                    .child(self.thread_undo_notice(cx))
+                    .child(self.tool("refresh-cw", Act::CheckUpdates, cx)),
+            )
+            .when(!compact, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .right(px(-2.))
+                        .top_0()
+                        .bottom_0()
+                        .w(px(5.))
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| this.resizing = true),
+                        ),
+                )
+            })
+    }
+    fn header(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let closed = self.sidebar_space(window) == 0.;
+        let compact = window.viewport_size().width < px(640.);
+        let mut header = row()
+            .h(px(52.))
+            .flex_none()
+            .pl(px(if closed && cfg!(target_os = "macos") {
+                84.
+            } else if closed {
+                10.
+            } else {
+                15.
+            }))
+            .gap(px(4.));
+        if closed {
+            header = header.child(self.tool("panel-left", Act::Sidebar, cx));
+        }
+        if let Some(t) = self.current() {
+            let id = t.id;
+            let project_name = self.project_name(t.project);
+            let tip = format!("New thread in {project_name}");
+            let context = |s: Stateful<Div>| {
+                s.when(self.renaming.is_none(), |s| {
+                    s.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, w, cx| {
+                            this.act(Act::Menu(Menu::Header(id)), w, cx);
+                        }),
+                    )
+                })
+            };
+            header = header
+                .child(
+                    context(self.button_base("project", Act::New(t.project), cx))
+                        .when(!self.desktop_menu.open(), |s| {
+                            self.with_hint(s, "project", tip, false, cx)
+                        })
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .mx(px(5.))
+                        .when(closed, |s| s.ml(px(if compact { 12. } else { 10. })))
+                        .track_focus(&self.area_focus.navigation["project"])
+                        .tab_index(0)
+                        .h(px(14.))
+                        .rounded(px(4.))
+                        .when(!self.desktop_menu.open(), |s| {
+                            s.focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
+                        })
+                        .gap(px(6.))
+                        .text_color(self.dim())
+                        .px_0()
+                        .hover(|s| s.text_color(self.fg()))
+                        .child(self.project_badge(t.project))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_overflow(project_overflow(&project_name))
+                                .child(self.desktop_label(project_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .mx(px(if compact { -1. } else { 3. }))
+                        .text_color(self.dim())
+                        .child(self.desktop_label("/")),
+                );
+            // Give the title the remaining space first. Only shorten the
+            // project when even the minimum title would no longer fit.
+            if self.renaming == Some((t.id, true)) {
+                header = header.child(
+                    self.rename_box(true)
+                        .flex_1()
+                        .min_w(px(40.))
+                        .ml(px(4.))
+                        // With a docked panel the breadcrumb reserves 40px
+                        // for its tools. The full header puts them inline.
+                        .mr(px(if self.panel.is_some() { 16. } else { -1. })),
+                );
+            } else {
+                let bounds = self.title_bounds.clone();
+                let end_padding = if compact { 14. } else { 6. };
+                let title = row()
+                    .flex_1()
+                    .min_w(px(if t.unsent { 48. } else { 55. }))
+                    // The panel tools float over the breadcrumb's end
+                    // padding. Let the chevron reach their leading edge.
+                    .mr(px(-end_padding - if t.unsent { 0. } else { 5. }))
+                    .when(t.unsent, |r| {
+                        let title = self
+                            .setting_up
+                            .get(&t.id)
+                            .map_or(Self::chat_title(t), |job| &job.title);
+                        r.child(
+                            div()
+                                .px(px(4.))
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(weight())
+                                .child(self.desktop_label(title.to_owned())),
+                        )
+                    })
+                    .when(!t.unsent, |r| {
+                        let title_focused = self.area_focus.keyboard_hint == Some("title")
+                            || (self.menu == Some(Menu::Title(t.id)) && self.menu_navigated);
+                        r.child(
+                            self.with_hint(
+                                context(self.button_base(
+                                    "title",
+                                    Act::Menu(Menu::Title(t.id)),
+                                    cx,
+                                )),
+                                "title",
+                                t.title.clone(),
+                                false,
+                                cx,
+                            )
+                            .group("title-hover")
+                            .track_focus(&self.area_focus.navigation["title"])
+                            .tab_index(0)
+                            .when(title_focused, |s| {
+                                s.rounded(px(7.)).shadow(self.inset_focus_ring(3.))
+                            })
+                            .relative()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .px(px(4.))
+                            .gap(px(4.))
+                            .child(
+                                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .inset_0(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(self.desktop_label(t.title.clone())),
+                            )
+                            .child(
+                                icon("chevron-down")
+                                    .size(px(14.))
+                                    .text_color(self.dim())
+                                    .when(!title_focused, |s| s.invisible())
+                                    .group_hover("title-hover", |s| s.visible()),
+                            ),
+                        )
+                    })
+                    .child(drag_region(cx));
+                header = header.child(title);
+            }
+            if self.panel.is_some() && self.panel_sheet(window) {
+                // The sheet owns the panel tools below the title bar. Keep
+                // the same space for the thread title when opening it.
+                return header
+                    .child(div().w(px(if compact { 100. } else { 92. })).flex_none())
+                    .child(self.controls(cx));
+            }
+            header = header.child(
+                self.tool("square-menu", Act::Panel(Panel::Details), cx)
+                    .when(self.details_open(), |s| s.bg(self.surface())),
+            );
+            if self.panel.is_some() && !self.panel_sheet(window) {
+                return header.pr(px(12.));
+            }
+            header = header
+                .child(
+                    self.tool("panel-bottom", Act::Terminal, cx)
+                        .when(compact, |s| s.ml(px(4.))),
+                )
+                .child(
+                    self.tool("panel-right", Act::Panel(Panel::Launcher), cx)
+                        .when(compact, |s| s.ml(px(4.))),
+                );
+        } else {
+            header = header.child(drag_region(cx));
+        }
+        header.child(self.controls(cx))
+    }
+    fn empty(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let scratch = self.state.scratch_workspace_root.is_some();
+        let width = window.viewport_size().width;
+        let narrow = width < px(640.);
+        let content = width - px(self.sidebar_space(window));
+        // Balance the title by wrapping at the phrase boundary. Keep the
+        // reference's outer padding and the 32px inset on the inner column.
+        let heading_width = content - px(if width < px(768.) { 112. } else { 160. });
+        let button = |s: Stateful<Div>| {
+            s.tab_index(0)
+                .text_size(px(if narrow { 16. } else { 14. }))
+                .h(px(if narrow { 32. } else { 28. }))
+                .gap(px(6.))
+                .rounded(px(8.))
+                .px(px(9.))
+                .border_1()
+                .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+        };
+        let accent = self.scheme_color(
+            "accent",
+            rgb(if self.state.options.light {
+                0x1b4ed8
+            } else {
+                0x346bf1
+            }),
+        );
+        col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .child(
+                row()
+                    .w(heading_width.max(px(0.)))
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_x(px(if narrow { 6. } else { 7.5 }))
+                    .text_size(px(if narrow { 24. } else { 30. }))
+                    .line_height(px(if narrow { 32. } else { 36. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .map(|heading| {
+                        let text = self.localized("What should we work on?");
+                        if text == "What should we work on?" {
+                            heading
+                                .child(div().flex_none().child("What should"))
+                                .child(div().flex_none().child("we work on?"))
+                        } else {
+                            heading.child(div().text_center().child(text.to_owned()))
+                        }
+                    }),
+            )
+            .child(div().text_color(self.dim()).child(self.tr(if scratch {
+                "Add a project, or start without one."
+            } else {
+                "Add a project to start your first thread."
+            })))
+            .child(
+                row()
+                    .mt(px(20.))
+                    .gap(px(8.))
+                    .child(
+                        button(self.primary("add", Act::Menu(Menu::AddProject), cx))
+                            .bg(accent)
+                            .border_color(accent)
+                            .track_focus(&self.area_focus.conversation.clone().tab_stop(true))
+                            .child(icon("plus").text_color(rgb(0xffffff)).mx(px(-2.)))
+                            .child(self.tr("Add project")),
+                    )
+                    .when(scratch, |row| {
+                        row.child(
+                            button(self.border_button("scratch", Act::New(None), cx))
+                                .bg(self.outline_fill())
+                                .border_color(if self.state.options.light {
+                                    self.edge()
+                                } else {
+                                    self.scheme_color("edge", rgb(0x2c2c2c))
+                                })
+                                .child(
+                                    icon("message-square-dashed")
+                                        .mx(px(-2.))
+                                        .text_color(self.dim()),
+                                )
+                                .child(self.tr("Start without a project")),
+                        )
+                    }),
+            )
+    }
+}
+pub(super) fn drag_region(cx: &Context<Workspace>) -> Div {
+    div().flex_1().h_full().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|this, e: &MouseDownEvent, window, _| {
+            if e.click_count == 2 {
+                this.title_press = None;
+                window.zoom_window();
+            } else if cfg!(target_os = "linux") {
+                // An immediate _NET_WM_MOVERESIZE gives the first click to
+                // the WM, swallowing a stationary double-click on X11.
+                this.title_press = Some(e.position);
+            } else {
+                window.start_window_move();
+            }
+        }),
+    )
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_language(window, cx);
+        if self.menu.is_some()
+            || self.settings.is_some()
+            || !(self.focus.is_focused(window)
+                || self.terminal_tab_focused(window)
+                || self.terminal_sidebar_focused(window))
+        {
+            self.selected_labels = None;
+        } else if let Some(labels) = &self.selected_labels {
+            labels.borrow_mut().clear();
+        }
+        self.sync_pressure(window);
+        let drawer_closed = !self.sidebar_drawer && window.viewport_size().width < px(768.);
+        self.settled_page
+            .take_if(|(scope, _)| drawer_closed || *scope != self.project_filter);
+        if drawer_closed && self.menu.is_none() {
+            self.custom_snooze.origin = None;
+        }
+        self.maximized = window.is_maximized();
+        self.area_focus.hint_shown.set(false);
+        self.area_focus.keyboard_hint = self
+            .area_focus
+            .navigation
+            .iter()
+            .find(|(name, handle)| {
+                // Moving the pointer leaves keyboard focus on draft controls.
+                let retained = matches!(**name, "pick-project" | "without-project" | "paperclip")
+                    && self.area_focus.keyboard_hint == Some(**name);
+                (window.last_input_was_keyboard() || retained) && handle.is_focused(window)
+            })
+            .map(|(name, _)| *name)
+            .or_else(|| {
+                ((window.last_input_was_keyboard()
+                    || self.area_focus.keyboard_hint == Some("composer-model"))
+                    && self.area_focus.rest_model.is_focused(window))
+                .then_some("composer-model")
+            })
+            .or_else(|| {
+                (window.last_input_was_keyboard()
+                    && self.area_focus.rest_permission.is_focused(window))
+                .then_some("access")
+            })
+            .or_else(|| {
+                (window.last_input_was_keyboard()
+                    && self.area_focus.project_filter.is_focused(window))
+                .then_some(if self.project_filter.is_empty() {
+                    "folder"
+                } else {
+                    "scope-folder"
+                })
+            })
+            .or_else(|| self.detail_keyboard_hint(window))
+            .or_else(|| {
+                (window.last_input_was_keyboard()
+                    && self.area_focus.rows.focused_discard(window).is_some())
+                .then_some("thread-control-discard")
+            })
+            .or_else(|| {
+                let Panel::Side(id) = self.panel? else {
+                    return None;
+                };
+                (window.last_input_was_keyboard()
+                    && self
+                        .side_menu_trigger(id, Menu::Attachments)?
+                        .is_focused(window))
+                .then_some("side-attach")
+            })
+            .or_else(|| self.launcher_keyboard_hint(window))
+            .or_else(|| self.pressure_keyboard_hint(window));
+        if self.area_focus.dismissed_hint != self.area_focus.keyboard_hint {
+            self.area_focus.dismissed_hint = None;
+        }
+        self.sync_details(window);
+        self.update_desktop_menu(window, cx);
+        self.stop_hidden_recording();
+        self.stop_hidden_login();
+        #[cfg(target_os = "macos")]
+        cx.set_text_rendering_mode(if self.pref_on("font-smoothing", false) {
+            TextRenderingMode::Grayscale
+        } else {
+            TextRenderingMode::PlatformDefault
+        });
+        self.apply_syntax_theme(window, cx);
+        let title = self.desktop_title();
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        let face = self.preference(
+            "interface-font",
+            if cfg!(target_os = "macos") {
+                ".SystemUIFont"
+            } else {
+                "Inter Variable"
+            },
+        );
+        let size = self
+            .preference("interface-size", "16")
+            .parse::<f32>()
+            .unwrap_or(16.)
+            .clamp(11., 24.);
+        let mut root = row()
+            .id("workspace")
+            .when(
+                matches!(
+                    self.area_focus.keyboard_hint,
+                    Some("pick-project" | "without-project")
+                ),
+                |s| {
+                    s.capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        this.area_focus.keyboard_hint = None;
+                        cx.notify();
+                    }))
+                },
+            )
+            .when(
+                self.selected_labels.is_some() && self.edit_menu.is_none(),
+                |s| {
+                    s.capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        if e.button == MouseButton::Left {
+                            this.selected_labels = None;
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(self.bg())
+            .text_color(self.fg())
+            .font_family(face.to_string())
+            .text_size(px(size * 0.875))
+            .line_height(px(20.))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if !(if cfg!(target_os = "macos") {
+                    event.platform
+                } else {
+                    event.control
+                }) {
+                    this.release_quit_key(cx);
+                }
+                // macOS may suppress the letter key-up while Command is pressed.
+                let modifier_released = |key: &mut Keystroke| {
+                    let m = key.modifiers;
+                    (m.platform && !event.platform)
+                        || (m.control && !event.control)
+                        || (m.alt && !event.alt)
+                        || (m.shift && !event.shift)
+                };
+                this.stash_drawer.held.take_if(modifier_released);
+            }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                this.stash_drawer
+                    .held
+                    .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
+                if event.keystroke.key == "q" {
+                    this.release_quit_key(cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, win, cx| {
+                if this.move_thread_drag(e, win, cx) {
+                    return;
+                }
+                if let Some(origin) = this.title_press {
+                    if !e.dragging() {
+                        this.title_press = None;
+                    } else if (e.position - origin).magnitude() >= 3. {
+                        this.title_press = None;
+                        win.start_window_move();
+                        return;
+                    }
+                }
+                this.drag_panels(e, win, cx);
+                if this.resizing {
+                    let (min, max) = this.sidebar_limits(win);
+                    this.sidebar_width = f32::from(e.position.x).clamp(min, max);
+                    cx.notify();
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                this.release_thread_drag(event, window, cx);
+                this.release_tab_drag(event, window, cx);
+            }))
+            // An occluding sheet or a keyboard event during a drag can
+            // suppress hover until the next pointer move. Still finish a
+            // stationary drop, e.g. after Escape clears a tab selection.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.release_thread_drag(event, window, cx);
+                    this.release_tab_drag(event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.title_press = None;
+                    this.resizing = false;
+                    this.end_panel_drag();
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if this.client.remote {
+                    this.toast = Some("Attach files using their server path.".into());
+                    cx.notify();
+                    return;
+                }
+                for path in paths.paths() {
+                    if path.is_dir() {
+                        this.request(Request::AddProject(path.clone()));
+                    } else if let Some(id) = this.selected {
+                        this.add_file(this.queue_owner(id), path.clone(), cx);
+                    }
+                }
+                cx.notify();
+            }));
+        // Fontconfig may otherwise choose a monochrome symbol font before
+        // the system emoji face. GPUI skips missing fallback families.
+        #[cfg(target_os = "linux")]
+        {
+            root.text_style().font_fallbacks =
+                Some(FontFallbacks::from_fonts(vec!["Noto Color Emoji".into()]));
+        }
+        if self.client.chooser {
+            let chooser = self.environment_chooser(window, cx);
+            return window_state::resize_edges(root.child(chooser), window);
+        }
+        if self.welcome && self.settings.is_none() {
+            root = root.child(self.welcome_page(window, cx));
+        } else if self.loaded {
+            let compact = window.viewport_size().width < px(768.);
+            self.update_sidebar_layout(compact, window, cx);
+            let sidebar = if compact {
+                0.
+            } else {
+                self.panel_reveal("sidebar-motion", self.sidebar, window, cx)
+            };
+            if sidebar == 1. && self.sidebar {
+                root = root.child(self.sidebar_view(window, cx));
+            } else if sidebar > 0. {
+                root = root.child(
+                    div()
+                        .relative()
+                        .w(px(self.sidebar_width.clamp(
+                            self.sidebar_limits(window).0,
+                            self.sidebar_limits(window).1,
+                        ) * sidebar))
+                        .flex_none()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(self.sidebar_view(window, cx).absolute().top_0().right_0()),
+                );
+            }
+            let mut main = col().flex_1().min_w_0().h_full().overflow_hidden();
+            if let Some(page) = &self.workflows {
+                main = main.child(self.workflow_view(page, window, cx));
+            } else if let Some(inbox) = &self.inbox {
+                main = main.child(self.inbox_view(inbox, window, cx));
+            } else if self.current().is_none() {
+                main = main
+                    .child(self.header(window, cx))
+                    .child(self.empty(window, cx));
+            } else {
+                let mut body = row().relative().flex_1().min_h_0().items_stretch();
+                let mut chat = col()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.header(window, cx))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_h_0()
+                            .track_focus(&self.area_focus.conversation)
+                            .pr(px(self.details_inset(window)))
+                            .child(self.chat(window, cx)),
+                    );
+                let terminal_open = self.console.is_some() && !self.terminal_in_panel();
+                let terminal = self.panel_reveal("terminal-motion", terminal_open, window, cx);
+                if terminal_open && terminal < 1. && self.near_bottom() {
+                    self.timeline.scroll_to_bottom();
+                }
+                if terminal_open && terminal == 1. {
+                    chat = chat.child(self.terminal_view(window, cx));
+                } else if terminal > 0. || terminal_open {
+                    // Clip a full-sized terminal. Animating the PTY geometry
+                    // itself would reflow the shell at every frame.
+                    chat = chat.child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .h(px(self.terminal_height(window) * terminal))
+                            .overflow_hidden()
+                            .when(terminal_open, |s| {
+                                s.child(
+                                    self.terminal_view(window, cx)
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0(),
+                                )
+                            })
+                            .when(!terminal_open, |s| s.border_t_1().border_color(self.edge())),
+                    );
+                }
+                body = body.child(chat);
+                let open = self.panel.is_some();
+                let fraction = self.panel_reveal("panel-motion", open, window, cx);
+                let overlay = self.panel_sheet(window) || self.panel_maximized();
+                if let Some(panel) = self.panel
+                    && fraction == 1.
+                {
+                    body = body.child(
+                        self.panel_view(panel, window, cx)
+                            .track_focus(&self.area_focus.panel),
+                    );
+                } else if fraction > 0. || open {
+                    let width = self.panel_width(window) * fraction;
+                    let mut drawer = div()
+                        .relative()
+                        .flex_none()
+                        .w(px(width))
+                        .h_full()
+                        .overflow_hidden()
+                        .when(overlay, |s| s.absolute().top_0().right_0().occlude());
+                    if let Some(panel) = self.panel {
+                        drawer = drawer.child(
+                            self.panel_view(panel, window, cx)
+                                .track_focus(&self.area_focus.panel),
+                        );
+                    } else {
+                        // Rendering the closed surface can restart its tools.
+                        drawer = drawer.border_l_1().border_color(self.edge()).bg(self.bg());
+                    }
+                    body = body.child(drawer);
+                }
+                main = main.child(body);
+            }
+            root = root.child(main);
+            if let Some(surface) = self.floating_preview(window, cx) {
+                root = root.child(surface);
+            }
+        }
+        self.prepare_backdrop(window);
+        if self.inbox.is_none()
+            && self.workflows.is_none()
+            && !self.settings_action_open()
+            && let Some(overlay) = self.details_overlay(window, cx)
+        {
+            root = root.child(overlay);
+        }
+        root = root.children(self.suggestions(window, cx));
+        if self.sidebar_drawer && self.loaded && !self.welcome {
+            root =
+                root.child(
+                    row()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgba(0x000000cc))
+                        .child(self.sidebar_view(window, cx))
+                        .child(
+                            div().id("dismiss-sidebar").h_full().flex_1().on_click(
+                                cx.listener(|this, _, w, cx| this.act(Act::Sidebar, w, cx)),
+                            ),
+                        ),
+                );
+        }
+        if self.dragging_thread().is_some() {
+            root = root.children(self.thread_drag_overlay(window, cx)).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor_grabbing()
+                    .on_mouse_move(cx.listener(|this, event, window, cx| {
+                        if this.move_thread_drag(event, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })),
+            );
+        }
+        if let Some(history) = self.thread_history_popup(window, cx) {
+            root = root.child(history);
+        }
+        root = root.children(self.pressure_popup(window, cx));
+        if (self.menu.is_none() || self.finding_thread()) && self.settings.is_none() {
+            root = root
+                .children(self.selection_toolbar(window, cx))
+                .children(self.quote_editor(window, cx));
+        }
+        if let Some(overlay) = self.media_overlay(window, cx) {
+            root = root.child(overlay);
+        }
+        if let Some(preview) = self.review_overlay(window, cx) {
+            root = root.child(preview);
+        }
+        root = root
+            .children(self.skill_overlay(window, cx))
+            .children(self.model_reference_overlay(window, cx));
+        root = root.children(self.terminal_popup(window, cx));
+        if let Some(overlay) = self.html_overlay(window, cx) {
+            root = root.child(overlay);
+        }
+        root = root.children(self.backdrop.layer(false));
+        root = root.children(self.remove_image_dialog(cx));
+        if let Some(dialog) = self.workflow_dialog(cx) {
+            root = root.child(dialog);
+        }
+        if let Some(i) = &self.inbox
+            && let Some(dialog) = self
+                .pull_target_dialog(i, cx)
+                .or_else(|| self.save_view_dialog(i, cx))
+        {
+            root = root.child(dialog);
+        }
+        if let Some(page) = self.settings {
+            root = root.child(self.settings_view(page, window, cx));
+            if page == "Projects"
+                && let Some(dialog) = self.settings_action_dialog(window, cx)
+            {
+                root = root.child(dialog);
+            }
+        } else {
+            root = root.children(self.floating_theme_editor(window, cx));
+        }
+        if self.finding_thread() {
+            root = root.child(self.find_bar(window, cx));
+        } else if let Some(menu) = self.menu {
+            let overlay = self.menu_view(menu, window, cx);
+            root = if matches!(menu, Menu::Thread(_)) {
+                // A keyboard-opened context menu can overlap the focused row's hint.
+                root.child(deferred(overlay).priority(7))
+            } else {
+                root.child(overlay)
+            };
+        }
+        if let Some(copy) = &self.branch_copy {
+            root = root.child(self.branch_copy_view(copy, window, cx));
+        }
+        if let Some(edit) = &self.edit_menu {
+            // The field may belong to a deferred popup, such as the font picker.
+            root = root.child(deferred(self.edit_menu_view(edit, window, cx)).priority(9));
+        }
+        if cfg!(target_os = "linux")
+            && !matches!(
+                self.menu,
+                Some(
+                    Menu::Thread(_)
+                        | Menu::Header(_)
+                        | Menu::Title(_)
+                        | Menu::CopyThread(_)
+                        | Menu::AutoSettle(_)
+                )
+            )
+            && ((self.menu.is_some() && !self.finding_thread()) || self.settings.is_some())
+        {
+            let controls = row()
+                .id("dialog-window-buttons")
+                .absolute()
+                .top(px(14.))
+                .right_0()
+                .occlude()
+                .child(self.controls(cx));
+            // Linux window buttons remain above attached dropdowns, even
+            // when the viewport is too short to clear the title bar.
+            root = root.child(deferred(controls).priority(8));
+        }
+        let import_notice = self.toast.as_deref().is_some_and(|s| {
+            s.starts_with("Imported ") && (s.ends_with(" thread") || s.ends_with(" threads"))
+        });
+        let top_notice = self.toast.as_ref().filter(|s| {
+            s.starts_with("Appearance: ")
+                || *s == Self::PREVIEW_FIND_UNAVAILABLE
+                || import_notice
+                || matches!(s.as_str(), Self::MANUAL_UPDATE_NOTICE | Self::MOVE_SUCCESS)
+        });
+        if let Some(text) = top_notice {
+            root = root.child(
+                row()
+                    .absolute()
+                    .right(px(32.))
+                    .top(px(84.))
+                    .w(px(360.))
+                    .h(px(46.))
+                    .px(px(14.))
+                    .bg(self.surface())
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(self.over())
+                    .shadow_xl()
+                    .font_weight(weight())
+                    .when(text == Self::PREVIEW_FIND_UNAVAILABLE, |r| {
+                        r.gap(px(8.)).child(icon("info").text_color(rgb(0x2687fe)))
+                    })
+                    .when(text == Self::MOVE_SUCCESS || import_notice, |r| {
+                        r.gap(px(8.))
+                            .child(icon("circle-check").text_color(rgb(0x00b981)))
+                    })
+                    .child(text.clone())
+                    .child(
+                        self.tool("x", Act::Dismiss, cx)
+                            .absolute()
+                            .top(px(-6.))
+                            .right(px(-6.))
+                            .size(px(24.))
+                            .bg(self.over())
+                            .rounded_full(),
+                    ),
+            );
+        } else if let Some(warning) = &self.project_warning {
+            root = root.child(
+                row()
+                    .absolute()
+                    .right(px(32.))
+                    .top(px(84.))
+                    .w(px(360.))
+                    .p(px(14.))
+                    .items_start()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(self.surface())
+                    .border_1()
+                    .border_color(self.over())
+                    .shadow_xl()
+                    .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(0xd08700)))
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(div().font_weight(weight()).child(warning.title.clone()))
+                            .child(div().text_color(self.dim()).child(warning.detail.clone())),
+                    )
+                    .child(
+                        self.tool("x", Act::Dismiss, cx)
+                            .absolute()
+                            .top(px(-6.))
+                            .right(px(-6.))
+                            .size(px(24.))
+                            .bg(self.over())
+                            .rounded_full(),
+                    ),
+            );
+        } else {
+            root = root.children(self.folder_failure(window.viewport_size().width.into(), cx));
+        }
+        if let Some(warning) = self.keybindings_warning(cx) {
+            root = root.child(warning);
+        } else if let Some(text) = &self.toast
+            && top_notice.is_none()
+            && self.project_warning.is_none()
+        {
+            root = root.child(
+                row()
+                    .absolute()
+                    .bottom(px(18.))
+                    .right(px(18.))
+                    .max_w(px(480.))
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .rounded(px(10.))
+                    .bg(self.over())
+                    .border_1()
+                    .border_color(self.edge())
+                    .shadow_lg()
+                    .child(div().flex_1().min_w_0().child(text.clone()))
+                    .child(self.tool("x", Act::Dismiss, cx)),
+            );
+        }
+        root = root
+            .children(self.github_prompt_layer(window, cx))
+            .children(self.send_notices(window, cx));
+        window_state::resize_edges(
+            self.announce_thread(root.children(self.connection_notice(cx))),
+            window,
+        )
+    }
+}
+
+pub(super) fn provider_icon(name: &str) -> Svg {
+    let data: &[u8] = match name.to_ascii_lowercase().as_str() {
+        "claude" | "claude code" | "claudeagent" => {
+            include_bytes!("../../assets/providers/claudeAgent.svg")
+        }
+        "anthropic" => include_bytes!("../../assets/providers/anthropic.svg"),
+        "custom" => return icon("server"),
+        "codex" | "openai" => include_bytes!("../../assets/providers/codex.svg"),
+        "pi" => include_bytes!("../../assets/providers/pi.svg"),
+        "grok" | "grok build" => include_bytes!("../../assets/providers/grok.svg"),
+        "opencode" => include_bytes!("../../assets/providers/opencode.svg"),
+        "ollama" => include_bytes!("../../assets/providers/ollama.svg"),
+        "openrouter" => include_bytes!("../../assets/providers/openrouter.svg"),
+        "fx" => include_bytes!("../../assets/providers/fx.svg"),
+        "kiro" => include_bytes!("../../assets/providers/kiro.svg"),
+        "cursor" => include_bytes!("../../assets/providers/cursor.svg"),
+        "muse" => include_bytes!("../../assets/providers/muse.svg"),
+        "antigravity" => return icon("chevron-up").text_color(rgb(0x588bfc)),
+        _ => include_bytes!("../../assets/providers/acpRegistry.svg"),
+    };
+    svg()
+        .data(data)
+        .size(px(16.))
+        .flex_none()
+        .text_color(rgb(if name.starts_with("Claude") {
+            0xd97757
+        } else {
+            0xa3a3a3
+        }))
+}
+
+pub(super) fn antigravity_icon() -> Img {
+    use std::sync::{Arc, LazyLock};
+    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../assets/providers/antigravity.png").to_vec(),
+        ))
+    });
+    img(LOGO.clone()).size(px(16.)).flex_none()
+}
+
+impl Workspace {
+    pub(super) fn driver_for<'a>(&'a self, name: &'a str) -> &'a str {
+        self.state
+            .providers
+            .iter()
+            .find(|p| p.name == name)
+            .or_else(|| self.state.generator(name).map(|g| &g.catalog))
+            .map_or(name, |p| p.driver_name())
+    }
+
+    pub(super) fn provider_badge(&self, id: &str, logo: impl IntoElement) -> AnyElement {
+        let Some(color) = self.provider_color(id) else {
+            return logo.into_any_element();
+        };
+        let label = self
+            .preference(&format!("provider-label.{id}"), id)
+            .chars()
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let text = if color.r * 0.299 + color.g * 0.587 + color.b * 0.114 > 0.6 {
+            rgb(0x101010)
+        } else {
+            rgb(0xffffff)
+        };
+        div()
+            .relative()
+            .flex_none()
+            .child(logo)
+            .child(
+                row()
+                    .absolute()
+                    .right(px(-4.))
+                    .bottom(px(-4.))
+                    .justify_center()
+                    .h(px(10.))
+                    .px(px(2.))
+                    .rounded_full()
+                    .bg(color)
+                    .text_color(text)
+                    .text_size(px(6.))
+                    .line_height(px(8.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn model_trait_icons(&self, selection: &Selection) -> Option<Div> {
+        let driver = self.driver_for(&selection.provider);
+        let controls = self.model_controls(selection);
+        let fast = (controls.fast && selection.fast) || (controls.ultrafast && selection.ultrafast);
+        let ultracode = selection.supports_ultracode(driver) && selection.ultracode;
+        if !fast && !ultracode {
+            return None;
+        }
+        Some(row().gap(px(6.)).flex_none()
+            .when(fast, |s| {
+                let ultra = selection.ultrafast && driver == "Codex";
+                s.child(div().relative().h(px(12.)).w(px(if ultra {15.} else {12.}))
+                    .when(ultra, |s| s.child(icon("zap").absolute().left(px(3.)).size(px(12.)).text_color(self.dim())))
+                    .child(svg().absolute().size(px(12.)).text_color(self.dim()).data(
+                        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M14 2L2 14h9l-2 8 13-13h-10z"/></svg>"# as &[u8]
+                    ))
+                )
+            })
+            .when(ultracode, |s| s.child(icon("workflow").size(px(12.)).text_color(self.dim()))))
+    }
+
+    pub(super) fn model_title(&self, selection: &Selection) -> String {
+        if let Some(g) = self.state.generator(&selection.provider) {
+            return g
+                .catalog
+                .model_labels
+                .get(&selection.model)
+                .unwrap_or(&selection.model)
+                .clone();
+        }
+        if selection.model.is_empty() {
+            return selection.provider.clone();
+        }
+        if let Some(label) = self
+            .state
+            .providers
+            .iter()
+            .find(|p| p.name == selection.provider)
+            .and_then(|p| p.model_labels.get(&selection.model))
+        {
+            if let Some(rest) = label
+                .strip_prefix("GPT-")
+                .or_else(|| label.strip_prefix("GPT "))
+                && rest
+                    .split([' ', '-'])
+                    .any(|s| s.chars().any(char::is_alphabetic))
+            {
+                return if rest.contains(char::is_whitespace) {
+                    rest.to_owned()
+                } else {
+                    rest.replace('-', " ")
+                };
+            }
+            return label.strip_prefix("Claude ").unwrap_or(label).to_owned();
+        }
+        if let Some(name) = self.custom_name(selection) {
+            return name;
+        }
+        model_name(&selection.model)
+    }
+}
+
+pub(super) fn effort_display(value: &str) -> String {
+    if value == "persistent" {
+        return value.into();
+    }
+    if value == "xhigh" {
+        return "Extra High".into();
+    }
+    let mut name = value.to_owned();
+    if let Some(c) = name.get_mut(..1) {
+        c.make_ascii_uppercase();
+    }
+    name
+}
+
+pub(super) fn model_name(id: &str) -> String {
+    let Some(slug) = id
+        .strip_prefix("gpt-")
+        .or_else(|| id.strip_prefix("claude-"))
+    else {
+        return if id.is_empty() {
+            "Choose model".into()
+        } else {
+            id.to_string()
+        };
+    };
+    let slug = slug
+        .rsplit_once('-')
+        .filter(|(_, suffix)| suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(slug, |(slug, _)| slug);
+    let mut words = Vec::new();
+    let mut previous_number = false;
+    for part in slug.split('-') {
+        let number = part.parse::<u32>().is_ok();
+        if number && previous_number {
+            if let Some(last) = words.last_mut() {
+                *last = format!("{last}.{part}");
+            }
+        } else {
+            let mut word = part.to_string();
+            if let Some(first) = word.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            words.push(word);
+        }
+        previous_number = number;
+    }
+    if id.starts_with("gpt-6-") {
+        words[0] = "6.0".to_owned();
+    }
+    words.join(" ")
+}

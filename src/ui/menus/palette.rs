@@ -1,0 +1,743 @@
+//! Launcher matching differs from Settings search. Match words in the display
+//! name ahead of aliases, then retry with one typo if no strong result exists.
+use super::*;
+use std::cmp::Reverse;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(in crate::ui) struct PaletteSearch {
+    pending: Option<Task<()>>,
+    request: Option<u64>,
+    hits: Vec<MessageMatch>,
+}
+
+impl PaletteSearch {
+    pub fn changed(&mut self, query: &str, cx: &mut Context<Workspace>) {
+        *self = Self::default();
+        let query = query.trim();
+        if query.starts_with('>') || !(3..=200).contains(&query.chars().take(201).count()) {
+            return;
+        }
+        let query = query.to_owned();
+        self.pending = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if matches!(this.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
+                    && this.query.read(cx).value().trim() == query
+                {
+                    this.palette_search.request =
+                        this.client.send(Request::SearchMessages(query)).ok();
+                }
+                this.palette_search.pending = None;
+            });
+        }));
+    }
+
+    pub fn receive(
+        &mut self,
+        serial: Option<u64>,
+        event: &api::Event,
+        threads: &[Thread],
+        search: &thread_search::ThreadSearch,
+    ) -> bool {
+        if serial.is_none() || serial != self.request {
+            return false;
+        }
+        self.request = None;
+        if let api::Event::MessageMatches(query, hits) = event {
+            self.hits.clone_from(hits);
+            search
+                .usage
+                .rank_messages(&mut self.hits, threads, Some(query));
+        }
+        true
+    }
+}
+
+fn filler(term: &str) -> bool {
+    matches!(
+        term,
+        "a" | "an" | "and" | "for" | "in" | "of" | "on" | "the" | "to" | "with"
+    )
+}
+
+fn token_score(field: &str, token: &str) -> u16 {
+    let mut best = 0;
+    for (start, _) in field.match_indices(token) {
+        if start > 0
+            && token.starts_with(char::is_alphanumeric)
+            && field[..start].ends_with(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let rest = field[start + token.len()..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric())
+            .count();
+        if rest == 0 {
+            return 1000;
+        }
+        let len = token.chars().count();
+        best = best.max(700 + (200 * len / (len + rest)) as u16);
+    }
+    best
+}
+
+fn typo_in_word(word: &str, query: &str) -> bool {
+    let n = query.chars().count();
+    if !(3..=48).contains(&n) || !query.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    let a = query.chars().collect::<Vec<_>>();
+    let b = word.chars().take(n + 1).collect::<Vec<_>>();
+    if b.len() + 1 < n {
+        return false;
+    }
+    let i = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    if i == n {
+        return true;
+    }
+    if i + 1 < n
+        && b.len() >= n
+        && (i > 0 || n > 3)
+        && a[i] == b[i + 1]
+        && a[i + 1] == b[i]
+        && a[i + 2..] == b[i + 2..n]
+    {
+        return true;
+    }
+    if i == 0 {
+        return false;
+    }
+    (b.len() > n && a[i..] == b[i + 1..])
+        || (n > 4 && (a[i + 1..] == b[i..n - 1] || b.len() >= n && a[i + 1..] == b[i + 1..n]))
+}
+
+pub(in crate::ui) struct PaletteQuery<'a> {
+    phrase: &'a str,
+    tokens: Vec<&'a str>,
+    optional: bool,
+    short: bool,
+    exact: bool,
+}
+
+impl<'a> PaletteQuery<'a> {
+    pub(in crate::ui) fn matches_thread_id(&self, id: Id) -> bool {
+        // A short run of hexadecimal characters would flood ordinary
+        // searches. Long numeric fragments can match inside the ID.
+        let query = self.phrase;
+        if let Some(link) = composer::thread::link_id(query) {
+            return link == id;
+        }
+        if !(8..=36).contains(&query.len())
+            || !query.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return false;
+        }
+        let mut buffer = [0; 36];
+        let uuid = id.hyphenated().encode_lower(&mut buffer);
+        if !query.bytes().any(|b| b.is_ascii_digit()) {
+            return uuid.starts_with(query);
+        }
+        uuid.find(query).is_some_and(|index| {
+            !uuid
+                .as_bytes()
+                .get(index + query.len())
+                .is_some_and(u8::is_ascii_digit)
+        })
+    }
+
+    pub(in crate::ui) fn thread_filter(text: &'a str) -> Self {
+        // The sidebar also matches short project and branch prefixes.
+        Self {
+            short: false,
+            ..Self::new(text)
+        }
+    }
+
+    pub(super) fn new(text: &'a str) -> Self {
+        let quoted = text
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .filter(|t| !t.trim().is_empty());
+        let phrase = quoted.unwrap_or(text);
+        let tokens = phrase.split_whitespace().collect::<Vec<_>>();
+        let meaningful = tokens
+            .iter()
+            .copied()
+            .filter(|t| !filler(t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let optional = !meaningful.is_empty();
+        let short = if optional { &meaningful } else { phrase }.chars().count() < 4;
+        Self {
+            phrase,
+            tokens,
+            optional,
+            short,
+            exact: quoted.is_some(),
+        }
+    }
+
+    pub fn score(&self, name: &str, fields: &[String], typos: bool) -> Option<u16> {
+        if self.tokens.is_empty() {
+            return None;
+        }
+        if self.phrase == name {
+            return Some(1500);
+        }
+        if self.exact {
+            return (token_score(name, self.phrase) == 1000)
+                .then_some(1000)
+                .or_else(|| {
+                    fields
+                        .iter()
+                        .any(|f| token_score(f, self.phrase) == 1000)
+                        .then_some(600)
+                });
+        }
+        let mut count = 0;
+        let mut score = 0u64;
+        for &token in &self.tokens {
+            let mut value = token_score(name, token);
+            if value < 1000 {
+                let alias = fields
+                    .iter()
+                    .map(|f| token_score(f, token))
+                    .max()
+                    .unwrap_or(0);
+                if !self.short || alias == 1000 {
+                    value = value.max(alias * if self.short { 8 } else { 6 } / 10);
+                }
+            }
+            if value == 0
+                && typos
+                && name
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| typo_in_word(w, token))
+            {
+                value = 450;
+            }
+            if value == 0 {
+                if self.optional && filler(token) {
+                    continue;
+                }
+                return None;
+            }
+            score += u64::from(value);
+            count += 1;
+        }
+        let bonus = if self.tokens.len() > 1 && name.contains(self.phrase) {
+            250
+        } else {
+            0
+        };
+        Some((score.checked_div(count)? as u16) + bonus)
+    }
+}
+
+impl ThreadSubmenu {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Snooze => "Snooze",
+            Self::AutoSettle => "Auto-settle behavior",
+        }
+    }
+    fn source(self, id: Id) -> Menu {
+        match self {
+            Self::Copy => Menu::CopyThread(id),
+            Self::Snooze => Menu::Snooze(id),
+            Self::AutoSettle => Menu::AutoSettle(id),
+        }
+    }
+}
+
+impl Item {
+    pub(super) fn thread_suggestion(&self) -> bool {
+        matches!(
+            self.action,
+            Act::Menu(Menu::Field(Field::Wake(_)))
+                | Act::Request(Request::Edit(
+                    _,
+                    Edit::NeverSettle(_) | Edit::Organize(Section::Snoozed, _)
+                ))
+        ) || matches!(self.action, Act::Copy(_)) && self.hint.is_empty()
+    }
+}
+
+impl Workspace {
+    /// Match the thread menu's availability, confirmations and per-project
+    /// options. Keep the palette navigation and search independent of flyouts.
+    pub(super) fn add_thread_commands(
+        &self,
+        id: Id,
+        query: &str,
+        cx: &App,
+        add: &mut impl FnMut(&'static str, &str, &str, Act),
+    ) {
+        let filter = settings::normalized(query);
+        for mut row in self.items_for(Menu::Header(id), cx) {
+            let submenu = match row.action {
+                Act::Menu(Menu::FindHere) | Act::Rename(..) | Act::ProjectSettings(_) => continue,
+                Act::Menu(Menu::CopyThread(_)) => Some(ThreadSubmenu::Copy),
+                Act::Menu(Menu::Snooze(_)) => Some(ThreadSubmenu::Snooze),
+                Act::Menu(Menu::AutoSettle(_)) => {
+                    row.icon = "timer";
+                    Some(ThreadSubmenu::AutoSettle)
+                }
+                _ => None,
+            };
+            if let Some(submenu) = submenu {
+                add(
+                    row.icon,
+                    submenu.label(),
+                    "›",
+                    Act::Menu(Menu::PaletteThread(id, submenu)),
+                );
+                if !filter.starts_with('>')
+                    && !settings::normalized(submenu.label()).starts_with(&filter)
+                {
+                    for child in self.palette_submenu(id, submenu, "", cx) {
+                        let title = format!("{}: {}", submenu.label(), child.title);
+                        add(child.icon, &title, &child.hint, child.action);
+                    }
+                }
+                continue;
+            }
+            let command = match row.action {
+                Act::Settle(..) => {
+                    row.icon = "circle-check";
+                    Some("thread.settle")
+                }
+                Act::Request(Request::Edit(_, Edit::RegenerateTitle)) => {
+                    Some("thread.regenerateTitle")
+                }
+                Act::Request(Request::Edit(
+                    _,
+                    Edit::Unpin | Edit::Organize(Section::Pinned, _),
+                ))
+                | Act::Menu(Menu::ConfirmOrganize(_, Section::Active)) => {
+                    if row.title == "Unpin thread" {
+                        row.icon = "pin-off";
+                    }
+                    Some("thread.pin")
+                }
+                _ => None,
+            };
+            if let Some(binding) = command
+                .map(|key| self.binding(key))
+                .filter(|key| !key.is_empty())
+            {
+                row.hint = shortcuts::label(binding);
+            }
+            add(row.icon, &row.title, &row.hint, row.action);
+        }
+    }
+
+    pub(super) fn palette_submenu(
+        &self,
+        id: Id,
+        submenu: ThreadSubmenu,
+        filter: &str,
+        cx: &App,
+    ) -> Vec<Item> {
+        let mut items = self.items_for(submenu.source(id), cx);
+        if submenu != ThreadSubmenu::Copy {
+            for item in &mut items {
+                item.icon = "";
+            }
+        }
+        let filter = settings::normalized(filter);
+        if filter.is_empty() {
+            return items;
+        }
+        let query = PaletteQuery::new(&filter);
+        for typos in [false, true] {
+            let mut found = items
+                .iter()
+                .filter_map(|item| {
+                    let rank = query.score(&settings::normalized(&item.title), &[], typos)?;
+                    Some((Reverse(rank), item))
+                })
+                .collect::<Vec<_>>();
+            if !found.is_empty() {
+                found.sort_by_key(|&(rank, _)| rank);
+                return found.into_iter().map(|(_, item)| item.clone()).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    // Search this submenu first. If it has no results, retain the Back
+    // button and filter, but display all matching launcher groups.
+    pub(super) fn submenu_results(&self, menu: Menu, cx: &App) -> (Menu, Vec<Item>) {
+        let items = self.items_for(menu, cx);
+        if items.is_empty() && !self.query.read(cx).value().trim().is_empty() {
+            (Menu::Palette, self.items_for(Menu::Palette, cx))
+        } else {
+            (menu, items)
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn palette_items(
+        &self,
+        commands: Vec<(Item, &'static str)>,
+        text: &str,
+    ) -> Vec<Item> {
+        let text = settings::normalized(text);
+        let actions_only = text.starts_with('>');
+        let query = PaletteQuery::new(text.trim_start_matches('>').trim());
+        // Submenu options are searchable by their complete action title.
+        // Typing the submenu stem itself should still show the parent only.
+        let suggest_new_thread = !actions_only
+            && !query.tokens.is_empty()
+            && !"new thread in".starts_with(query.phrase)
+            && commands
+                .iter()
+                .any(|(item, _)| matches!(item.action, Act::Menu(Menu::NewThread)));
+        let time = now();
+        let mut actions = Vec::new();
+        let mut suggestions = Vec::new();
+        let mut threads = Vec::new();
+        let mut projects = Vec::new();
+        let mut settings = Vec::new();
+        let mut contents = Vec::new();
+        for typos in [false, true] {
+            for (item, alias) in &commands {
+                let title = if let Act::Appearance(mode) = item.action {
+                    format!("appearance {}", mode.to_lowercase())
+                } else {
+                    settings::normalized(&item.title)
+                };
+                let Some(mut score) = query
+                    .score(&title, &[alias.to_string()], typos)
+                    .or_else(|| query.tokens.is_empty().then_some(1))
+                else {
+                    continue;
+                };
+                // A complete action alias, such as “thread id”, has the same
+                // match class as a whole word in a nested command's label.
+                if matches!(item.action, Act::CopyReference) && score < 1000 {
+                    if query.tokens.len() > 1
+                        && query.tokens.iter().all(|t| token_score(alias, t) == 1000)
+                    {
+                        score = 1000;
+                    } else if query.short && token_score(&title, query.phrase) == 0 {
+                        score = score.min(600);
+                    }
+                }
+                // The scratch destination is also listed in Suggestions. An
+                // exact match on its "no project" alias should put the
+                // top-level action first, just like a match on its label.
+                if matches!(item.action, Act::New(None))
+                    && item.icon == "message-square-dashed"
+                    && query
+                        .score("new thread in no project", &[], false)
+                        .is_some()
+                {
+                    score = score.max(1000);
+                }
+                if item.thread_suggestion()
+                    || matches!(item.action, Act::Theme(_) | Act::Appearance(_))
+                {
+                    suggestions.push((score, item.clone()));
+                } else {
+                    actions.push((score, item.clone()));
+                }
+            }
+            if !actions_only {
+                let location = if self.client.remote {
+                    "Remote"
+                } else {
+                    "Local"
+                };
+                let active_project = self
+                    .current()
+                    .and_then(|t| t.project)
+                    .map(|id| self.project_group_id(id));
+                if suggest_new_thread
+                    && self.state.scratch_workspace_root.is_some()
+                    && self.current().is_none_or(|t| t.project.is_some())
+                    && let Some(score) = query.score("new thread in no project", &[], typos)
+                {
+                    suggestions.push((
+                        score.min(1000),
+                        Item {
+                            icon: "message-square-dashed",
+                            title: "New thread in No project".into(),
+                            hint: shortcuts::label(self.binding("chat.newWithoutProject")),
+                            action: Act::New(None),
+                        },
+                    ));
+                }
+                for p in self.active_projects() {
+                    let path = p.path.to_string_lossy();
+                    let fields = [
+                        settings::normalized(&projects::search_path(&path)),
+                        location.to_lowercase(),
+                    ];
+                    let title = self.group_label(p.id).to_owned();
+                    let hint = format!("{location} · {path}");
+                    if let Some(score) = query.score(&settings::normalized(&title), &fields, typos)
+                    {
+                        projects.push((
+                            score,
+                            Item {
+                                icon: "palette-project",
+                                title: title.clone(),
+                                hint: hint.clone(),
+                                action: Act::New(Some(p.id)),
+                            },
+                        ));
+                    }
+                    if suggest_new_thread && active_project != Some(p.id) {
+                        let title = format!("New thread in {title}");
+                        if let Some(score) = query.score(&settings::normalized(&title), &[], typos)
+                        {
+                            suggestions.push((
+                                score.min(1000),
+                                Item {
+                                    icon: "palette-new",
+                                    title,
+                                    hint,
+                                    action: Act::New(Some(p.id)),
+                                },
+                            ));
+                        }
+                    }
+                }
+                for t in self
+                    .state
+                    .threads
+                    .iter()
+                    .filter(|t| t.section != Section::Archived && !t.unsent && !t.side_chat)
+                {
+                    let mut fields = vec![
+                        settings::normalized(&self.project_name(t.project)),
+                        settings::normalized(&t.labels.join(" ")),
+                    ];
+                    if let Some(branch) = self.thread_branch(t) {
+                        fields.push(settings::normalized(branch));
+                    }
+                    for link in &t.linked_pulls {
+                        fields.push(settings::normalized(&format!(
+                            "#{} {} {}",
+                            link.number, link.title, link.head_ref_name
+                        )));
+                    }
+                    let field_match = query.score(&settings::normalized(&t.title), &fields, typos);
+                    let by_id = field_match.is_none() && query.matches_thread_id(t.id);
+                    if let Some(score) = field_match.or_else(|| by_id.then_some(600)) {
+                        threads.push((
+                            self.thread_search
+                                .usage
+                                .title_key(t, score, time, Some(query.phrase)),
+                            score,
+                            Item {
+                                icon: "message-square",
+                                title: t.title.clone(),
+                                hint: if by_id {
+                                    format!("ID or link: {}", query.phrase)
+                                } else if token_score(&fields[0], query.phrase) > 0
+                                    && token_score(&settings::normalized(&t.title), query.phrase)
+                                        == 0
+                                {
+                                    format!("Project: {}", self.project_name(t.project))
+                                } else {
+                                    self.project_name(t.project)
+                                },
+                                action: Act::Open(t.id),
+                            },
+                        ));
+                    } else if let Some(hit) =
+                        self.palette_search.hits.iter().find(|m| m.thread == t.id)
+                    {
+                        contents.push(Item {
+                            icon: "message-square",
+                            title: t.title.clone(),
+                            hint: self.project_name(t.project),
+                            action: Act::OpenMatch(Box::new(hit.clone())),
+                        });
+                    }
+                }
+                for (score, page, key) in self.palette_settings(&query, typos) {
+                    settings.push((
+                        score,
+                        Item {
+                            icon: "settings",
+                            title: key.to_owned(),
+                            hint: format!("Settings · {page}"),
+                            action: Act::Setting(page, key),
+                        },
+                    ));
+                }
+            }
+            if typos
+                || !actions.is_empty()
+                || !suggestions.is_empty()
+                || !threads.is_empty()
+                || !projects.is_empty()
+                || !settings.is_empty()
+            {
+                break;
+            }
+            contents.clear();
+        }
+        let limit = if threads.is_empty() { usize::MAX } else { 3 };
+        threads.sort_by_key(|(key, _, item)| {
+            (
+                matches!(item.action, Act::Open(id) if Some(id)==self.selected),
+                Reverse(*key),
+            )
+        });
+        let threads = threads
+            .into_iter()
+            .map(|(_, quality, item)| (quality, item))
+            .collect();
+        for rows in [&mut actions, &mut suggestions, &mut projects, &mut settings] {
+            rows.sort_by_key(|(score, _)| Reverse(*score));
+        }
+        let mut groups = [
+            (actions, limit),
+            (suggestions, 3),
+            (threads, 20),
+            (projects, limit),
+            (settings, limit),
+        ];
+        for (rows, limit) in &mut groups {
+            rows.truncate(*limit);
+        }
+        // Whole names and complete words outrank a prefix in another group.
+        groups.sort_by_key(|(rows, _)| {
+            Reverse(match rows.iter().map(|r| r.0).max() {
+                Some(1500..) => 4,
+                Some(1000..) => 3,
+                Some(700..) => 2,
+                Some(_) => 1,
+                None => 0,
+            })
+        });
+        let mut results = groups
+            .into_iter()
+            .flat_map(|(rows, _)| rows.into_iter().map(|(_, item)| item))
+            .collect::<Vec<_>>();
+        contents.sort_by_key(|item| match &item.action {
+            Act::OpenMatch(hit) => self
+                .palette_search
+                .hits
+                .iter()
+                .position(|m| m.thread == hit.thread),
+            _ => None,
+        });
+        results.extend(contents.into_iter().take(10));
+        results
+    }
+}
+
+impl Workspace {
+    pub(super) fn palette_conversation(&self, t: &Thread, item: &Item, query: &str) -> Div {
+        let muted = self.dim().opacity(0.72);
+        let title = div().min_w_0().truncate().child(t.title.clone());
+        let body = col().min_w_0().flex_shrink(1.);
+        let detail = row()
+            .min_w_0()
+            .gap(px(4.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(muted);
+        if let Act::OpenMatch(hit) = &item.action {
+            let user = matches!(hit.role, api::Role::User);
+            return body
+                .child(
+                    row().gap(px(6.)).child(title).child(
+                        small()
+                            .truncate()
+                            .text_color(muted)
+                            .child(item.hint.clone()),
+                    ),
+                )
+                .child(
+                    detail
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(if user { rgb(0x6098ff) } else { rgb(0x06d6a0) })
+                                .child(if user { "You:" } else { "Agent:" }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.search_snippet(hit, query)),
+                        ),
+                );
+        }
+        if item.hint.starts_with("ID or link: ") {
+            return body
+                .child(
+                    row().gap(px(6.)).child(title).child(
+                        small()
+                            .truncate()
+                            .text_color(muted)
+                            .child(self.project_name(t.project)),
+                    ),
+                )
+                .child(detail.child(div().min_w_0().truncate().child(item.hint.clone())));
+        }
+        if let Some(project) = item.hint.strip_prefix("Project: ") {
+            return body.child(title).child(
+                detail.child("Project:").child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(self.fg())
+                        .child(project.to_owned()),
+                ),
+            );
+        }
+        let location = if self.client.remote {
+            self.machine()
+        } else {
+            self.localized("Local")
+        };
+        let branch = self.thread_branch(t);
+        body.child(title).child(
+            detail
+                .h(px(18.))
+                .when(t.project.is_some(), |s| {
+                    s.child(self.project_badge_at(t.project, 12.))
+                })
+                .child(div().min_w_0().truncate().child(item.hint.clone()))
+                .child(div().flex_none().child(format!("· {location}")))
+                .when_some(branch, |s, name| {
+                    let worktree = self
+                        .state
+                        .projects
+                        .iter()
+                        .any(|p| Some(p.id) == t.project && p.path != t.cwd);
+                    s.child("·")
+                        .child(
+                            icon(if worktree { "folder-git-2" } else { "folder" })
+                                .size(px(12.))
+                                .flex_none(),
+                        )
+                        .child(layout::branch_label(name.to_owned()).flex_initial())
+                })
+                .child("·")
+                .child(
+                    provider_icon(self.driver_for(&t.selection.provider))
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(muted),
+                )
+                .when(self.selected == Some(t.id), |s| {
+                    s.child("·").child(self.tr("Current thread"))
+                }),
+        )
+    }
+}

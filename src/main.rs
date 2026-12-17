@@ -1,0 +1,61 @@
+mod cli;
+mod client;
+#[cfg(target_os = "linux")]
+mod gtk_folder;
+mod ui;
+
+use anyhow::Result;
+use clap::Parser;
+
+fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(gtk_folder::ARG.as_ref()) {
+        return gtk_folder::run_dialog();
+    }
+    let args = cli::Args::parse();
+    #[cfg(target_os = "linux")]
+    if args.command.is_none() {
+        // GPUI's WGPU backend applies additional contrast to grayscale glyphs.
+        // Match the weight of Inter in the Linux desktop at 1x. Keep explicit
+        // overrides, including any preferences for subpixel antialiasing.
+        for (key, value) in [
+            ("ZED_FONTS_GAMMA", "1.3"),
+            ("ZED_FONTS_GRAYSCALE_ENHANCED_CONTRAST", "0"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                // SAFETY: still on the sole startup thread, before Tokio, the
+                // server, and the UI start any workers or initialize libraries.
+                unsafe { std::env::set_var(key, value) };
+            }
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
+    let base = args.base_dir.unwrap_or(g3_server::data_dir()?);
+    #[cfg(unix)]
+    if args.connect.is_none() && args.command.is_some() {
+        if let Some(client) = runtime.block_on(client::Client::running_host(&base))?
+            && let Some(command) = args.command
+        {
+            return runtime.block_on(cli::run(client, command));
+        }
+        if matches!(args.command, Some(cli::Command::Workflow { .. })) {
+            anyhow::bail!("Open G3 Code on this machine or use --connect with a running server.");
+        }
+    }
+    let client = if args.command.is_none()
+        && args.connect.is_none()
+        && base.join("remote-only").try_exists()?
+    {
+        client::Client::chooser(base)
+    } else {
+        client::Client::start(base, args.connect, args.command.is_none())?
+    };
+    match args.command {
+        Some(cmd) => runtime.block_on(cli::run(client, cmd)),
+        None => ui::launch(client, args.path),
+    }
+}

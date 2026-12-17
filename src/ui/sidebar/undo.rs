@@ -1,0 +1,366 @@
+use super::*;
+
+struct Change {
+    thread: Id,
+    prior: (Section, Option<i64>),
+    next: (Section, Option<i64>),
+    leave: bool,
+    following: Vec<Id>,
+    label: &'static str,
+    discarded: Option<Discarded>,
+}
+
+struct Discarded {
+    revision: u64,
+    text: String,
+    files: Vec<PathBuf>,
+    restoring: bool,
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct ThreadUndo {
+    pending: HashMap<u64, Change>,
+    recent: Vec<Change>,
+    latest: u64,
+    pub(in crate::ui) claimed: bool,
+}
+
+impl ThreadUndo {
+    pub(in crate::ui) fn active(&self) -> bool {
+        !self.recent.is_empty()
+    }
+
+    pub(in crate::ui) fn changed(&mut self, id: Id, section: Section, wake: Option<i64>) {
+        self.recent
+            .retain(|entry| entry.thread != id || entry.next == (section, wake));
+    }
+
+    fn latest_group(&self) -> Option<(&'static str, usize)> {
+        let latest = self.recent.last()?.label;
+        Some((
+            latest,
+            self.recent
+                .iter()
+                .rev()
+                .take_while(|entry| entry.label == latest)
+                .count(),
+        ))
+    }
+}
+
+impl Workspace {
+    pub(in crate::ui) fn discard_draft(
+        &mut self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.state.threads.iter().find(|t| t.id == id) else {
+            return;
+        };
+        // Only a new terminal-only card needs the thread deletion dialog.
+        // The X on an existing conversation discards just its follow-up.
+        if t.unsent && self.consoles.iter().any(|console| console.thread == id) {
+            self.act(Act::Menu(Menu::ConfirmDelete(id)), window, cx);
+            return;
+        }
+        if !t.unsent
+            && (self.selected == Some(id) || (t.draft.is_empty() && t.draft_files.is_empty()))
+        {
+            return;
+        }
+        if self.drafts.contains_key(&id)
+            || self.submissions.values().any(|send| send.0 == id)
+            || self
+                .thread_undo
+                .pending
+                .values()
+                .any(|change| change.thread == id)
+        {
+            self.toast = Some("Wait for the draft to finish saving.".into());
+            self.save_draft_for(id);
+            return;
+        }
+        let edit = Edit::ReplaceUnsent {
+            revision: t.revision,
+            text: String::new(),
+            files: Vec::new(),
+        };
+        match self.client.send(Request::Edit(id, edit)) {
+            Ok(serial) => {
+                self.thread_undo.pending.insert(
+                    serial,
+                    Change {
+                        thread: id,
+                        prior: (t.section, t.wake),
+                        next: (t.section, t.wake),
+                        leave: false,
+                        following: vec![],
+                        label: "Discarded",
+                        discarded: Some(Discarded {
+                            revision: t.revision,
+                            text: t.draft.clone(),
+                            files: t.draft_files.clone(),
+                            restoring: false,
+                        }),
+                    },
+                );
+            }
+            Err(e) => self.toast = Some(e.to_string()),
+        }
+    }
+
+    pub(in crate::ui) fn organize_thread(
+        &mut self,
+        id: Id,
+        section: Section,
+        wake: Option<i64>,
+        leave: bool,
+    ) {
+        self.submit_organization(id, Edit::Organize(section, wake), leave);
+    }
+
+    pub(in crate::ui) fn submit_organization(&mut self, id: Id, edit: Edit, leave: bool) {
+        let Some(thread) = self.state.threads.iter().find(|thread| thread.id == id) else {
+            return;
+        };
+        let prior = (thread.section, thread.wake);
+        let (section, wake) = match edit {
+            Edit::Organize(section, wake) => (section, wake),
+            Edit::Unpin if thread.section == Section::Snoozed => prior,
+            Edit::Unpin => (Section::Active, None),
+            Edit::Place { section, .. } => (section, None),
+            _ => return,
+        };
+        let unpin = matches!(edit, Edit::Unpin);
+        let label = match section {
+            _ if unpin => "Unpinned",
+            Section::Settled => "Settled",
+            Section::Archived => "Archived",
+            Section::Snoozed => "Snoozed",
+            Section::Active if prior.0 == Section::Pinned => "Unpinned",
+            _ => "",
+        };
+        let req = Request::Edit(id, edit);
+        if label.is_empty() || (!unpin && prior == (section, wake)) {
+            self.request(req);
+            return;
+        }
+        if self
+            .thread_undo
+            .pending
+            .values()
+            .any(|change| change.thread == id)
+        {
+            return;
+        }
+        let leave = leave && self.selected == Some(id);
+        let following = if leave {
+            self.following_sidebar_threads(id)
+        } else {
+            vec![]
+        };
+        match self.client.send(req) {
+            Ok(serial) => {
+                self.thread_undo.pending.insert(
+                    serial,
+                    Change {
+                        thread: id,
+                        prior,
+                        next: (section, wake),
+                        leave,
+                        following,
+                        label,
+                        discarded: None,
+                    },
+                );
+            }
+            Err(e) => self.toast = Some(e.to_string()),
+        }
+    }
+
+    pub(in crate::ui) fn organization_reply(
+        &mut self,
+        serial: u64,
+        event: &api::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut change) = self.thread_undo.pending.remove(&serial) else {
+            return;
+        };
+        let id = change.thread;
+        if let Some(discarded) = &mut change.discarded {
+            let api::Event::Thread(updated) = event else {
+                return;
+            };
+            discarded.revision = updated.revision;
+            if !self.drafts.contains_key(&id)
+                && !self.submissions.values().any(|send| send.0 == id)
+                && !self
+                    .state
+                    .threads
+                    .iter()
+                    .any(|t| t.id == id && t.revision > updated.revision)
+            {
+                self.attachments.insert(id, updated.draft_files.clone());
+                if self.selected == Some(id) && self.queue.input(id).is_none() {
+                    if updated.unsent {
+                        self.selected_draft_preview =
+                            self.draft_preview(updated).map(|text| (id, text));
+                    }
+                    self.composer.update(cx, |input, cx| {
+                        input.set_value(self.draft_content(updated.draft.clone()), window, cx)
+                    });
+                    self.completion = None;
+                }
+            }
+            if discarded.restoring {
+                return;
+            }
+        } else if !matches!(event, api::Event::Ok) {
+            return;
+        }
+        if change.leave && self.selected == Some(id) && self.pending.is_none() {
+            // A second client may have archived or parked the next row while
+            // this request was in flight. Advance only after a successful reply.
+            let visible = self.visible_sidebar_threads();
+            let next = change.following.iter().copied().find(|candidate| {
+                visible.iter().any(|t| {
+                    t.id == *candidate && matches!(t.section, Section::Active | Section::Pinned)
+                })
+            });
+            if let Some(next) = next {
+                self.select(next, true, window, cx);
+            } else {
+                self.new_thread(self.current().and_then(|thread| thread.project), window, cx);
+            }
+        }
+        change.following.clear();
+        self.thread_undo.recent.retain(|entry| entry.thread != id);
+        self.thread_undo.recent.push(change);
+        self.thread_undo.claimed = true;
+        self.thread_undo.latest = serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.thread_undo.latest == serial {
+                    this.thread_undo.recent.clear();
+                    this.thread_undo.claimed = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn undo_thread_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, count)) = self.thread_undo.latest_group() else {
+            return;
+        };
+        let group = self
+            .thread_undo
+            .recent
+            .split_off(self.thread_undo.recent.len() - count);
+        let mut restore = None;
+        for mut change in group {
+            if let Some(draft) = &mut change.discarded {
+                if self.drafts.contains_key(&change.thread)
+                    || self
+                        .submissions
+                        .values()
+                        .any(|send| send.0 == change.thread)
+                {
+                    self.toast = Some("The draft has new content.".into());
+                    continue;
+                }
+                let edit = Edit::ReplaceUnsent {
+                    revision: draft.revision,
+                    text: std::mem::take(&mut draft.text),
+                    files: std::mem::take(&mut draft.files),
+                };
+                match self.client.send(Request::Edit(change.thread, edit)) {
+                    Ok(serial) => {
+                        draft.restoring = true;
+                        self.thread_undo.pending.insert(serial, change);
+                    }
+                    Err(e) => self.toast = Some(e.to_string()),
+                }
+                continue;
+            }
+            if self.state.threads.iter().any(|thread| {
+                thread.id == change.thread && (thread.section, thread.wake) == change.next
+            }) {
+                // Returning each pin to the front would reverse a batch and
+                // move a single unpinned thread ahead of its former neighbours.
+                let edit = if change.label == "Unpinned"
+                    || change.prior.0 == Section::Pinned && change.next.0 != Section::Snoozed
+                {
+                    Edit::RestorePin {
+                        from: change.next.0,
+                        wake: change.next.1,
+                    }
+                } else {
+                    Edit::Organize(change.prior.0, change.prior.1)
+                };
+                self.request(Request::Edit(change.thread, edit));
+                if change.leave && change.next.0 == Section::Archived {
+                    restore = Some(change.thread);
+                }
+            }
+        }
+        if let Some(id) = restore {
+            self.select(id, true, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn thread_undo_notice(&self, cx: &Context<Self>) -> Div {
+        let Some((label, count)) = self.thread_undo.latest_group() else {
+            return spacer();
+        };
+        let key = self.binding("thread.undo");
+        let action = if key.is_empty() {
+            "Undo".to_owned()
+        } else {
+            format!("{} to undo", shortcuts::label(key))
+        };
+        let summary = if count == 1 {
+            format!("{label},")
+        } else {
+            format!("{label} {count},")
+        };
+        let slots = ["Issues", "Pull requests", "Usage"]
+            .iter()
+            .filter(|label| self.nav_enabled(label))
+            .count();
+        let width = self.sidebar_width - 80. - slots as f32 * 32.;
+        let action_width = action.chars().count() as f32 * 5.9;
+        row()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .gap(px(4.))
+            .overflow_hidden()
+            .text_size(px(11.))
+            .when(width > action_width + summary.len() as f32 * 6.2, |row| {
+                row.child(div().text_color(self.dim()).child(summary))
+            })
+            .child(
+                self.button("undo-thread", Act::UndoThread, cx)
+                    .p_0()
+                    .h(px(24.))
+                    .text_size(px(11.))
+                    .when_else(
+                        width >= action_width,
+                        |r| r.child(action),
+                        |r| r.child(icon("undo-2")),
+                    ),
+            )
+    }
+}

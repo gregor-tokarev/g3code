@@ -1,0 +1,799 @@
+use super::*;
+use kit::component::input::{
+    InlineToken, InlineTokenClickEvent, InlineTokenContext, InputContent, TextDecoration,
+};
+use markdown::mdast::Node;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+mod fence;
+pub(super) use fence::inside_code;
+pub(in crate::ui) use fence::solo;
+
+// Formatting is a view of the source bytes. Keep the original contents for
+// clipboard, undo, storage and submission, including inline side-chat links.
+fn plain(input: &TextareaState) -> InputContent {
+    let text = input.value();
+    let mut content = InputContent::new(text);
+    for span in input
+        .tokens()
+        .iter()
+        .filter(|s| !s.token().id().starts_with("md:") && !reference::padded(s.token()))
+    {
+        content = content
+            .with_token(span.range(), span.token().clone())
+            .expect("existing input token");
+    }
+    content
+}
+
+fn formatted(
+    base: InputContent,
+    selection: Range<usize>,
+    drag_anchor: Option<usize>,
+    cx: &App,
+) -> (InputContent, Vec<TextDecoration>) {
+    let text = base.text().clone();
+    let Ok(tree) = markdown::to_mdast(&text, &markdown::ParseOptions::gfm()) else {
+        return (base, Vec::new());
+    };
+    let mut content = base.clone();
+    let mut styles = Vec::new();
+    let mut spans = content.tokens().len();
+    let mut nodes = vec![(&tree, false)];
+    while let Some((node, reveal_parent)) = nodes.pop() {
+        if spans >= 128 {
+            break;
+        }
+        if let Node::ListItem(item) = node {
+            nodes.extend(item.children.iter().map(|n| (n, false)));
+            let Some(pos) = node.position() else { continue };
+            let start = pos.start.offset;
+            let first = text[start..pos.end.offset]
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            let kind = if matches!(first, "*" | "-" | "+") {
+                "md:bullet"
+            } else if first
+                .strip_suffix(['.', ')'])
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                "md:ordinal"
+            } else {
+                continue;
+            };
+            let end = start + first.len();
+            if selection.is_empty() && (start..=end).contains(&selection.start) {
+                continue;
+            }
+            // The space after the marker remains an editable character.
+            // Its label is the source punctuation, even for a painted bullet.
+            let token = InlineToken::new(kind, first.to_owned());
+            let Ok(next) = content.with_token(start..end, token) else {
+                return (base, Vec::new());
+            };
+            content = next;
+            spans += 1;
+            continue;
+        }
+        let Some(pos) = node.position() else { continue };
+        let range = pos.start.offset..pos.end.offset;
+        let source = &text[range.clone()];
+        let mut style = HighlightStyle::default();
+        let width = match node {
+            Node::Code(code) => {
+                if let Some(block) = fence::Block::parse(&text, range)
+                    && let Some(next) = block.render(&content, code, &selection, &mut styles, cx)
+                {
+                    content = next;
+                    spans += 2;
+                }
+                continue;
+            }
+            Node::Strong(_) => {
+                style.font_weight = Some(FontWeight::BOLD);
+                2
+            }
+            Node::Emphasis(_) => {
+                style.font_style = Some(FontStyle::Italic);
+                1
+            }
+            Node::InlineCode(_) => {
+                style.background_color = Some(rgba(0x88888825).into());
+                source.bytes().take_while(|&b| b == b'`').count()
+            }
+            Node::Delete(_) if source.starts_with("~~") && source.ends_with("~~") => {
+                style.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+                2
+            }
+            Node::Link(_) | Node::Image(_) => continue,
+            _ => {
+                if let Some(children) = node.children() {
+                    nodes.extend(children.iter().map(|n| (n, false)));
+                }
+                continue;
+            }
+        };
+        if source.len() <= 2 * width || source.chars().any(char::is_control) {
+            continue;
+        }
+        spans += 1;
+        let label = range.start + width..range.end - width;
+        // On a drag into a styled word, inserting the opening punctuation
+        // would move the word under the pointer. Keep that word folded.
+        let reveal = reveal_parent
+            || match drag_anchor {
+                Some(at) => range.start <= at && at <= range.end,
+                None if selection.is_empty() => {
+                    range.start <= selection.start && selection.start <= range.end
+                }
+                None => selection.start < range.end && range.start < selection.end,
+            };
+        // Text decorations cannot set a font family. Keep the compact code
+        // pill until the user puts the caret inside it.
+        if !reveal
+            && matches!(node, Node::InlineCode(_))
+            && text[label.clone()].chars().count() <= 30
+        {
+            let token =
+                InlineToken::new("md:code", source.to_owned()).with_label(text[label].to_owned());
+            let Ok(next) = content.with_token(range, token) else {
+                return (base, Vec::new());
+            };
+            content = next;
+            continue;
+        }
+        // Keep the label as editable text. The textarea can then hit-test each
+        // glyph, wrap long phrases and combine styles for nested emphasis.
+        styles.push(TextDecoration::new(label.clone(), style));
+        if let Some(children) = node.children() {
+            nodes.extend(children.iter().map(|n| (n, reveal)));
+        }
+        for (kind, marker) in [
+            ("md:open", range.start..label.start),
+            ("md:close", label.end..range.end),
+        ] {
+            if reveal {
+                styles.push(TextDecoration::new(
+                    marker,
+                    HighlightStyle {
+                        fade_out: Some(0.55),
+                        ..Default::default()
+                    },
+                ));
+            } else {
+                let token = InlineToken::new(kind, text[marker.clone()].to_owned());
+                let Ok(next) = content.with_token(marker, token) else {
+                    return (base, Vec::new());
+                };
+                content = next;
+            }
+        }
+    }
+    (content, styles)
+}
+
+pub(in crate::ui) fn observe(
+    input: &Entity<TextareaState>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    // Changing the preference must also update a draft that is already open.
+    // Side chat inputs are replaced on navigation, so tie this subscription to the input.
+    let weak = input.downgrade();
+    let mut enabled = true;
+    let subscription = cx.observe_self(move |this, cx| {
+        let next = this.pref_on("rich-text", true);
+        if next != enabled {
+            enabled = next;
+            if let Some(input) = weak.upgrade() {
+                input.update(cx, |_, cx| cx.notify());
+            }
+        }
+    });
+    let field = input.entity_id();
+    input.update(cx, |_, cx| {
+        cx.on_release(move |_, cx| {
+            cx.default_global::<RedoSelections>().0.remove(&field);
+            drop(subscription);
+        })
+        .detach();
+    });
+    let mut last = None;
+    let mut references = reference::References::default();
+    cx.observe_in(input, window, move |this, input, window, cx| {
+        let state = input.read(cx);
+        let text = state.value();
+        let selection = state.selected_range();
+        let owner = this.selected.and_then(|id| {
+            if this.composer == input {
+                Some(id)
+            } else if this.queue_input() == &input {
+                Some(this.queue_owner(id))
+            } else if let Some(Panel::Side(id)) = this.panel
+                && this
+                    .reply_context(id)
+                    .is_some_and(|(_, _, editor)| editor == &input)
+            {
+                Some(id)
+            } else {
+                None
+            }
+        });
+        let rich = this.pref_on("rich-text", true)
+            && text.len() <= 16384
+            && (text.contains(['*', '_', '~', '`'])
+                || text.contains("- ")
+                || text.contains("+ ")
+                || text.contains(". ")
+                || text.contains(") "));
+        if last.as_ref().is_some_and(|(id, t, s, r)| {
+            id == &owner && t == &text && s == &selection && r == &rich
+        }) {
+            return;
+        }
+        if let Some(id) = owner
+            && (this.completing(id) || this.completion_dismissed.is_some_and(|t| t.0 == id))
+            && last
+                .as_ref()
+                .is_some_and(|(_, t, s, _)| t == &text && s != &selection)
+        {
+            this.suggest_for(id, false, cx);
+            cx.notify();
+        }
+        let previous = last.replace((owner, text.clone(), selection.clone(), rich));
+        if previous
+            .as_ref()
+            .is_some_and(|(old, _, _, _)| old != &owner)
+        {
+            cx.default_global::<RedoSelections>()
+                .0
+                .remove(&input.entity_id());
+        }
+        let state = input.read(cx);
+        // Undo, redo and pasted clipboard text can restore serialized links
+        // without their inline rendering. Rebuild them from the current text.
+        let base = if text.contains("model:")
+            || text.contains("](/")
+            || text.contains("t3-context://v1/image/")
+            || text.contains("t3-context://v1/thread/")
+            || text.contains("t3-citation://v1/")
+            || text.contains("[[terminal:")
+        {
+            this.draft_content_for(
+                owner,
+                text.to_string(),
+                previous
+                    .as_ref()
+                    .filter(|(id, _, _, _)| id == &owner)
+                    .map(|(_, old, _, _)| (state, old.as_ref())),
+            )
+        } else if rich
+            || !state.decorations().is_empty()
+            || references.active()
+            || text.contains("](")
+            || (!this.skills_for(owner).is_empty() && trigger::has_symbol(&text))
+            || state
+                .tokens()
+                .iter()
+                .any(|t| t.token().id().starts_with("md:"))
+        {
+            plain(state)
+        } else {
+            return;
+        };
+        let base = match owner {
+            Some(owner) => references.update(this, owner, state, base, cx),
+            None => base,
+        };
+        let base = skill::tokens(base, this.skills_for(owner), false);
+        let (content, styles) = if rich {
+            let anchor = (!selection.is_empty() && !window.last_input_was_keyboard()).then(|| {
+                if state.is_selection_reversed() {
+                    selection.end
+                } else {
+                    selection.start
+                }
+            });
+            formatted(base, selection, anchor, cx)
+        } else {
+            (base, Vec::new())
+        };
+        // GPUI declines annotation changes while the input method is composing.
+        input.update(cx, |s, cx| {
+            if s.set_tokens(content, cx).is_ok() {
+                s.set_decorations(styles, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+// The upstream rich editor serializes emphasis with asterisks. Only rewrite
+// complete, parsed emphasis delimiters on the clipboard. Literal underscores
+// in paths, code, link destinations and the editable draft must survive.
+fn copy_emphasis(text: &str, range: &Range<usize>) -> Option<String> {
+    let fragment = text.get(range.clone())?;
+    if !fragment.contains('_') || text.len() > 16384 {
+        return None;
+    }
+    let tree = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?;
+    let mut nodes = vec![&tree];
+    let mut result = None;
+    while let Some(node) = nodes.pop() {
+        let width = match node {
+            Node::Emphasis(_) => 1,
+            Node::Strong(_) => 2,
+            Node::Image(_) | Node::Link(_) => continue,
+            _ => 0,
+        };
+        if let Some(children) = node.children() {
+            nodes.extend(children);
+        }
+        if width == 0 {
+            continue;
+        }
+        let Some(pos) = node.position() else { continue };
+        let (start, end) = (pos.start.offset, pos.end.offset);
+        if start >= range.start && end <= range.end && text.as_bytes()[start] == b'_' {
+            let bytes = result.get_or_insert_with(|| fragment.as_bytes().to_vec());
+            for offset in [start, end - width] {
+                let from = offset - range.start;
+                bytes[from..from + width].fill(b'*');
+            }
+        }
+    }
+    result.and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+// A mouse selection may include just one of the hidden markers surrounding
+// a word. Balance the clipboard fragment without touching the draft. Visible
+// punctuation and multi-cursor copies stay with the textarea.
+fn copy_fragment(input: &TextareaState) -> Option<String> {
+    let mut range = input.selected_range();
+    if range.start == 0
+        && range.end == input.value().len()
+        && let Some(body) = solo(input)
+    {
+        return Some(input.value()[body].to_owned());
+    }
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    for span in input.tokens() {
+        let marker = span.range();
+        if marker.start < range.start || marker.end > range.end {
+            continue;
+        }
+        let token = span.token();
+        match token.id().as_ref() {
+            "md:open" if marker.end == range.end => range.end = marker.start,
+            "md:close" if marker.start == range.start => range.start = marker.end,
+            "md:open" => suffix.push(token.text().as_ref()),
+            "md:close" if suffix.pop().is_none() => prefix.push(token.text().as_ref()),
+            _ => {}
+        }
+    }
+    let text = input.value();
+    let emphasis = if input.decorations().is_empty() {
+        None
+    } else {
+        copy_emphasis(&text, &range)
+    };
+    if prefix.is_empty() && suffix.is_empty() && range == input.selected_range() {
+        return emphasis;
+    }
+    Some(
+        prefix
+            .into_iter()
+            .rev()
+            .chain([emphasis.as_deref().unwrap_or(text.get(range)?)])
+            .chain(suffix.into_iter().rev())
+            .collect(),
+    )
+}
+
+// Let the textarea resolve soft wrapping and movement first. If Home lands
+// on a rendered list marker, the first editable position is after its space.
+fn list_home<A>(field: &Entity<TextareaState>) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
+    let field = field.downgrade();
+    move |_, window, cx| {
+        let Some(input) = field.upgrade() else { return };
+        let state = input.read(cx);
+        if !state.focus_handle(cx).is_focused(window) || state.selections().len() != 1 {
+            return;
+        }
+        let markers: Vec<_> = state
+            .tokens()
+            .iter()
+            .filter(|span| matches!(span.token().id().as_ref(), "md:bullet" | "md:ordinal"))
+            .map(|span| span.range())
+            .collect();
+        if markers.is_empty() {
+            return;
+        }
+        cx.defer(move |cx| {
+            input.update(cx, |state, cx| {
+                let caret = state.selected_range();
+                if caret.is_empty()
+                    && let Some(marker) = markers.iter().find(|m| m.start == caret.start)
+                    && state.value().as_bytes().get(marker.end) == Some(&b' ')
+                {
+                    let start = marker.end + 1;
+                    state.set_selected_range(start..start, cx);
+                }
+            })
+        });
+    }
+}
+
+// Extending a selection into folded text should reach the first visible
+// grapheme or word. Otherwise the textarea stops after the invisible token.
+fn extend_selection(state: &TextareaState, left: bool, word: bool) -> Option<Range<usize>> {
+    let mut range = state.selected_range();
+    if range.is_empty() || state.is_selection_reversed() != left || state.selections().len() != 1 {
+        return None;
+    }
+    let text = state.value();
+    let head = if left {
+        &mut range.start
+    } else {
+        &mut range.end
+    };
+    let at = if !word {
+        *head
+    } else if left {
+        text[..*head].trim_end_matches(' ').len()
+    } else {
+        text.len() - text[*head..].trim_start_matches(' ').len()
+    };
+    let adjacent = |r: Range<usize>| if left { r.end } else { r.start };
+    let far = |r: Range<usize>| if left { r.start } else { r.end };
+    let hidden = |at, kind: &str| {
+        state
+            .tokens()
+            .iter()
+            .find(|span| adjacent(span.range()) == at && span.token().id().as_ref() == kind)
+            .map(|span| far(span.range()))
+    };
+    let (open, close) = if left {
+        ("md:close", "md:open")
+    } else {
+        ("md:open", "md:close")
+    };
+    if let Some(mut inside) = hidden(at, open) {
+        while let Some(next) = hidden(inside, open) {
+            inside = next;
+        }
+        let rest = if left {
+            &text[..inside]
+        } else {
+            &text[inside..]
+        };
+        let part = if word {
+            let mut words = rest.split_word_bounds();
+            if left {
+                words.next_back()?
+            } else {
+                words.next()?
+            }
+        } else {
+            let mut chars = rest.graphemes(true);
+            if left {
+                chars.next_back()?
+            } else {
+                chars.next()?
+            }
+        };
+        *head = if left {
+            inside - part.len()
+        } else {
+            inside + part.len()
+        };
+        if word {
+            while let Some(next) = hidden(*head, close) {
+                *head = next;
+            }
+        }
+    } else if word {
+        // Word selection treats a revealed ** or ~~ as one punctuation run.
+        let marker = state
+            .decorations()
+            .iter()
+            .find(|d| d.style.fade_out.is_some() && adjacent(d.range.clone()) == at)?;
+        *head = far(marker.range.clone());
+    } else {
+        return None;
+    }
+    Some(range)
+}
+
+fn extend<A>(
+    input: &Entity<TextareaState>,
+    left: bool,
+    word: bool,
+) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
+    let input = input.downgrade();
+    move |_, window, cx| {
+        let Some(input) = input.upgrade() else { return };
+        let state = input.read(cx);
+        if state.focus_handle(cx).is_focused(window)
+            && let Some(range) = extend_selection(state, left, word)
+        {
+            input.update(cx, |state, cx| {
+                state.set_selected_range_with_direction(range, left, cx)
+            });
+            cx.stop_propagation();
+        }
+    }
+}
+
+fn copy<A>(
+    input: &Entity<TextareaState>,
+    cut: bool,
+) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
+    let input = input.downgrade();
+    move |_, window, cx| {
+        let Some(input) = input.upgrade() else { return };
+        let state = input.read(cx);
+        let range = state.selected_range();
+        if !state.focus_handle(cx).is_focused(window)
+            || range.is_empty()
+            || state.selections().len() != 1
+            || !state.context_menu_capabilities().is_copyable()
+            || (cut && (!state.is_editable() || state.is_composing()))
+        {
+            return;
+        }
+        let text = state.value();
+        let fragment = copy_fragment(state);
+        if let Some(item) = super::thread::clipboard(fragment.as_deref().unwrap_or(&text[range]))
+            .or_else(|| fragment.map(ClipboardItem::new_string))
+        {
+            cx.write_to_clipboard(item);
+            if cut {
+                input.update(cx, |state, cx| state.replace("", window, cx));
+            }
+            cx.stop_propagation();
+        }
+    }
+}
+
+pub(super) fn paste(
+    input: &Entity<TextareaState>,
+    item: &ClipboardItem,
+    bound: Option<String>,
+    rich: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let state = input.read(cx);
+    if !state.focus_handle(cx).is_focused(window)
+        || !state.is_editable()
+        || state.is_composing()
+        || state.selections().len() != 1
+    {
+        return false;
+    }
+    let current = state.value();
+    let selection = state.selected_range();
+    let restore = bound.is_some();
+    let Some(text) = bound.or_else(|| item.text()) else {
+        return false;
+    };
+    let caret = if rich && current.len() - selection.len() + text.len() <= 16384 {
+        fence::paste_caret(&current, &selection, &text)
+    } else {
+        None
+    };
+    if caret.is_none() && (!restore || inside_code(&current, selection.start)) {
+        return false;
+    }
+    input.update(cx, |state, cx| {
+        state.replace(text, window, cx);
+        if let Some(at) = caret {
+            state.set_selected_range(at..at, cx);
+        }
+    });
+    true
+}
+
+struct SavedSelection {
+    before: SharedString,
+    after: SharedString,
+    selection: Range<usize>,
+    reversed: bool,
+}
+
+#[derive(Default)]
+struct RedoSelections(HashMap<EntityId, SavedSelection>);
+impl Global for RedoSelections {}
+
+// GPUI records the caret at transaction end, before the editor moves it
+// into a pasted code block or the user selects a newly dropped link.
+fn history<A>(
+    input: &Entity<TextareaState>,
+    undo: bool,
+) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
+    let input = input.downgrade();
+    move |_, window, cx| {
+        let Some(input) = input.upgrade() else { return };
+        let state = input.read(cx);
+        if !state.focus_handle(cx).is_focused(window)
+            || !state.is_editable()
+            || state.selections().len() != 1
+        {
+            return;
+        }
+        let id = input.entity_id();
+        let before = state.value();
+        let selection = state.selected_range();
+        let reversed = state.is_selection_reversed();
+        let rich_edit = state.tokens().iter().any(|span| {
+            let id = span.token().id().as_ref();
+            id == "md:fence"
+                || id.starts_with("terminal:")
+                || id.starts_with("thread:")
+                || id.starts_with("unbound-thread:")
+        });
+        cx.defer(move |cx| {
+            let after = input.read(cx).value();
+            if before == after {
+                return;
+            }
+            let saved = &mut cx.default_global::<RedoSelections>().0;
+            if undo && rich_edit {
+                saved.insert(
+                    id,
+                    SavedSelection {
+                        before,
+                        after,
+                        selection,
+                        reversed,
+                    },
+                );
+            } else if !undo
+                && let Some(item) = saved.get(&id)
+                && item.before == after
+                && item.after == before
+            {
+                let item = saved.remove(&id).unwrap();
+                input.update(cx, |state, cx| {
+                    state.set_selected_range_with_direction(item.selection, item.reversed, cx)
+                });
+            }
+        });
+    }
+}
+
+pub(in crate::ui) fn editor(field: &Entity<TextareaState>) -> Div {
+    use kit::base::{
+        actions::{SelectLeft, SelectRight},
+        input::{MoveHome, MoveToStart, SelectToNextWordEnd, SelectToPreviousWordStart},
+    };
+    div()
+        .child(fence::background(field))
+        .capture_action(list_home::<MoveHome>(field))
+        .capture_action(list_home::<MoveToStart>(field))
+        .capture_action(extend::<SelectLeft>(field, true, false))
+        .capture_action(extend::<SelectRight>(field, false, false))
+        .capture_action(extend::<SelectToPreviousWordStart>(field, true, true))
+        .capture_action(extend::<SelectToNextWordEnd>(field, false, true))
+        .capture_action(copy::<kit::base::input::Copy>(field, false))
+        .capture_action(copy::<kit::base::input::Cut>(field, true))
+        .capture_action(history::<kit::base::input::Undo>(field, true))
+        .capture_action(history::<kit::base::input::Redo>(field, false))
+}
+
+pub(in crate::ui) fn span(
+    token: &InlineTokenContext,
+    input: WeakEntity<TextareaState>,
+    cx: &App,
+) -> Div {
+    let kind = token.token().id().as_ref();
+    if matches!(kind, "md:open" | "md:close" | "md:fence-end") {
+        return div().h(token.line_height()).w(px(0.)).cursor_text();
+    }
+    if kind == "md:fence" {
+        return fence::header(token, cx);
+    }
+    let code = (kind == "md:code").then(|| StyledText::new(token.token().label().clone()));
+    let layout = code.as_ref().map(|text| text.layout().clone());
+    let span = token.clone();
+    row()
+        .h(token.line_height())
+        .max_w(token.available_width())
+        .cursor_text()
+        // The default press first moves the caret against the token. Our
+        // observer unfolds it there, before GPUI would dispatch the click.
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            if !event.modifiers.modified()
+                && let Some(input) = input.upgrade()
+            {
+                window.prevent_default();
+                let caret = layout.as_ref().and_then(|layout| {
+                    let label = span.token().label();
+                    label
+                        .grapheme_indices(true)
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(label.len()))
+                        .filter_map(|i| Some((i, layout.position_for_index(i)?)))
+                        .min_by_key(|(_, pos)| (pos.x - event.position.x).abs())
+                        .map(|(i, _)| i)
+                });
+                select_label(&input, span.range(), span.token(), caret, window, cx);
+            }
+        })
+        .when(token.is_selected(), |s| s.bg(rgba(0x3265f54a)))
+        .when_some(code, |s, label| {
+            let height = token.line_height();
+            s.child(
+                div()
+                    .rounded(px(4.))
+                    .px(px(3.))
+                    .bg(rgba(0x88888825))
+                    .text_size(height * 0.56)
+                    .line_height(height * 0.75)
+                    .font_family(if cfg!(target_os = "linux") {
+                        "Liberation Mono"
+                    } else {
+                        "monospace"
+                    })
+                    .child(label),
+            )
+        })
+        .when(kind == "md:ordinal", |s| {
+            s.min_w(token.line_height()).justify_end()
+        })
+        .when(kind == "md:bullet", |s| {
+            s.w(token.line_height() * 0.72)
+                .pl(token.line_height() * 0.18)
+                .child("•")
+        })
+        .when(!matches!(kind, "md:bullet" | "md:code"), |s| {
+            s.child(token.token().label().clone())
+        })
+}
+
+pub(in crate::ui) fn edit(
+    input: &Entity<TextareaState>,
+    event: &InlineTokenClickEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !matches!(event.token().id().as_ref(), "md:open" | "md:close") {
+        select_label(input, event.range(), event.token(), None, window, cx);
+    }
+}
+
+fn select_label(
+    input: &Entity<TextareaState>,
+    range: Range<usize>,
+    token: &InlineToken,
+    caret: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let label = token.label().as_ref();
+    let Some(index) = token.text().find(label) else {
+        return;
+    };
+    let start = range.start + index;
+    input.update(cx, |s, cx| {
+        if s.value().get(range) == Some(token.text().as_ref()) && s.set_tokens(plain(s), cx).is_ok()
+        {
+            let selection = match caret {
+                Some(i) => {
+                    let at = start + i;
+                    at..at
+                }
+                None => start..start + label.len(),
+            };
+            s.set_selected_range(selection, cx);
+            s.focus(window, cx);
+        }
+    });
+}

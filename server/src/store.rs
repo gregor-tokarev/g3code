@@ -1,0 +1,514 @@
+use crate::protocol::*;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{collections::BTreeMap, path::Path};
+
+pub struct Store(Connection);
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let db = Connection::open(root.join("workspace.sqlite3"))?;
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS managed_worktrees(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS timeline ON messages(thread);
+            CREATE TABLE IF NOT EXISTS turn_diffs(
+                turn TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                patch TEXT NOT NULL, ignore_space TEXT
+            );
+            CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
+        Ok(Self(db))
+    }
+
+    fn list<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<T>> {
+        let mut stmt = self.0.prepare(query)?;
+        stmt.query_map(args, |row| row.get::<_, String>(0))?
+            .map(|row| serde_json::from_str(&row?).context("Reading workspace data"))
+            .collect()
+    }
+
+    pub fn load(&self, root: &Path) -> Result<Snapshot> {
+        let mut state = Snapshot {
+            live_turn_diff: true,
+            pull_actions: true,
+            suggestions: Default::default(),
+            links: vec![],
+            quota_sources: self
+                .quota_sources()?
+                .into_iter()
+                .map(|q| q.public)
+                .collect(),
+            generators: self
+                .list("SELECT data FROM settings WHERE id='text-generators'", [])?
+                .pop()
+                .unwrap_or_default(),
+            client_scopes: None,
+            exhausted_until: Default::default(),
+            machine: String::new(),
+            server_os: std::env::consts::OS.into(),
+            time_zone: std::env::var("TZ")
+                .ok()
+                .filter(|tz| !tz.starts_with('/') && tz.contains('/'))
+                .or_else(|| iana_time_zone::get_timezone().ok())
+                .unwrap_or_default(),
+            server_arch: std::env::consts::ARCH.into(),
+            server_version: env!("CARGO_PKG_VERSION").into(),
+            scratch_workspace_root: super::scratch::workspace_root(root),
+            projects: self.list("SELECT data FROM projects ORDER BY rowid", [])?,
+            threads: self.list(
+                "SELECT data FROM threads ORDER BY json_extract(data,'$.updated') DESC, rowid DESC",
+                [],
+            )?,
+            options: self
+                .list("SELECT data FROM settings WHERE id='global'", [])?
+                .pop()
+                .unwrap_or_else(|| Options {
+                    // Settings can be edited before setup finishes.
+                    ignore_whitespace: true,
+                    ..Default::default()
+                }),
+            providers: self.providers()?,
+            stash: self
+                .list("SELECT data FROM settings WHERE id='stash'", [])?
+                .pop()
+                .unwrap_or_default(),
+        };
+        for t in &mut state.threads {
+            if !t.unsent && t.latest_user_at.is_none() {
+                t.latest_user_at = self.latest_user_at(t.id)?;
+            }
+            if t.has_completed_run.is_none() {
+                let (imported, finished) = self.latest_run(t.id)?;
+                t.has_completed_run = Some(!t.running && finished);
+                if imported && t.checkout_selected.is_none() {
+                    t.checkout_selected = Some(false);
+                }
+            }
+            if t.last_error.is_none() {
+                t.last_error = Some(self.last_message_failed(t.id)?);
+            }
+            if t.usage_by_provider.is_empty() {
+                t.usage_by_provider
+                    .insert(t.selection.provider.clone(), t.usage);
+            }
+            if t.running {
+                t.running = false;
+                t.active_turn = None;
+                t.last_error = Some(false);
+                t.pause_active_goal();
+                self.commit(
+                    t,
+                    Some(&Message::new(
+                        t.id,
+                        Role::Notice,
+                        "The server stopped during this turn. Resume the queue or send a message to continue.",
+                    )),
+                )?;
+            }
+        }
+        Ok(state)
+    }
+
+    fn latest_user_at(&self, id: Id) -> Result<Option<i64>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT json_extract(data, '$.timestamp') FROM messages WHERE thread=?1
+             AND json_extract(data, '$.role') = 'User'
+             AND NOT coalesce(json_extract(data, '$.agent_origin'), 0)
+             ORDER BY rowid DESC LIMIT 1",
+        )?;
+        Ok(query
+            .query_row([id.to_string()], |row| row.get(0))
+            .optional()?)
+    }
+
+    // Older profiles have no summary. An imported answer can look like a
+    // completed run, but no live provider has run behind that transcript yet.
+    fn latest_run(&self, id: Id) -> Result<(bool, bool)> {
+        let mut query = self.0.prepare_cached(
+            "SELECT coalesce(json_extract(data,'$.imported'),0), json_extract(data,'$.role')
+             FROM messages WHERE thread=?1 ORDER BY rowid DESC LIMIT 1",
+        )?;
+        let last = query
+            .query_row([id.to_string()], |row| {
+                Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        Ok(match last {
+            Some((imported, role)) => (
+                imported,
+                !imported && matches!(role.as_str(), "Assistant" | "Activity" | "Error" | "Plan"),
+            ),
+            None => (false, false),
+        })
+    }
+
+    // Use the timeline index to recover an older thread's status without
+    // deserializing its history or copying the response text into a snapshot.
+    fn last_message_failed(&self, id: Id) -> Result<bool> {
+        let mut query = self.0.prepare_cached(
+            "SELECT COALESCE((SELECT json_extract(data, '$.role') = 'Error'
+             FROM messages WHERE thread = ?1 ORDER BY rowid DESC LIMIT 1), 0)",
+        )?;
+        Ok(query.query_row([id.to_string()], |row| row.get(0))?)
+    }
+
+    pub fn history(&self, id: Id) -> Result<Vec<Message>> {
+        self.list(
+            "SELECT data FROM messages WHERE thread=?1 ORDER BY rowid",
+            [id.to_string()],
+        )
+    }
+
+    pub fn latest_interruption(&self, thread: Id, notice: Id) -> Result<Vec<Message>> {
+        let mut rows: Vec<Message> = self.list(
+            "SELECT data FROM messages WHERE thread = ?1 ORDER BY rowid DESC LIMIT 2",
+            [thread.to_string()],
+        )?;
+        anyhow::ensure!(
+            rows.first().is_some_and(|m| m.id == notice
+                && matches!(m.role, Role::Notice)
+                && m.text == "Turn interrupted"),
+            "The interrupted turn is no longer the latest turn."
+        );
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn search(&self, text: &str) -> Result<Vec<Id>> {
+        let mut stmt = self.0.prepare("SELECT id FROM threads WHERE instr(lower(json_extract(data,'$.title')),lower(?1))
+            UNION SELECT thread FROM messages WHERE instr(lower(json_extract(data,'$.text')),lower(?1))")?;
+        stmt.query_map([text], |row| row.get::<_, String>(0))?
+            .map(|r| Ok(r?.parse()?))
+            .collect()
+    }
+
+    pub fn promote(&self, thread: &Thread, project: &Project) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.project(project)?;
+        self.put("threads", &thread.id.to_string(), thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn project(&self, p: &Project) -> Result<()> {
+        self.put("projects", &p.id.to_string(), p)
+    }
+    pub(super) fn quota_sources(&self) -> Result<Vec<crate::quota::Config>> {
+        Ok(self
+            .list("SELECT data FROM settings WHERE id='quota-sources'", [])?
+            .pop()
+            .unwrap_or_default())
+    }
+    pub(super) fn save_quota_sources(&self, sources: &[crate::quota::Config]) -> Result<()> {
+        self.put("settings", "quota-sources", &sources)
+    }
+    pub fn providers(&self) -> Result<Vec<Provider>> {
+        crate::provider::discover(
+            self.list("SELECT data FROM settings WHERE id='agents'", [])?
+                .pop()
+                .unwrap_or_default(),
+            self,
+        )
+    }
+    // The private environment never participates in Snapshots, public Options or
+    // provider manifests. Only the owning server can read a value back for launch.
+    pub fn provider_runtime(&self, name: &str) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .list(
+                "SELECT data FROM settings WHERE id=?1",
+                [format!("runtime.{name}")],
+            )?
+            .pop()
+            .unwrap_or_default())
+    }
+    pub fn save_provider_runtime(
+        &self,
+        name: &str,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.put("settings", &format!("runtime.{name}"), fields)
+    }
+    pub fn clear_provider_runtime(&self, name: &str) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM settings WHERE id=?1",
+            [format!("runtime.{name}")],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_provider(&self, name: &str, options: &Options) -> Result<Vec<Provider>> {
+        let tx = self.0.unchecked_transaction()?;
+        self.clear_provider_runtime(name)?;
+        self.save_provider_variables(name, &BTreeMap::new())?;
+        self.options(options)?;
+        let providers = self.providers()?;
+        tx.commit()?;
+        Ok(providers)
+    }
+
+    pub fn provider_variables(&self, name: &str) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .list(
+                "SELECT data FROM settings WHERE id=?1",
+                [format!("private-provider.{name}")],
+            )?
+            .pop()
+            .unwrap_or_default())
+    }
+
+    pub fn save_provider_variables(
+        &self,
+        name: &str,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let id = format!("private-provider.{name}");
+        if variables.is_empty() {
+            self.0.execute("DELETE FROM settings WHERE id=?1", [&id])?;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = self
+                .0
+                .path()
+                .and_then(|p| Path::new(p).parent())
+                .context("Missing private storage directory")?;
+            anyhow::ensure!(
+                root.metadata()?.permissions().mode() & 0o077 == 0,
+                "Your server data folder must be private before you can store environment variables."
+            );
+        }
+        anyhow::ensure!(
+            variables.len() <= 256,
+            "Use at most 256 environment variables."
+        );
+        for (key, value) in variables {
+            anyhow::ensure!(
+                valid_provider_variable(key),
+                "Use a valid environment variable name."
+            );
+            anyhow::ensure!(
+                !value.contains('\0') && value.len() <= 65536,
+                "Variable values must be at most 64 KiB and have no NUL characters."
+            );
+        }
+        self.put("settings", &id, variables)
+    }
+
+    pub fn agents(
+        &self,
+        agents: &[Provider],
+        name: &str,
+        variables: &BTreeMap<String, String>,
+        mut runtime: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.put("settings", "agents", &agents)?;
+        self.clear_provider_runtime(name)?;
+        self.save_provider_variables(name, variables)?;
+        if let Some(instance) = agents.iter().find(|p| p.name == name) {
+            for key in ["binary", "args", "compact", "home", "shadow"] {
+                if let Some(value) = runtime.remove(key) {
+                    crate::provider::Runtime::save(self, instance, key.to_owned(), value)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn stash(&self, stash: &[StashedPrompt], thread: Option<&Thread>) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.put("settings", "stash", &stash)?;
+        if let Some(t) = thread {
+            self.put("threads", &t.id.to_string(), t)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn checkpoint(&self, t: &Thread, turn: Id, patch: crate::checkpoints::Patch) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.0.execute(
+            "INSERT INTO turn_diffs(turn,patch,ignore_space) VALUES(?1,?2,?3)",
+            params![turn.to_string(), patch.full, patch.ignore_space],
+        )?;
+        self.put("threads", &t.id.to_string(), t)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn turn_diff(&self, id: Id, turn: Id, ignore: bool) -> Result<String> {
+        let raw = self.0.query_row(
+            "SELECT CASE WHEN ?3 THEN COALESCE(d.ignore_space,d.patch) ELSE d.patch END
+             FROM turn_diffs d JOIN messages m ON m.id=d.turn WHERE d.turn=?1 AND m.thread=?2",
+            params![turn.to_string(), id.to_string(), ignore],
+            |row| row.get(0),
+        )?;
+        Ok(crate::checkpoints::review_path_headers(raw))
+    }
+
+    pub fn rewind(&self, t: &mut Thread, key: Id) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.0.execute("DELETE FROM messages WHERE thread=?1 AND rowid>=(SELECT rowid FROM messages WHERE thread=?1 AND id=?2)",params![t.id.to_string(),key.to_string()])?;
+        let remaining = self
+            .0
+            .prepare(
+                "SELECT d.turn FROM turn_diffs d JOIN messages m ON m.id=d.turn WHERE m.thread=?1",
+            )?
+            .query_map([t.id.to_string()], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        t.checkpoints
+            .retain(|c| remaining.contains(&c.turn.to_string()));
+        t.latest_turn = t.checkpoints.last().map(|c| c.turn);
+        t.last_error = Some(self.last_message_failed(t.id)?);
+        t.has_completed_run = Some(self.latest_run(t.id)?.1);
+        t.latest_user_at = self.latest_user_at(t.id)?;
+        self.put("threads", &t.id.to_string(), t)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn options(&self, s: &Options) -> Result<()> {
+        self.put("settings", "global", s)
+    }
+    pub fn generator_key(&self, id: Id) -> Result<String> {
+        Ok(self
+            .list(
+                "SELECT data FROM settings WHERE id=?1",
+                [format!("private-generator.{id}")],
+            )?
+            .pop()
+            .unwrap_or_default())
+    }
+
+    pub fn save_generators(
+        &self,
+        generators: &[TextGenerator],
+        id: Id,
+        key: &str,
+        options: &Options,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        let name = format!("private-generator.{id}");
+        if key.is_empty() {
+            self.0.execute("DELETE FROM settings WHERE id=?1", [name])?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let root = self
+                    .0
+                    .path()
+                    .and_then(|p| Path::new(p).parent())
+                    .context("Missing private storage directory")?;
+                anyhow::ensure!(
+                    root.metadata()?.permissions().mode() & 0o077 == 0,
+                    "Your server data folder must be private before you can store API keys."
+                );
+            }
+            self.put("settings", &name, &key)?;
+        }
+        self.put("settings", "text-generators", &generators)?;
+        self.options(options)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn worktrees(&self) -> Result<Vec<crate::worktree_cleanup::Record>> {
+        self.list("SELECT data FROM managed_worktrees ORDER BY rowid", [])
+    }
+    pub fn remember_worktree(&self, record: &crate::worktree_cleanup::Record) -> Result<()> {
+        self.put(
+            "managed_worktrees",
+            &record.candidate.id.to_string(),
+            record,
+        )
+    }
+    pub fn forget_worktree(&self, id: Id) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM managed_worktrees WHERE id=?1",
+            [id.to_string()],
+        )?;
+        Ok(())
+    }
+    fn put(&self, table: &str, id: &str, value: &impl Serialize) -> Result<()> {
+        self.0.execute(&format!("INSERT INTO {table}(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data"),params![id,serde_json::to_string(value)?])?;
+        Ok(())
+    }
+
+    pub fn remove_project_and_threads(
+        &self,
+        plans: &[ProjectRemoval],
+        worktrees: &[Id],
+        options: &Options,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for plan in plans {
+            for &id in plan.threads.keys() {
+                self.remove(id, false)?;
+            }
+            if !plan.id.is_nil() {
+                self.remove(plan.id, true)?;
+            }
+        }
+        // Detached checkouts must not become automatic cleanup candidates.
+        for &id in worktrees {
+            self.forget_worktree(id)?;
+        }
+        self.options(options)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove(&self, id: Id, project: bool) -> Result<()> {
+        self.0.execute(
+            if project {
+                "DELETE FROM projects WHERE id=?1"
+            } else {
+                "DELETE FROM threads WHERE id=?1"
+            },
+            [id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn message(&self, m: &Message) -> Result<()> {
+        self.0.execute("INSERT INTO messages(id,thread,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![m.id.to_string(),m.thread.to_string(),serde_json::to_string(m)?])?;
+        Ok(())
+    }
+
+    pub fn fork(&self, t: &Thread, messages: &[Message]) -> Result<()> {
+        let transaction = self.0.unchecked_transaction()?;
+        self.put("threads", &t.id.to_string(), t)?;
+        for m in messages {
+            self.message(m)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+    pub fn commit(&self, t: &Thread, message: Option<&Message>) -> Result<()> {
+        self.commit_with_previous(t, message, None)
+    }
+    pub fn commit_with_previous(
+        &self,
+        t: &Thread,
+        message: Option<&Message>,
+        previous: Option<&Thread>,
+    ) -> Result<()> {
+        let transaction = self.0.unchecked_transaction()?;
+        if let Some(old) = previous {
+            self.put("threads", &old.id.to_string(), old)?;
+        }
+        self.put("threads", &t.id.to_string(), t)?;
+        if let Some(m) = message {
+            self.message(m)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+}

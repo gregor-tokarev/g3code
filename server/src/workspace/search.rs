@@ -1,0 +1,183 @@
+use super::*;
+use crate::protocol::{ContentMatch, ContentResults, SearchOptions};
+use crate::search_filter::{Filters, MAX_QUERY};
+
+/// Use workspace ignore files only. In particular a linked worktree can
+/// point its Git exclude file at a different repository outside this root.
+fn workspace_walk(cwd: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(cwd);
+    builder
+        .hidden(false)
+        .parents(false)
+        .git_global(false)
+        .git_exclude(false)
+        .filter_entry(|e| e.file_name() != ".git");
+    builder
+}
+
+pub(super) fn walk(cwd: &Path) -> impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>> {
+    let mut builder = workspace_walk(cwd);
+    // Explicit ignore files have lower priority than .gitignore, but the
+    // walker applies them across Git boundaries. Give nested repositories
+    // a separate walk without the outer checkout's private exclusions.
+    let (send, nested) = std::sync::mpsc::channel();
+    if let Ok(exclude) = cwd.join(".git/info/exclude").canonicalize()
+        && exclude.starts_with(cwd)
+        && exclude.is_file()
+    {
+        builder.current_dir(cwd).add_ignore(exclude);
+        builder.filter_entry(move |entry| {
+            if entry.file_name() == ".git" {
+                return false;
+            }
+            if entry.depth() != 0
+                && entry.file_type().is_some_and(|t| t.is_dir())
+                && entry.path().join(".git").symlink_metadata().is_ok()
+            {
+                let _ = send.send(entry.path().to_owned());
+                return false;
+            }
+            true
+        });
+    }
+    let roots = std::iter::from_fn(move || nested.try_recv().ok());
+    builder
+        .build()
+        .chain(roots.flat_map(|root| workspace_walk(&root).build()))
+}
+
+/// Keep Ctrl+P and project-wide content search in the same order. Metadata
+/// comes from the workspace host, including for a remotely attached desktop.
+pub(super) struct File {
+    path: PathBuf,
+    modified: u64,
+    indexable: bool,
+}
+
+impl File {
+    pub(super) fn new(path: PathBuf, meta: Option<&fs::Metadata>) -> Self {
+        let modified = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default()
+            .as_secs();
+        // Ties are common after a checkout. Rank probable text before empty,
+        // oversized and common binary files without reading file contents.
+        const BINARY: &[&str] = &[
+            "png", "jpeg", "jpg", "webp", "gif", "ico", "pdf", "mp3", "wav", "mov", "mp4", "zip",
+            "gz", "tar", "so", "o", "exe", "bin", "ttf", "woff", "woff2",
+        ];
+        let binary = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| BINARY.contains(&ext));
+        let indexable = !binary && meta.is_some_and(|m| m.len() > 0 && m.len() <= 2 * 1024 * 1024);
+        Self {
+            path,
+            modified,
+            indexable,
+        }
+    }
+}
+
+pub(super) fn recent_first(files: impl Iterator<Item = File>) -> Vec<(PathBuf, u64)> {
+    let mut files = files.collect::<Vec<_>>();
+    files.sort_unstable_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.indexable.cmp(&a.indexable))
+            .then_with(|| a.path.parent().cmp(&b.path.parent()))
+            .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+    });
+    files.into_iter().map(|f| (f.path, f.modified)).collect()
+}
+
+pub(super) fn contents(cwd: &Path, query: &str, options: SearchOptions) -> Result<ContentResults> {
+    ensure!(!query.trim().is_empty(), "Enter a search term");
+    ensure!(
+        query.encode_utf16().count() <= MAX_QUERY,
+        "Search is limited to {MAX_QUERY} characters."
+    );
+    let (needle, filters) = Filters::contents(query, options.regex);
+    let query = needle.as_str();
+    let mut results = ContentResults::default();
+    let compile = |s: &str| {
+        regex::RegexBuilder::new(s)
+            .case_insensitive(!options.case_sensitive)
+            .build()
+    };
+    // An incomplete regular expression still searches for the literal text.
+    let pattern = if options.regex {
+        compile(query).or_else(|_| {
+            results.invalid_regex = true;
+            compile(&regex::escape(query))
+        })?
+    } else {
+        compile(&regex::escape(query))?
+    };
+    let word = |c: char| {
+        c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+    };
+    // Punctuation is itself a word boundary. Requiring the neighbouring
+    // character to be punctuation as well would miss "[" in "[example]".
+    let boundary = |line: &str, i: usize| {
+        !line[..i].chars().next_back().is_some_and(word)
+            || !line[i..].chars().next().is_some_and(word)
+    };
+    let entries = walk(cwd).flatten().filter_map(|entry| {
+        if !entry.file_type()?.is_file() {
+            return None;
+        }
+        let path = entry.path().strip_prefix(cwd).ok()?;
+        if !filters.accepts(&path.to_string_lossy()) {
+            return None;
+        }
+        let meta = entry.metadata().ok()?;
+        if meta.len() > 2_000_000 || meta.len() == 0 {
+            return None;
+        }
+        Some(File::new(path.to_owned(), Some(&meta)))
+    });
+    for (path, _) in recent_first(entries) {
+        let Ok((_, text)) = read_text(cwd, &path) else {
+            continue;
+        };
+        let mut count = 0;
+        for (index, line) in text.lines().enumerate() {
+            let mut hits = pattern
+                .find_iter(line)
+                .filter(|m| {
+                    !options.whole_word
+                        || (!m.is_empty() && boundary(line, m.start()) && boundary(line, m.end()))
+                })
+                .peekable();
+            if hits.peek().is_none() {
+                continue;
+            }
+            if results.matches.len() == 500 {
+                results.truncated = true;
+                return Ok(results);
+            }
+            // The host caps each file separately from the client's rendering batch.
+            if count == 100 {
+                results.truncated = true;
+                break;
+            }
+            count += 1;
+            // Like fff, keep the first 512 bytes and omit ranges beyond them.
+            let preview = &line[..line.floor_char_boundary(512)];
+            let ranges = hits
+                .take_while(|m| m.end() <= preview.len())
+                .filter(|m| !m.is_empty())
+                .map(|m| m.range())
+                .collect();
+            results.matches.push(ContentMatch {
+                path: path.to_owned(),
+                line: index + 1,
+                text: preview.to_owned(),
+                ranges,
+            });
+        }
+    }
+    Ok(results)
+}

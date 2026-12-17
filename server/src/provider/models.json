@@ -1,0 +1,42 @@
+{
+  "codex": [
+    {"id": "gpt-6.3-astra"},
+    {"id": "gpt-6-astra"},
+    {"id": "gpt-6.1-sol"},
+    {"id": "gpt-6-luna"},
+    {"id": "gpt-daybreak-blue-latest"},
+    {"id": "gpt-daybreak-red-latest"}
+  ],
+  "claudeAgent": [
+    {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+    {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "high"},
+    {"id": "claude-fable-5-2", "label": "Claude Fable 5.2", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+    {"id": "claude-fable-5-1", "label": "Claude Fable 5.1", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+    {"id": "claude-fable-5", "label": "Claude Fable 5", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+    {"id": "claude-opus-5", "label": "Claude Opus 5", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "high"},
+    {"id": "claude-opus-4-8", "label": "Claude Opus 4.8", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "high"},
+    {"id": "claude-opus-4-7", "label": "Claude Opus 4.7", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "xhigh"},
+    {"id": "claude-opus-4-6", "label": "Claude Opus 4.6", "efforts": ["low", "medium", "high", "max"], "default_effort": "high"},
+    {"id": "claude-opus-4-5", "label": "Claude Opus 4.5", "efforts": ["low", "medium", "high", "max"], "default_effort": "high"},
+    {"id": "claude-sonnet-5", "label": "Claude Sonnet 5", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "high"},
+    {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "efforts": ["low", "medium", "high", "max"], "default_effort": "high"},
+    {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"},
+    {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5", "efforts": []}
+  ],
+  "antigravity": [
+    {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon"},
+    {"id": "gemini-4-argon", "label": "Gemini 4 Argon"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash"},
+    {"id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)"},
+    {"id": "gemini-3.8-flash-medium", "label": "Gemini 3.8 Flash (Medium)"},
+    {"id": "gemini-3.8-flash-low", "label": "Gemini 3.8 Flash (Low)"},
+    {"id": "gemini-3.7-flash-high", "label": "Gemini 3.7 Flash (High)"},
+    {"id": "gemini-3.7-flash-medium", "label": "Gemini 3.7 Flash (Medium)"},
+    {"id": "gemini-3.7-flash-low", "label": "Gemini 3.7 Flash (Low)"},
+    {"id": "gemini-3.6-flash-high", "label": "Gemini 3.6 Flash (High)"},
+    {"id": "gemini-3.6-flash-medium", "label": "Gemini 3.6 Flash (Medium)"},
+    {"id": "gemini-3.6-flash-low", "label": "Gemini 3.6 Flash (Low)"},
+    {"id": "gemini-pro-agent", "label": "Gemini 3.1 Pro (High)"},
+    {"id": "gemini-3.1-pro-low", "label": "Gemini 3.1 Pro (Low)"}
+  ]
+}
