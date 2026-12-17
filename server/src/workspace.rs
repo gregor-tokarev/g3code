@@ -703,7 +703,7 @@ fn cache_store(
     );
 }
 
-fn invalidate_repo_cache(cwd: &Path) {
+pub(super) fn invalidate_repo_cache(cwd: &Path) {
     let canonical = cwd.canonicalize().ok();
     let target = canonical.as_deref().unwrap_or(cwd);
     let dirs = locate_git_dirs(target);

@@ -1721,6 +1721,8 @@ impl Workspace {
                     self.model_history.accepted(id, &thread.selection);
                 }
                 let previous = self.state.threads.iter().find(|t| t.id == id);
+                let restored =
+                    previous.is_some_and(|t| t.last_file_rewind != thread.last_file_rewind);
                 let finished = previous.is_some_and(|t| t.running && !thread.running);
                 let linked = previous.is_some_and(|old| {
                     thread.linked_pulls.iter().any(|p| {
@@ -1769,6 +1771,9 @@ impl Workspace {
                     .threads
                     .partition_point(|t| t.updated > thread.updated);
                 self.state.threads.insert(idx, thread);
+                if restored {
+                    self.files_restored(self.state.threads[idx].cwd.clone(), cx);
+                }
                 if self.selected == Some(id) {
                     self.reconcile_queue(window, cx);
                 }

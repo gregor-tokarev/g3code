@@ -360,6 +360,8 @@ pub enum Section {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnCheckpoint {
+    #[serde(default)]
+    pub can_rollback: bool,
     pub turn: Id,
     pub completed: i64,
     pub number: usize,
@@ -476,6 +478,9 @@ pub struct Thread {
     pub latest_turn: Option<Id>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<TurnCheckpoint>,
+    /// Notify all attached clients through the existing Thread broadcast.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_file_rewind: Option<Id>,
     pub sessions: BTreeMap<String, String>,
     /// Startup notice eligible for a manual retry in the same checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -507,6 +512,27 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// A steered follow-up shares its originating turn's snapshot.
+    pub fn rollback_turns(&self, history: &[Message], key: Id) -> Option<Vec<Id>> {
+        let start = history.iter().position(|m| {
+            m.id == key && matches!(m.role, Role::User) && m.steered_turn.is_none()
+        })?;
+        let mut checkpoints = self.checkpoints.iter().rev();
+        let mut turns = Vec::new();
+        for message in history[start..]
+            .iter()
+            .rev()
+            .filter(|m| matches!(m.role, Role::User) && m.steered_turn.is_none())
+        {
+            let checkpoint = checkpoints.next()?;
+            if message.imported || checkpoint.turn != message.id || !checkpoint.can_rollback {
+                return None;
+            }
+            turns.push(message.id);
+        }
+        Some(turns)
+    }
+
     pub fn review_turn(&self) -> Option<Id> {
         self.active_turn
             .or(self.latest_turn)
@@ -1251,6 +1277,10 @@ pub enum Edit {
     ResumeQueue,
     ClearSession,
     Rewind(Id),
+    RewindWithFiles {
+        key: Id,
+        rollback_files: bool,
+    },
     Move(Option<Id>),
     Delete,
 }

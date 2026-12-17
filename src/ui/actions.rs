@@ -843,7 +843,7 @@ impl Workspace {
                     self.request(Request::Edit(id, edit));
                 }
             }
-            A::Request(req @ Request::Edit(id, Edit::Rewind(_))) => {
+            A::Request(req @ Request::Edit(id, Edit::Rewind(_) | Edit::RewindWithFiles { .. })) => {
                 if self.selected != Some(id)
                     || !self.composer.read(cx).value().is_empty()
                     || self.replies.contains_key(&id)

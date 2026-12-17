@@ -1,7 +1,8 @@
-//! Turn changes are relative to the files at dispatch, never to HEAD. Keep
-//! unchanged files in memory only during the run and store only the patch.
-//! Neither snapshot takes the engine lock, touches the index or runs hooks.
+//! Turn changes are relative to the files at dispatch. Keep the baseline until
+//! the turn ends, then retain only changed originals and the display patch.
 mod git;
+mod restore;
+pub use restore::restore;
 use std::{
     collections::BTreeMap,
     fs,
@@ -13,7 +14,10 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
+#[derive(Default)]
 pub struct Patch {
+    pub cwd: PathBuf,
+    pub restore: BTreeMap<PathBuf, Option<FileState>>,
     pub full: String,
     pub ignore_space: Option<String>,
 }
@@ -38,21 +42,33 @@ impl Patch {
     }
 }
 
-type Files = BTreeMap<PathBuf, Vec<u8>>;
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileState {
+    pub bytes: Vec<u8>,
+    pub mode: u32,
+}
+
+pub type Files = BTreeMap<PathBuf, FileState>;
 
 pub struct Snapshot {
-    cwd: PathBuf,
-    data_dir: PathBuf,
-    checkout: Option<git::Checkout>,
-    files: Files,
+    pub cwd: PathBuf,
+    pub data_dir: PathBuf,
+    pub checkout: Option<git::Checkout>,
+    pub files: Files,
 }
 
 const BUDGET: Duration = Duration::from_secs(2);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PATCH: u64 = 2_000_000;
 
-fn is_text(bytes: &[u8]) -> bool {
-    bytes.len() as u64 <= MAX_PATCH && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+fn safe_relative(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        !s.contains('\0')
+            && s.split(std::path::is_separator)
+                .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
+    }) && path
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
 fn read_files(cwd: &Path, data_dir: &Path, paths: impl Iterator<Item = PathBuf>) -> Option<Files> {
@@ -63,11 +79,8 @@ fn read_files(cwd: &Path, data_dir: &Path, paths: impl Iterator<Item = PathBuf>)
         if start.elapsed() >= BUDGET || i > 30_000 {
             return None;
         }
-        if rel
-            .components()
-            .any(|p| !matches!(p, std::path::Component::Normal(_)) || p.as_os_str() == ".git")
-        {
-            continue;
+        if !safe_relative(&rel) {
+            return None;
         }
         let path = cwd.join(&rel);
         if !cwd.starts_with(data_dir) && path.starts_with(data_dir) {
@@ -85,20 +98,24 @@ fn read_files(cwd: &Path, data_dir: &Path, paths: impl Iterator<Item = PathBuf>)
             }
             Err(_) => return None,
         };
-        if !meta.is_file() || meta.len() > MAX_PATCH || path.canonicalize().ok()? != path {
+        if !meta.is_file() || path.canonicalize().ok()? != path {
             continue;
+        }
+        if meta.len() > budget as u64 {
+            return None;
         }
         let mut bytes = Vec::new();
         fs::File::open(path)
             .ok()?
-            .take(MAX_PATCH + 1)
+            .take(budget as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        if !is_text(&bytes) {
-            continue;
-        }
         budget = budget.checked_sub(bytes.len())?;
-        files.insert(rel, bytes);
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+        #[cfg(not(unix))]
+        let mode = 0o644;
+        files.insert(rel, FileState { bytes, mode });
     }
     Some(files)
 }
@@ -108,10 +125,17 @@ pub async fn capture(cwd: &Path, data_dir: &Path) -> Option<Arc<Snapshot>> {
     let data_dir = data_dir.to_owned();
     tokio::time::timeout(BUDGET, async move {
         let cwd = tokio::fs::canonicalize(cwd).await.ok()?;
-        if cwd == data_dir {
+        if cwd == data_dir
+            || cwd
+                .components()
+                .any(|p| p.as_os_str().eq_ignore_ascii_case(".git"))
+        {
             return None;
         }
-        let checkout = git::Checkout::capture(&cwd).await;
+        let mut checkout = git::Checkout::capture(&cwd).await;
+        if let Some(repo) = &mut checkout {
+            repo.include_converted(&cwd).await?;
+        }
         tokio::task::spawn_blocking(move || {
             let files = if let Some(repo) = &checkout {
                 read_files(&cwd, &data_dir, repo.dirty().iter().cloned())?
@@ -137,7 +161,7 @@ fn scan(cwd: &Path, data_dir: &Path) -> Option<Files> {
     let start = Instant::now();
     let skip = data_dir.to_owned();
     let entries = ignore::WalkBuilder::new(cwd)
-        .hidden(false)
+        .standard_filters(false)
         .follow_links(false)
         .filter_entry(move |e| e.file_name() != ".git" && e.path() != skip)
         .build();
@@ -156,6 +180,9 @@ fn scan(cwd: &Path, data_dir: &Path) -> Option<Files> {
 
 impl Snapshot {
     pub async fn finish(self: Arc<Self>) -> Option<Patch> {
+        if self.cwd.canonicalize().ok()? != self.cwd {
+            return None;
+        }
         let (paths, originals) = if let Some(before) = &self.checkout {
             tokio::time::timeout(BUDGET, async {
                 let after = git::Checkout::capture(&self.cwd).await?;
@@ -168,44 +195,79 @@ impl Snapshot {
         } else {
             (None, Files::new())
         };
-        let trees = tokio::task::spawn_blocking(move || {
+        let cwd = self.cwd.clone();
+        let (trees, restore) = tokio::task::spawn_blocking(move || {
             let mut after = match paths {
                 Some(paths) => read_files(&self.cwd, &self.data_dir, paths.into_iter())?,
                 None => scan(&self.cwd, &self.data_dir)?,
             };
+            let mut restore = BTreeMap::new();
             let trees = tempfile::tempdir().ok()?;
             let a = trees.path().join("a");
             let b = trees.path().join("b");
             fs::create_dir(&a).ok()?;
             fs::create_dir(&b).ok()?;
-            let write = |path: PathBuf, bytes: &[u8]| {
+            let write = |path: PathBuf, file: &FileState| {
                 fs::create_dir_all(path.parent()?).ok()?;
-                fs::write(path, bytes).ok()
+                fs::write(&path, &file.bytes).ok()?;
+                #[cfg(unix)]
+                if file.mode & 0o111 != 0 {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).ok()?;
+                }
+                Some(())
             };
             for (path, old) in self.files.iter().chain(&originals) {
+                if !safe_relative(path) {
+                    return None;
+                }
                 if let Some(new) = after.remove(path) {
-                    if &new == old {
+                    if new == *old {
                         continue;
                     }
                     write(b.join(path), &new)?;
                 }
                 write(a.join(path), old)?;
+                restore.insert(path.clone(), Some(old.clone()));
             }
             for (path, new) in after {
-                write(b.join(path), &new)?;
+                write(b.join(&path), &new)?;
+                restore.insert(path, None);
             }
-            Some(trees)
+            Some((trees, restore))
         })
         .await
         .ok()??;
-        let full = patch(trees.path(), false).await?;
+        // Binary, oversized and non-UTF8 changes remain reversible even when
+        // Git cannot produce a displayable text diff.
+        let full = patch(trees.path(), false).await.unwrap_or_default();
         let ignore_space = if full.is_empty() {
             None
         } else {
-            let filtered = patch(trees.path(), true).await?;
-            (filtered != full).then_some(filtered)
+            patch(trees.path(), true)
+                .await
+                .filter(|filtered| *filtered != full)
         };
-        Some(Patch { full, ignore_space })
+        Some(Patch {
+            cwd,
+            restore,
+            full,
+            ignore_space,
+        })
+    }
+
+    // Stops and startup recovery can run on a runtime worker or a blocking
+    // thread. Use an independent driver so neither has to re-enter Tokio.
+    pub fn interrupted(self: Arc<Self>) -> Option<Patch> {
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?
+                .block_on(self.finish())
+        })
+        .join()
+        .ok()?
     }
 }
 

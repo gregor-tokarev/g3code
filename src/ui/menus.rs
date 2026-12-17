@@ -127,6 +127,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 impl Workspace {
+    fn can_restore_files(&self, id: Id, key: Id) -> bool {
+        self.current()
+            .is_some_and(|t| t.id == id && t.rollback_turns(&self.messages, key).is_some())
+    }
+
+    fn rewind_description(&self, id: Id, key: Id) -> &'static str {
+        if !self.can_restore_files(id, key) {
+            "Remove this prompt and later messages? No file snapshot is available for this turn."
+        } else if !self.can_write_workspace() {
+            "Remove this prompt and later messages? Restoring files requires write access."
+        } else {
+            "Remove this prompt and later messages? Restoring files overwrites later edits to affected files."
+        }
+    }
+
+    fn can_write_workspace(&self) -> bool {
+        self.state.client_scopes.as_ref().is_none_or(|scopes| {
+            scopes.contains(&g3_server::transport::pairing::Scope::Write)
+        })
+    }
+
     pub(super) fn disabled_result(&self, action: &Act) -> bool {
         (matches!(self.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
             && (!self.thread_action_enabled(action)
@@ -565,7 +586,10 @@ impl Workspace {
         self.find_offset = 0;
         self.menu_navigated = false;
         self.cursor = 0;
-        if menu.asks_confirmation() || self.default_ref_warning().is_some() {
+        if menu.asks_confirmation()
+            || matches!(menu, Menu::ConfirmRewind(..))
+            || self.default_ref_warning().is_some()
+        {
             self.menu_navigated = window.last_input_was_keyboard();
             self.focus.focus(window, cx);
             return;
@@ -693,7 +717,6 @@ impl Workspace {
                 "Discard the unfinished comment and reopen from disk?"
             }
             Menu::ConfirmReload(_) => "Discard changes and reopen from disk?",
-            Menu::ConfirmRewind(..) => "Remove this prompt and later messages? Files are kept.",
             Menu::ConfirmPush => "Push changes?",
             Menu::ConfirmDelete(_) => "Delete this conversation permanently?",
             Menu::ConfirmScript(_) => "Run this command in your workspace?",
@@ -2131,9 +2154,23 @@ impl Workspace {
             }
             M::ConfirmRewind(id, key) => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
+                if self.can_write_workspace() && self.can_restore_files(id, key) {
+                    add(
+                        "history",
+                        "Rewind and restore files",
+                        "Before this prompt",
+                        Act::Request(Request::Edit(
+                            id,
+                            Edit::RewindWithFiles {
+                                key,
+                                rollback_files: true,
+                            },
+                        )),
+                    );
+                }
                 add(
                     "undo-2",
-                    "Rewind and edit",
+                    "Rewind messages only",
                     "Keep file changes",
                     Act::Request(Request::Edit(id, Edit::Rewind(key))),
                 );

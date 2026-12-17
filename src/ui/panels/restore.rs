@@ -384,6 +384,53 @@ impl Workspace {
         Some(temporary)
     }
 
+    pub(in crate::ui) fn files_restored(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        // Reuse lazy tab restoration so a deleted file gets the normal
+        // missing-file view, and background reads never steal composer focus.
+        for thread in self.state.threads.iter().filter(|t| t.cwd == cwd) {
+            let id = thread.id;
+            if let Some(doc) = self.docs.get(&id)
+                && (!doc.path.is_absolute() || doc.path.starts_with(&cwd))
+                && !doc.dirty(cx)
+                && !doc.reviewing(cx)
+            {
+                if self.selected == Some(id) {
+                    self.panel_state.navigation.document = Some(doc.path.clone());
+                }
+                self.docs.remove(&id);
+            }
+        }
+        let Some(id) = self.current().filter(|t| t.cwd == cwd).map(|t| t.id) else {
+            return;
+        };
+        self.workspace(WorkspaceAction::Status);
+        self.workspace(WorkspaceAction::Files(String::new()));
+        if self.panel == Some(Panel::Document) {
+            self.load_selected_tab(Panel::Document, id);
+        }
+        if self.unfinished_diff(cx) || !self.panel_state.tabs.contains(&Panel::Diff) {
+            return;
+        }
+        self.pending_patch = None;
+        self.shown_turn = None;
+        self.prepare_diff("", cx);
+        self.diff.clear();
+        let review = self.current_review();
+        if let Review::Turn(turn) = review
+            && !self
+                .current()
+                .is_some_and(|t| t.checkpoints.iter().any(|c| c.turn == turn))
+        {
+            self.follow_turn = true;
+        }
+        if !self.follow_turn {
+            self.panel_state.navigation.review = Some(review);
+            if self.panel == Some(Panel::Diff) {
+                self.load_selected_tab(Panel::Diff, id);
+            }
+        }
+    }
+
     pub(in crate::ui) fn retry_missing_file(&mut self) {
         if let Some(id) = self.selected
             && self.panel == Some(Panel::Document)
