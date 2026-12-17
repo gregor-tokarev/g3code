@@ -2081,6 +2081,20 @@ impl Workspace {
         } else if side && let Some(q) = pending {
             timeline = timeline.child(self.user_question(thread, q, cx).max_w(px(max_width)));
         } else if thread.running
+            && let Some(remote) = thread.delegation.as_ref().and_then(|d| d.remote.as_ref())
+        {
+            let label = remote.question.as_ref().map_or_else(
+                || format!("Running on {}", remote.name),
+                |q| q.prompt.clone(),
+            );
+            timeline = timeline.child(
+                div()
+                    .max_w(px(max_width))
+                    .pt(px(10.))
+                    .text_color(self.dim())
+                    .child(label),
+            );
+        } else if thread.running
             && pending.is_none()
             && !messages
                 .last()

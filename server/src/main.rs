@@ -15,6 +15,10 @@ struct Args {
     ssh_stdio: bool,
     #[arg(long, default_value = "127.0.0.1:3775")]
     listen: SocketAddr,
+    /// Write a single-use standard pairing link to a new private file (valid for five minutes).
+    #[arg(long)]
+    #[cfg_attr(unix, arg(conflicts_with = "ssh_stdio"))]
+    pairing_link_file: Option<PathBuf>,
     #[arg(long, env = "G3_HOME")]
     base_dir: Option<PathBuf>,
 }
@@ -40,6 +44,26 @@ async fn run() -> Result<()> {
     let server = Server::open(root.clone())?;
     #[cfg(unix)]
     let _local = transport::local::listen(server.clone(), &root).ok();
+    // Reuse the desktop invitation listener. Its temporary credentials never
+    // authenticate to the standalone server or its MCP endpoint.
+    let _sharing = if let Some(path) = args.pairing_link_file {
+        use std::io::Write;
+        use transport::pairing::{DesktopAccess, Scope};
+        let sharing = DesktopAccess::start(server.clone())?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        writeln!(
+            file,
+            "{}",
+            sharing.create_link(String::new(), Scope::STANDARD.to_vec())
+        )?;
+        Some(sharing)
+    } else {
+        None
+    };
     server.enable_scheduling();
     eprintln!("G3 Code listening at ws://{}/ws", listener.local_addr()?);
     tokio::select! {

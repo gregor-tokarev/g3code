@@ -383,6 +383,24 @@ pub enum DelegationStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    #[default]
+    Shared,
+    Worktree,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteTask {
+    pub environment_id: Id,
+    pub name: String,
+    pub child_thread_id: Id,
+    #[serde(default)]
+    pub child_run_id: Option<Id>,
+    pub question: Option<Question>,
+}
+
 /// The task's initial run stays identifiable even when the user subsequently
 /// continues working in its child thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -396,6 +414,14 @@ pub struct Delegation {
     pub result: Option<String>,
     pub selection: Selection,
     pub(crate) client_request_id: Option<String>,
+    #[serde(default)]
+    pub isolation: Isolation,
+    #[serde(default)]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub remote: Option<RemoteTask>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

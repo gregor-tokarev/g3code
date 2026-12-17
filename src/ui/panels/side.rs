@@ -734,7 +734,7 @@ impl Workspace {
                         },
                     ),
             )
-            .when(thread.running, |s| {
+            .when(thread.running && task.remote.is_none(), |s| {
                 s.child(
                     control("agent-stop", "Stop subagent")
                         .child(
@@ -780,8 +780,9 @@ impl Workspace {
             return div();
         };
         let phone = window.viewport_size().width < px(640.);
+        let remote = t.delegation.as_ref().and_then(|task| task.remote.as_ref());
         if focus && self.menu.is_none() && self.settings.is_none() {
-            if phone {
+            if phone || remote.is_some() {
                 self.area_focus.conversation.focus(window, cx);
             } else {
                 side.input.update(cx, |s, cx| s.focus(window, cx));
@@ -909,6 +910,14 @@ impl Workspace {
             Some((&side.messages, &side.scroll)),
             cx,
         );
+        if let Some(remote) = remote {
+            return col()
+                .flex_1()
+                .min_h_0()
+                .child(header)
+                .child(messages)
+                .child(self.linked_task_notice(t, remote, cx));
+        }
         let files = self.attachments.get(&id).map_or(&[][..], Vec::as_slice);
         let visible = self.visible_attachments(id, files, cx);
         let files = visible.as_ref();
