@@ -176,8 +176,13 @@ impl Live {
             }
             return;
         }
+        let width = if doc.file {
+            f32::from(bounds.size.width)
+        } else {
+            unscale_px(bounds.size.width)
+        };
         let view = Viewport {
-            width: ((f32::from(bounds.size.width) / doc.zoom).round() as u32).clamp(32, 2400),
+            width: ((width / doc.zoom).round() as u32).clamp(32, 2400),
             height: if doc.file {
                 (f32::from(bounds.size.height).round() as u32).clamp(32, 2400)
             } else {

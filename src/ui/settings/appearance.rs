@@ -525,7 +525,10 @@ impl Workspace {
         let suffix = if panels { " ms" } else { "%" };
         let accent = self.appearance_action();
         let state = window.use_keyed_state(format!("{key}-state"), cx, |_, cx| {
-            (cx.focus_handle().tab_stop(true), Rc::new(Cell::new(false)))
+            (
+                cx.focus_handle().tab_stop(true),
+                Rc::new(Cell::new(None::<(f32, f32)>)),
+            )
         });
         let (focus, dragging) = state.read(cx).clone();
         let down = dragging.clone();
@@ -539,15 +542,17 @@ impl Workspace {
             148.
         };
         let thumb = (width - 16.) * f32::from(value - range.min) / span;
-        let left = Rc::new(Cell::new(px(0.)));
-        let start = left.clone();
-        let at = move |x: Pixels| {
-            let step = ((x - px(8.)) / px(width - 16.) * steps)
+        let track = Rc::new(Cell::new((0_f32, f32::from(px(width - 16.)).max(1.))));
+        let start = track.clone();
+        let at = move |x: f32, (origin, usable): (f32, f32)| {
+            let step = ((x - origin) / usable.max(1.) * steps)
                 .round()
                 .clamp(0., steps);
             range.min + range.step * step as u16
         };
-        let slide = cx.listener(move |this, x: &Pixels, _, cx| range.set(this, at(*x), cx));
+        let slide = cx.listener(move |this, &(x, geom): &(f32, (f32, f32)), _, cx| {
+            range.set(this, at(x, geom), cx);
+        });
         let slider = row()
             .when(
                 self.preferences.reveal_row_control
@@ -598,22 +603,29 @@ impl Workspace {
             )
             .child(
                 canvas(
-                    move |bounds, _, _| left.set(bounds.left()),
-                    move |bounds, _, w, _| {
-                        // Keep tracking a drag when the pointer leaves the thin track.
+                    move |bounds, _, _| {
+                        let inset = f32::from(px(8.));
+                        let usable = (f32::from(bounds.size.width) - 2. * inset).max(1.);
+                        track.set((f32::from(bounds.left()) + inset, usable));
+                    },
+                    move |_, _, w, _| {
+                        // Keep tracking a drag when the pointer leaves the thin track,
+                        // anchored to the track geometry captured on mouse-down.
                         let active = dragging.clone();
                         w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
-                            if phase == DispatchPhase::Capture && active.get() {
+                            if phase == DispatchPhase::Capture
+                                && let Some(geom) = active.get()
+                            {
                                 if e.pressed_button == Some(MouseButton::Left) {
-                                    slide(&(e.position.x - bounds.left()), w, cx);
+                                    slide(&(f32::from(e.position.x), geom), w, cx);
                                 } else {
-                                    active.set(false);
+                                    active.set(None);
                                 }
                             }
                         });
                         w.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
                             if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                                dragging.set(false);
+                                dragging.set(None);
                             }
                         });
                     },
@@ -625,8 +637,9 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, win, cx| {
                     focus.focus(win, cx);
-                    down.set(true);
-                    range.set(this, at(e.position.x - start.get()), cx);
+                    let geom = start.get();
+                    down.set(Some(geom));
+                    range.set(this, at(f32::from(e.position.x), geom), cx);
                     cx.stop_propagation();
                 }),
             )

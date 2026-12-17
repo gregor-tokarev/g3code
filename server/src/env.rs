@@ -25,9 +25,13 @@ pub fn shell_path() -> OsString {
 /// Hydrates `PATH` (and missing login-shell environment variables when launched
 /// with a minimal GUI environment).
 ///
-/// Must be called once on the sole startup thread before spawning worker threads
-/// (Tokio, GPUI, etc.) so mutating process environment variables is sound.
-pub fn hydrate_process_env() {
+/// # Safety
+///
+/// Must be called while the process is strictly single-threaded (for example,
+/// on the sole startup thread before starting Tokio, GPUI, or any background
+/// worker threads), because this function mutates process environment variables
+/// via [`std::env::set_var`].
+pub unsafe fn hydrate_process_env() {
     let original_path = std::env::var_os("PATH");
     #[cfg(unix)]
     let shell_env = if is_minimal_path(original_path.as_deref()) {
@@ -63,7 +67,7 @@ pub fn hydrate_process_env() {
 
     let mut ordered: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push = |dir: PathBuf| {
+    let push = |ordered: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf| {
         if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
             ordered.push(dir);
         }
@@ -71,17 +75,27 @@ pub fn hydrate_process_env() {
 
     if let Some(ref sp) = shell_path_value {
         for dir in std::env::split_paths(sp) {
-            push(dir);
+            push(&mut ordered, &mut seen, dir);
         }
     }
     if let Some(ref orig) = original_path {
         for dir in std::env::split_paths(orig) {
-            push(dir);
+            push(&mut ordered, &mut seen, dir);
         }
     }
+    let had_base_path = !ordered.is_empty();
     for dir in fallback_tool_dirs() {
         if dir.is_dir() {
-            push(dir);
+            push(&mut ordered, &mut seen, dir);
+        }
+    }
+    #[cfg(unix)]
+    if !had_base_path {
+        for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let path = PathBuf::from(dir);
+            if path.is_dir() {
+                push(&mut ordered, &mut seen, path);
+            }
         }
     }
 
@@ -98,11 +112,16 @@ fn is_minimal_path(path: Option<&OsStr>) -> bool {
     let Some(path) = path else {
         return true;
     };
-    let mut dirs = std::env::split_paths(path).peekable();
-    if dirs.peek().is_none() {
+    if path.is_empty() {
         return true;
     }
-    dirs.all(|dir| {
+    let mut non_empty = std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .peekable();
+    if non_empty.peek().is_none() {
+        return true;
+    }
+    non_empty.all(|dir| {
         let Some(s) = dir.to_str() else {
             return false;
         };
@@ -141,6 +160,8 @@ fn is_skipped_env_var(key: &OsStr) -> bool {
             | "PROMPT"
             | "RPROMPT"
             | "TERM"
+            | "POWERLEVEL9K_INSTANT_PROMPT"
+            | "ZSH_TMUX_AUTOSTART"
             | "TERM_PROGRAM"
             | "TERM_PROGRAM_VERSION"
             | "TERM_SESSION_ID"

@@ -399,6 +399,14 @@ impl Workspace {
     pub(in crate::ui) fn panel_sheet(&self, window: &Window) -> bool {
         !self.panel_maximized() && unscale_px(window.viewport_size().width) <= 980.
     }
+    pub(in crate::ui) fn panel_content_height(&self, window: &Window) -> f32 {
+        let sheet_offset = if self.panel_sheet(window) {
+            unscale_px(scale::titlebar_height())
+        } else {
+            0.
+        };
+        (unscale_px(window.viewport_size().height) - sheet_offset - 52.).max(0.)
+    }
     pub(in crate::ui) fn panel_maximized(&self) -> bool {
         self.panel_state.maximized && self.panel.is_some()
     }
@@ -2383,8 +2391,7 @@ impl Workspace {
                     // The centered list overflows equally at both ends in a
                     // small pane. Only the part below the viewport is scrollable.
                     let list_height = 48. + 32. + 34. * count as f32 - 2.;
-                    let pane_height =
-                        unscale_px(window.viewport_size().height) - if sheet { 104. } else { 52. };
+                    let pane_height = self.panel_content_height(window);
                     let leading = ((pane_height - list_height - 52.) / 2.).min(0.);
                     col()
                         .relative()
@@ -2742,7 +2749,7 @@ impl Workspace {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(52.))
+                .top(scale::titlebar_height())
                 .bottom_0()
                 .occlude()
                 .child(div().absolute().inset_0().on_mouse_down(

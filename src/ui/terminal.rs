@@ -542,7 +542,7 @@ impl Workspace {
             .selections
             .retain(|id, _| members.iter().any(|(_, member)| id == member));
         let height = if in_panel {
-            unscale_px(window.viewport_size().height) - 52.
+            self.panel_content_height(window)
         } else {
             self.terminal_height(window)
         };
