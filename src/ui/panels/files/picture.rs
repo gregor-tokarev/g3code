@@ -108,6 +108,7 @@ impl Workspace {
             .text_size(px(12.))
             .line_height(px(16.))
             .text_color(self.dim());
+        let panel_height = self.panel_content_height(window);
         let Some((id, root)) = self.panel_state.owner.clone() else {
             return view;
         };
@@ -178,7 +179,7 @@ impl Workspace {
         let label = format!("{} × {}", size.width.0, size.height.0);
         let stacked = width < 204. + 7. * label.chars().count() as f32;
         let toolbar = if stacked { 61. } else { 40. };
-        let height = unscale_px(window.viewport_size().height) - 92. - toolbar;
+        let height = (panel_height - 40. - toolbar).max(0.);
         let fit = ((width - 32.) / w).min((height - 32.) / h).clamp(0.001, 1.);
         let scale = picture.zoom.unwrap_or(fit);
         let fitted = picture.zoom.is_none();

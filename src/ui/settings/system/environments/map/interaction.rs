@@ -158,7 +158,7 @@ impl Map {
 
     fn relative(&self, position: Point<Pixels>) -> Point<f32> {
         let delta = position - self.center.get();
-        point(delta.x.into(), delta.y.into())
+        point(unscale_px(delta.x), unscale_px(delta.y))
     }
     pub(super) fn begin(&mut self, mode: Drag, pos: Point<Pixels>) {
         let start = self.relative(pos);

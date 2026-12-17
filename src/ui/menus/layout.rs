@@ -304,7 +304,13 @@ impl Workspace {
             let top = (b.top() - px(height + 4.)).max(px(8.));
             let background = self
                 .backdrop
-                .picker_region(left, top.into(), w, h, self.picker_tint(self.surface()))
+                .picker_region(
+                    left,
+                    unscale_px(top),
+                    w,
+                    h,
+                    self.picker_tint(self.surface()),
+                )
                 .map(|layer| layer.rounded(px(8.)));
             let panel = col()
                 .id("start-ref-picker")

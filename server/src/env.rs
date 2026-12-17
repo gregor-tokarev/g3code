@@ -368,6 +368,8 @@ fn run_shell_capture(
     let mut child = Command::new(shell)
         .args(flags)
         .arg(script)
+        .env_remove("G3_TOKEN")
+        .env_remove("G3_READ_TOKEN")
         .env("TERM", "dumb")
         .env("POWERLEVEL9K_INSTANT_PROMPT", "off")
         .env("ZSH_TMUX_AUTOSTART", "false")

@@ -1153,8 +1153,8 @@ impl Workspace {
             if let Some(background) = self.backdrop.picker_region(
                 left,
                 60.,
-                size.width.into(),
-                size.height.into(),
+                unscale_px(size.width),
+                unscale_px(size.height),
                 self.picker_tint(self.surface()),
             ) {
                 card = card.child(background.rounded(px(15.)));
