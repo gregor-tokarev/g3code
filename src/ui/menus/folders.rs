@@ -244,8 +244,8 @@ impl FolderBrowser {
             scroll.scroll_to_bottom();
             return;
         }
-        let y = -f32::from(scroll.offset().y);
-        let viewport = f32::from(scroll.bounds().size.height);
+        let y = -unscale_px(scroll.offset().y);
+        let viewport = unscale_px(scroll.bounds().size.height);
         let start = FolderBrowser::HEADING + 32. * index as f32;
         let margin = 24_f32.min(((viewport - 32.) / 2.).max(0.));
         let offset = if index == 0 {

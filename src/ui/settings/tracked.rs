@@ -448,7 +448,7 @@ impl Workspace {
         .flex_none()
         .bg(self.surface().opacity(0.5));
         let width = if phone {
-            f32::from(w.viewport_size().width)
+            unscale_px(w.viewport_size().width)
         } else {
             512.
         };

@@ -272,10 +272,10 @@ impl Workspace {
         };
         let turn_menu = root == 3 && !turns.is_empty();
         let viewport = window.viewport_size();
-        let w = (if turn_menu { 228_f32 } else { 384_f32 }).min(f32::from(viewport.width) - 16.);
+        let w = (if turn_menu { 228_f32 } else { 384_f32 }).min(unscale_px(viewport.width) - 16.);
         // The panel sits against the right edge. A wide flyout often fits
         // only to the left, over the conversation, outside the panel clip.
-        let left = if width - 171. < w && f32::from(viewport.width) - width >= w {
+        let left = if width - 171. < w && unscale_px(viewport.width) - width >= w {
             -w
         } else {
             150.
@@ -284,7 +284,7 @@ impl Workspace {
             .id("diff-options")
             .occlude()
             .w(px(w))
-            .max_h(px(320_f32.min(f32::from(viewport.height) - 16.)))
+            .max_h(px(320_f32.min(unscale_px(viewport.height) - 16.)))
             .overflow_y_scroll()
             .track_scroll(&state.scroll)
             .bg(self.surface())

@@ -540,6 +540,7 @@ impl Workspace {
         pad.to_bits().hash(&mut h);
         max_width.to_bits().hash(&mut h);
         let vp = window.viewport_size();
+        scale::current().to_bits().hash(&mut h);
         f32::from(vp.height).to_bits().hash(&mut h);
         (vp.width < px(640.)).hash(&mut h);
         Theme::global(cx).mode.is_dark().hash(&mut h);
@@ -594,7 +595,7 @@ impl Workspace {
         let fresh =
             !thread.side_chat && self.messages.is_empty() && !thread.running && setup.is_none();
         let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
+        let width = unscale_px(viewport.width);
         let panel_width = if self.panel.is_some() && !self.panel_sheet(window) {
             self.panel_width(window)
         } else {
@@ -655,14 +656,18 @@ impl Workspace {
                 handle.mark_unmounted();
             }
             // The top edge of the draft stays still when the prompt or attachments grow.
-            let short = f32::from(viewport.height) <= 544.;
+            let short = unscale_px(viewport.height) <= 544.;
             // Chromium rounds a half-pixel top edge up. GPUI floors it.
             let half_height = f32::from(viewport.height) * window.scale_factor() * 0.5;
             let snap = (half_height.round() - half_height) / window.scale_factor();
             view = view.child(
                 div()
                     .h(relative(if short { 1. } else { 0.5 }))
-                    .mt(px(if short { -192. } else { -80. + snap }))
+                    .mt(if short {
+                        px(-192.)
+                    } else {
+                        px(-80.) + raw_px(snap)
+                    })
                     .flex_shrink(1.),
             );
             dock = dock.child(self.draft_heading(thread, available, window, cx));
@@ -965,7 +970,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let name = self.project_name(thread.project);
-        let viewport = f32::from(window.viewport_size().width);
+        let viewport = unscale_px(window.viewport_size().width);
         let short = window.viewport_size().height <= px(448.);
         let (before, after) = self
             .localized("What should we build in {project}?")
@@ -999,7 +1004,7 @@ impl Workspace {
                     &[run],
                     None,
                 );
-                f32::from(line.width)
+                unscale_px(line.width)
                     - 0.75
                         * unicode_segmentation::UnicodeSegmentation::graphemes(label, true).count()
                             as f32

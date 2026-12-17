@@ -109,7 +109,7 @@ impl TraitsMenu {
                 height += if section.is_empty() { 26. } else { 35. };
                 section = &choice.section;
             }
-            height += f32::from(choice.height(compact));
+            height += unscale_px(choice.height(compact));
         }
         px(height)
     }

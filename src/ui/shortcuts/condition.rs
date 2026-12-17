@@ -63,6 +63,7 @@ pub(in crate::ui) fn default_condition(id: &str) -> &'static str {
         "terminal.previous" | "terminal.next" => "terminalFocus && !isMac",
         s if s.starts_with("terminal.") => "terminalFocus",
         "chat.find" => "!terminalFocus && !previewFocus",
+        "view.zoomIn" | "view.zoomInPlus" | "view.zoomOut" | "view.resetZoom" => "!previewFocus",
         "thread.undo" => "!terminalFocus && !editableFocus",
         _ => "!terminalFocus",
     }

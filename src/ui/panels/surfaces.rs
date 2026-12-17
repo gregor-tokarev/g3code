@@ -397,18 +397,26 @@ impl Workspace {
         }
     }
     pub(in crate::ui) fn panel_sheet(&self, window: &Window) -> bool {
-        !self.panel_maximized() && f32::from(window.viewport_size().width) <= 980.
+        !self.panel_maximized() && unscale_px(window.viewport_size().width) <= 980.
+    }
+    pub(in crate::ui) fn panel_content_height(&self, window: &Window) -> f32 {
+        let sheet_offset = if self.panel_sheet(window) {
+            unscale_px(scale::titlebar_height())
+        } else {
+            0.
+        };
+        (unscale_px(window.viewport_size().height) - sheet_offset - 52.).max(0.)
     }
     pub(in crate::ui) fn panel_maximized(&self) -> bool {
         self.panel_state.maximized && self.panel.is_some()
     }
     fn max_width(&self, window: &Window) -> f32 {
-        let viewport = f32::from(window.viewport_size().width);
+        let viewport = unscale_px(window.viewport_size().width);
         let main = viewport - self.sidebar_space(window);
         (main - 360.).min((viewport * 0.7).floor()).max(360.)
     }
     pub(in crate::ui) fn panel_width(&self, window: &Window) -> f32 {
-        let viewport = f32::from(window.viewport_size().width);
+        let viewport = unscale_px(window.viewport_size().width);
         if self.panel_sheet(window) {
             if viewport <= 760. {
                 (viewport * 0.88).min(384.)
@@ -440,7 +448,7 @@ impl Workspace {
         self.drag_preview(e.position, cx);
         if self.panel_state.resizing {
             self.panel_state.width = Some(
-                f32::from(window.viewport_size().width - e.position.x)
+                unscale_px(window.viewport_size().width - e.position.x)
                     .round()
                     .clamp(360., self.max_width(window)),
             );
@@ -448,7 +456,7 @@ impl Workspace {
         } else if self.panel_state.files.resizing {
             let limit = files::FileState::width_limit(self.panel_width(window));
             self.panel_state.files.tree_width = Some(
-                f32::from(window.viewport_size().width - e.position.x)
+                unscale_px(window.viewport_size().width - e.position.x)
                     .round()
                     .clamp(160., limit),
             );
@@ -460,7 +468,7 @@ impl Workspace {
                 self.timeline.scroll_to_bottom();
             }
             self.terminal_state.height = Some(
-                (f32::from(window.viewport_size().height - e.position.y)
+                (unscale_px(window.viewport_size().height - e.position.y)
                     + self.terminal_state.drag_offset)
                     .round(),
             );
@@ -2383,8 +2391,7 @@ impl Workspace {
                     // The centered list overflows equally at both ends in a
                     // small pane. Only the part below the viewport is scrollable.
                     let list_height = 48. + 32. + 34. * count as f32 - 2.;
-                    let pane_height =
-                        f32::from(window.viewport_size().height) - if sheet { 104. } else { 52. };
+                    let pane_height = self.panel_content_height(window);
                     let leading = ((pane_height - list_height - 52.) / 2.).min(0.);
                     col()
                         .relative()
@@ -2539,9 +2546,9 @@ impl Workspace {
                 Popup::Launcher | Popup::LauncherProfiles => {
                     let anchor = self.panel_state.add_surface_bounds.get();
                     let pane = self.panel_state.panel_bounds.get();
-                    let top = f32::from(anchor.bottom() - pane.top()) + 6.;
-                    let left = f32::from(anchor.left() - pane.left());
-                    let available = (f32::from(pane.size.height) - top - 13.).max(1.);
+                    let top = unscale_px(anchor.bottom() - pane.top()) + 6.;
+                    let left = unscale_px(anchor.left() - pane.left());
+                    let available = (unscale_px(pane.size.height) - top - 13.).max(1.);
                     let height =
                         self.surface_options().len() as f32 * if compact { 32. } else { 28. };
                     let overflow = height > available;
@@ -2579,14 +2586,14 @@ impl Workspace {
                     let pane = self.panel_state.panel_bounds.get();
                     let (desired_width, desired_height) = self.profile_dimensions(compact, cx);
                     menu_width = desired_width.min((width - 12.).max(1.));
-                    let below = f32::from(anchor.bottom() - pane.top()) + 6.;
-                    let above = f32::from(anchor.top() - pane.top()) - 6.;
-                    let room = f32::from(pane.size.height) - below - 6.;
+                    let below = unscale_px(anchor.bottom() - pane.top()) + 6.;
+                    let above = unscale_px(anchor.top() - pane.top()) - 6.;
+                    let room = unscale_px(pane.size.height) - below - 6.;
                     let flip = room < desired_height && above - 6. > room;
                     let height = desired_height
                         .min(if flip { above - 6. } else { room })
                         .max(10.);
-                    let x = f32::from(anchor.right() - pane.left()) - menu_width;
+                    let x = unscale_px(anchor.right() - pane.left()) - menu_width;
                     (
                         if flip { above - height } else { below },
                         x.clamp(6., (width - menu_width - 6.).max(6.)),
@@ -2597,7 +2604,7 @@ impl Workspace {
                 Popup::Repository => (82., 103., self.repository_choices(cx)),
                 Popup::Compare => {
                     let bounds = self.panel_state.diff.comparison.anchor.bounds();
-                    let left = width - f32::from(window.viewport_size().width - bounds.origin.x);
+                    let left = width - unscale_px(window.viewport_size().width - bounds.origin.x);
                     (
                         82.,
                         left.clamp(8., (width - 296.).max(8.)),
@@ -2610,10 +2617,10 @@ impl Workspace {
             let viewport = window.viewport_size();
             let menu_background = |left: f32, top: f32| {
                 self.backdrop.picker_region(
-                    f32::from(pane.left()) + left + 1.,
-                    f32::from(pane.top()) + top + 1.,
-                    f32::from(viewport.width),
-                    f32::from(viewport.height),
+                    unscale_px(pane.left()) + left + 1.,
+                    unscale_px(pane.top()) + top + 1.,
+                    unscale_px(viewport.width),
+                    unscale_px(viewport.height),
                     self.picker_tint(if self.state.options.light {
                         self.surface()
                     } else {
@@ -2705,7 +2712,7 @@ impl Workspace {
                 let top = if appearance {
                     top + 112.
                 } else {
-                    top + f32::from(self.panel_state.surface_menu_scroll.offset().y)
+                    top + unscale_px(self.panel_state.surface_menu_scroll.offset().y)
                 };
                 let left = if !appearance && left + 155. + submenu_width < width {
                     left + 155.
@@ -2742,7 +2749,7 @@ impl Workspace {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(52.))
+                .top(scale::titlebar_height())
                 .bottom_0()
                 .occlude()
                 .child(div().absolute().inset_0().on_mouse_down(

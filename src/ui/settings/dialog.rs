@@ -9,6 +9,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     ("scheme", "System", "Follow system"),
     ("theme-light", "", "Theme mix"),
     ("theme-dark", "", "Theme mix"),
+    (scale::KEY, "100", "Interface scale"),
     ("appearance-contrast", "100", "Contrast"),
     ("glass-opacity", "80", "Glass opacity"),
     ("diff-colors", "Red & green", "Diff colors"),
@@ -164,6 +165,7 @@ impl Workspace {
             Some(w),
             cx,
         );
+        self.sync_ui_scale(w, cx);
         self.save_device_theme();
         self.save_settings();
     }

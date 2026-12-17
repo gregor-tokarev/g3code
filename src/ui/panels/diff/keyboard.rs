@@ -125,7 +125,7 @@ impl Navigation {
     // The collapsed headers use a plain scroll view. Opening a file switches
     // back to the virtual diff, which remembers its previous scroll position.
     pub(super) fn restore_header(&self, state: &mut DiffState, cx: &mut Context<DiffState>) {
-        let index = (-f32::from(self.headers.offset().y) / Self::HEADER_HEIGHT) as usize;
+        let index = (-unscale_px(self.headers.offset().y) / Self::HEADER_HEIGHT) as usize;
         if let Some(file) = state.files().get(index) {
             let path = file.path().clone();
             state.scroll_to_file(&path, cx);

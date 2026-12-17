@@ -291,7 +291,7 @@ impl MarkdownPlugin for Tex {
         _: &mut App,
     ) -> Option<InlineElement> {
         let drawing = self.drawing(node)?;
-        let em = f32::from(context.font_size()) * 1.21;
+        let em = unscale_px(context.font_size()) * 1.21;
         Some(InlineElement::new(drawing.element(em)).with_baseline(px(drawing.baseline * em)))
     }
 
@@ -307,7 +307,7 @@ impl MarkdownPlugin for Tex {
         match self.drawing(node) {
             Some(drawing) => view.child(row().min_w_full().flex_none().justify_center().child(
                 drawing.element(
-                    f32::from(window.text_style().font_size.to_pixels(window.rem_size())) * 1.21,
+                    unscale_px(window.text_style().font_size.to_pixels(window.rem_size())) * 1.21,
                 ),
             )),
             None => view.child(node.as_text().to_owned()),

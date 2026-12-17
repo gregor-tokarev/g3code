@@ -102,7 +102,7 @@ impl Workspace {
             let stacked = self.preferences.stacked;
             let inset = if phone { 26. } else { 36. };
             let breadth =
-                (row_width + inset + f32::from(previous.width - viewport.width)).min(848.);
+                (row_width + inset + unscale_px(previous.width - viewport.width)).min(848.);
             self.preferences.row_width = breadth - inset;
             self.preferences.stacked = self.preferences.row_width < 512.;
             let labels = self.preferences.selected_labels.take();

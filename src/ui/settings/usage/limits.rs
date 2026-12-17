@@ -48,8 +48,8 @@ fn stripes(color: Rgba, percent: f64) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
+            let width = unscale_px(bounds.size.width);
+            let height = unscale_px(bounds.size.height);
             let mut lines = PathBuilder::stroke(px(std::f32::consts::FRAC_1_SQRT_2));
             let mut offset = 2.;
             while offset < width + height {

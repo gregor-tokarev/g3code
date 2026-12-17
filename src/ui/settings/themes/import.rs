@@ -243,9 +243,9 @@ impl Workspace {
         let form = self.preferences.themes.import.as_ref().unwrap();
         let phone = self.preferences.phone;
         let width =
-            (f32::from(w.viewport_size().width) - if phone { 0. } else { 32. }).clamp(230., 768.);
+            (unscale_px(w.viewport_size().width) - if phone { 0. } else { 32. }).clamp(230., 768.);
         let max_height =
-            (f32::from(w.viewport_size().height) - if phone { 0. } else { 32. }).max(164.);
+            (unscale_px(w.viewport_size().height) - if phone { 0. } else { 32. }).max(164.);
         let narrow = width < 510.;
         let has_query = !form.search.read(cx).value().trim().is_empty();
         let query_focus = form.search.read(cx).focus_handle(cx).is_focused(w);

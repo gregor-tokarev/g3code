@@ -15,6 +15,7 @@ mod math;
 mod menus;
 mod model_history;
 mod panels;
+mod scale;
 mod settings;
 mod shortcuts;
 mod sidebar;
@@ -39,6 +40,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use scale::{px, raw_px, unscale_px};
 use panels::Panel;
 use std::{
     collections::{HashMap, HashSet},
@@ -163,11 +165,11 @@ fn open_workspace(
     let placement = window_state::Placement::load(&client, cx);
     let options = WindowOptions {
         window_bounds: Some(placement.initial_bounds()),
-        window_min_size: Some(size(px(400.), px(360.))),
+        window_min_size: Some(size(raw_px(400.), raw_px(360.))),
         titlebar: Some(TitlebarOptions {
             title: Some("G3 Code".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(16.), px(19.))),
+            traffic_light_position: Some(point(raw_px(16.), raw_px(19.))),
         }),
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("dev.g3code.Desktop".into()),
@@ -561,6 +563,7 @@ struct Workspace {
     review_line: Option<String>,
     project_warning: Option<ProjectWarning>,
     toast: Option<String>,
+    scale_hint: Option<Task<()>>,
     draft_generation: u64,
     startup_path: Option<PathBuf>,
     quit_key: Option<actions::QuitPress>,
@@ -1115,6 +1118,7 @@ impl Workspace {
             review_line: None,
             project_warning: None,
             toast: None,
+            scale_hint: None,
             draft_generation: 0,
             startup_path: path,
             quit_key: None,

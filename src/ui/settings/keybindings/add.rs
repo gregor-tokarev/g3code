@@ -144,7 +144,7 @@ impl Workspace {
         let entries = commands(&query, self.cite_enabled());
         let phone = self.preferences.phone;
         let overflow =
-            entries.len() as f32 * if phone { 32. } else { 28. } > f32::from(height - px(53.));
+            entries.len() as f32 * if phone { 32. } else { 28. } > unscale_px(height - px(53.));
         let mut rows = col()
             .id("command-results")
             .track_scroll(&list.scroll)

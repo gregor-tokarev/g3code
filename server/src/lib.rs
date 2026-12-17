@@ -3,6 +3,8 @@ mod auto_pull;
 pub mod browser;
 mod checkpoints;
 mod delegation;
+mod env;
+pub use env::{hydrate_process_env, shell_path};
 pub mod gateway;
 mod generators;
 mod handoff;

@@ -10,6 +10,7 @@ Threads	Fallback model	fallback agent provider out of usage new threads
 Threads	Permissions	new thread default runtime mode supervised approvals auto accept edits full access
 Appearance	Color scheme	appearance light dark system mode
 Appearance	Themes	appearance colors palette custom import
+Appearance	Interface scale	zoom scaling size percent display ui
 Appearance	Contrast	colors borders interface
 Appearance	Glass opacity	transparent transparency solid menus dialogs composer
 Diffs & pull requests	Diff colors	red green blue orange additions deletions changes counts palette colorblind

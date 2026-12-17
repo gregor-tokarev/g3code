@@ -652,9 +652,9 @@ impl Workspace {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
                 if this.preferences.rows.resizing {
                     this.preferences.rows.width =
-                        (f32::from(e.position.x) * 2. - f32::from(w.viewport_size().width)).clamp(
+                        (unscale_px(e.position.x) * 2. - unscale_px(w.viewport_size().width)).clamp(
                             208.,
-                            (f32::from(w.viewport_size().width) - 118.).clamp(208., 684.),
+                            (unscale_px(w.viewport_size().width) - 118.).clamp(208., 684.),
                         );
                     cx.notify()
                 }

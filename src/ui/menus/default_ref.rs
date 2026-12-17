@@ -53,7 +53,7 @@ impl Workspace {
             "This action will {action} on \"{branch}\". You can continue on this ref or create a feature ref and run the same action there."
         );
         let accent = self.scheme_color("accent", rgb(0x346bf1));
-        let compact = f32::from(w.viewport_size().width) < 640.;
+        let compact = unscale_px(w.viewport_size().width) < 640.;
         let mut controls = row()
             .w_full()
             .gap(px(8.))

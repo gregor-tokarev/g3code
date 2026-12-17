@@ -1084,13 +1084,13 @@ impl Workspace {
                             .chars()
                             .map(|ch| {
                                 text.advance(font, size, ch)
-                                    .map_or(7., |size| f32::from(size.width))
+                                    .map_or(7., |size| unscale_px(size.width))
                             })
                             .sum();
                         (inset + label).ceil()
                     })
                     .fold(160., f32::max)
-                    .min((f32::from(window.viewport_size().width) - 32.).max(1.))
+                    .min((unscale_px(window.viewport_size().width) - 32.).max(1.))
             }
             _ => 160.,
         }
@@ -1117,9 +1117,9 @@ impl Workspace {
         // A context menu opens at the pointer. Dropdowns follow the edge
         // of their trigger, including after a resize within the same layout.
         let pane = self.panel_state.panel_bounds.get();
-        let x = width - f32::from(window.viewport_size().width - menu.anchor.x);
-        let y = f32::from(menu.anchor.y - pane.top());
-        let pane_height = f32::from(window.viewport_size().height - pane.top());
+        let x = width - unscale_px(window.viewport_size().width - menu.anchor.x);
+        let y = unscale_px(menu.anchor.y - pane.top());
+        let pane_height = unscale_px(window.viewport_size().height - pane.top());
         let below = |button: Bounds<Pixels>, align_end: bool| {
             let flip = button.left() + px(menu_width + 5.) > window.viewport_size().width
                 && button.right() >= px(menu_width + 5.);
@@ -1129,8 +1129,8 @@ impl Workspace {
                 button.left()
             };
             (
-                f32::from(button.bottom() - pane.top()) + 4.,
-                f32::from(left - pane.left()) - if align_end { 1. } else { 2. },
+                unscale_px(button.bottom() - pane.top()) + 4.,
+                unscale_px(left - pane.left()) - if align_end { 1. } else { 2. },
             )
         };
         let (top, left) = match &menu.target {
@@ -1308,7 +1308,7 @@ impl Workspace {
             if entry {
                 left.clamp(0., (width - menu_width).max(0.))
             } else {
-                let min = 4. - f32::from(pane.left());
+                let min = 4. - unscale_px(pane.left());
                 left.clamp(min, (width - menu_width - 6.).max(min))
             },
             col().relative().child(list).when(!entry, |content| {

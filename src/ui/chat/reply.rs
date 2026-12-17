@@ -795,7 +795,7 @@ fn cached_text_view_style(
             .with_link_hover(link_color)
             .with_selection(selection)
             .with_muted_foreground(body)
-            .with_paragraph_gap(rems(font * 0.75 / f32::from(rem)))
+            .with_paragraph_gap(rems(font * 0.75 / unscale_px(rem)))
             .with_heading(move |level| {
                 let size = match level {
                     1 => 20.,
@@ -1612,7 +1612,7 @@ impl Workspace {
                 .map(|c| {
                     system
                         .advance(face, px(12.), c)
-                        .map_or(6., |s| f32::from(s.width))
+                        .map_or(6., |s| unscale_px(s.width))
                 })
                 .sum()
         };

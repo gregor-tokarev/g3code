@@ -83,13 +83,36 @@ impl Layout {
 impl MediaPreview {
     pub(super) fn layout(&self, window: &Window) -> Layout {
         let size = window.viewport_size();
-        let (w, h) = (f32::from(size.width), f32::from(size.height) - 52.);
+        let full_h = unscale_px(size.height);
+        let (w, h) = (unscale_px(size.width), full_h - 52.);
         let editing = self.ink.is_some();
-        let reserve = if editing && w < 768. { 128. } else { 0. };
-        let available = h - 160. - reserve;
-        let toolbar_offset = (100. - available).clamp(0., reserve);
-        let max_h = (h * 0.86).min(available + toolbar_offset).max(1.);
-        let max_w = w * 0.92 - if w >= 640. { 96. } else { 0. };
+        let toolbar_need = if !editing {
+            0.
+        } else if w < 230. {
+            158.
+        } else if w < 540. {
+            122.
+        } else if w < 768. {
+            86.
+        } else {
+            48.
+        };
+        let margin = 160_f32.min((h - 60.).max(40.));
+        let max_h = (h * 0.86)
+            .min(h - margin)
+            .min(full_h - toolbar_need - 32.)
+            .max(1.);
+        // Centering inside `pt(24 + offset)` puts the frame top at
+        // `(full_h + 24 + offset - frame_h) / 2`; keep enough headroom for
+        // the wrapped annotation toolbar while preserving bottom caption space.
+        let toolbar_offset = if editing {
+            let min_offset = (2. * toolbar_need + max_h - full_h - 24.).max(0.);
+            let max_offset = (full_h - max_h - 88.).max(0.);
+            min_offset.min(max_offset)
+        } else {
+            0.
+        };
+        let max_w = (w * 0.92 - if w >= 640. { 96. } else { 0. }).max(1.);
         let scale = (max_w / self.width).min(max_h / self.height).min(1.);
         let zoom = if editing { 1. } else { self.viewer.zoom };
         let image = point(self.width * scale * zoom, self.height * scale * zoom);
@@ -126,7 +149,7 @@ impl MediaPreview {
         let before = self.layout(window);
         let anchor = at.map_or(before.visible * 0.5, |p| {
             let local = p - self.bounds.get().origin;
-            point(f32::from(local.x), f32::from(local.y))
+            point(unscale_px(local.x), unscale_px(local.y))
         });
         self.viewer.zoom = zoom;
         let after = self.layout(window);
@@ -235,7 +258,7 @@ impl Workspace {
                         return;
                     }
                     let delta = e.position - drag.start;
-                    let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                    let (x, y) = (unscale_px(delta.x), unscale_px(delta.y));
                     m.viewer.moved |= x.hypot(y) > 4.;
                     m.viewer.offset = m
                         .layout(w)
@@ -293,11 +316,11 @@ impl Workspace {
                     if e.modifiers.control {
                         m.zoom_to(
                             w,
-                            m.viewer.zoom * (f32::from(delta.y) * 0.01).exp(),
+                            m.viewer.zoom * (unscale_px(delta.y) * 0.01).exp(),
                             Some(e.position),
                         );
                     } else {
-                        m.pan(w, point(-f32::from(delta.x), -f32::from(delta.y)));
+                        m.pan(w, point(-unscale_px(delta.x), -unscale_px(delta.y)));
                     }
                     cx.notify();
                 }

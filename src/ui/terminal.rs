@@ -496,8 +496,8 @@ impl Workspace {
         }
     }
     pub(super) fn terminal_height(&self, window: &Window) -> f32 {
-        let height = f32::from(window.viewport_size().height);
-        let composer = f32::from(self.composer_bounds.get().size.height);
+        let height = unscale_px(window.viewport_size().height);
+        let composer = unscale_px(self.composer_bounds.get().size.height);
         let bottom = if window.viewport_size().width < px(640.) {
             16.
         } else {
@@ -542,11 +542,11 @@ impl Workspace {
             .selections
             .retain(|id, _| members.iter().any(|(_, member)| id == member));
         let height = if in_panel {
-            f32::from(window.viewport_size().height) - 52.
+            self.panel_content_height(window)
         } else {
             self.terminal_height(window)
         };
-        let total = f32::from(window.viewport_size().width);
+        let total = unscale_px(window.viewport_size().width);
         let width = if in_panel {
             self.panel_width(window) - 1.
         } else {
@@ -581,7 +581,7 @@ impl Workspace {
         let face = text.resolve_font(&font(family.clone()));
         let cell_width = text
             .advance(face, px(font_size), 'M')
-            .map(|v| f32::from(v.width))
+            .map(|v| unscale_px(v.width))
             .unwrap_or(font_size * 0.6)
             .max(1.);
         let cell_height = (font_size * 1.35).round();
@@ -713,7 +713,7 @@ impl Workspace {
                         cx.listener(|this, e: &MouseDownEvent, window, cx| {
                             window.prevent_default();
                             this.terminal_state.drag_offset = this.terminal_height(window)
-                                - f32::from(window.viewport_size().height - e.position.y);
+                                - unscale_px(window.viewport_size().height - e.position.y);
                             this.terminal_state.resizing = true;
                             cx.notify();
                         }),

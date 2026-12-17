@@ -254,7 +254,7 @@ impl Workspace {
         let mut list = col()
             .id("comparison-list")
             .max_h(px(
-                (f32::from(window.viewport_size().height) - 176.).clamp(28., 256.)
+                (unscale_px(window.viewport_size().height) - 176.).clamp(28., 256.)
             ))
             .overflow_y_scroll()
             .track_scroll(&cmp.scroll)

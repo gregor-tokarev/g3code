@@ -151,7 +151,7 @@ impl Workspace {
     }
 
     fn details_canvas(&self, window: &Window) -> f32 {
-        f32::from(window.viewport_size().width)
+        unscale_px(window.viewport_size().width)
             - self.details_panel_width(window)
             - self.sidebar_space(window)
     }
@@ -792,7 +792,7 @@ impl Workspace {
                     .id("action-list")
                     .track_scroll(&self.panel_state.details.list_scroll)
                     .max_h(px(
-                        (f32::from(window.viewport_size().height) - 220.).clamp(80., 320.)
+                        (unscale_px(window.viewport_size().height) - 220.).clamp(80., 320.)
                     ))
                     .overflow_y_scroll();
                 for (i, (name, _)) in self.scripts.iter().enumerate() {
@@ -850,7 +850,7 @@ impl Workspace {
                     .id("branch-list")
                     .track_scroll(&self.panel_state.details.list_scroll)
                     .max_h(px(
-                        (f32::from(window.viewport_size().height) - 294.).clamp(50., 300.)
+                        (unscale_px(window.viewport_size().height) - 294.).clamp(50., 300.)
                     ))
                     .overflow_y_scroll();
                 let matches = self.branch_matches(cx);
@@ -1149,12 +1149,12 @@ impl Workspace {
             .font_weight(weight());
         if !inline {
             let size = window.viewport_size();
-            let left = f32::from(size.width) - self.details_panel_width(window) - 292.;
+            let left = unscale_px(size.width) - self.details_panel_width(window) - 292.;
             if let Some(background) = self.backdrop.picker_region(
                 left,
                 60.,
-                size.width.into(),
-                size.height.into(),
+                unscale_px(size.width),
+                unscale_px(size.height),
                 self.picker_tint(self.surface()),
             ) {
                 card = card.child(background.rounded(px(15.)));

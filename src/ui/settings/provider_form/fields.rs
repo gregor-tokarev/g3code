@@ -187,7 +187,7 @@ impl Workspace {
         let registry = wizard.registry_source;
         let phone = window.viewport_size().width < px(640.);
         let width = if stacked(window) {
-            (f32::from(window.viewport_size().width) - 72.).max(0.)
+            (unscale_px(window.viewport_size().width) - 72.).max(0.)
         } else {
             224.
         };

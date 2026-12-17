@@ -162,7 +162,7 @@ impl Layout {
         let cell = cx
             .text_system()
             .advance(face, px(height / 1.6), 'M')
-            .map_or(height, |v| f32::from(v.width).ceil());
+            .map_or(height, |v| unscale_px(v.width).ceil());
         let room = if wrap { column } else { 0. };
         let open = state
             .files()
@@ -226,7 +226,7 @@ impl Layout {
                         .chain([line.unwrapped_layout.width]);
                     for end in breaks {
                         inset = inset
-                            .min((wrap - f32::from(end - start)).floor() + 4.)
+                            .min((wrap - unscale_px(end - start)).floor() + 4.)
                             .max(6.);
                         start = end;
                     }

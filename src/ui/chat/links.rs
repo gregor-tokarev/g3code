@@ -201,7 +201,7 @@ impl LocalFile {
                 row()
                     .h_full()
                     .when_some(links.surface, |s, bg| s.bg(bg))
-                    .child(panels::file_icon(&self.path, f32::from(size), dark)),
+                    .child(panels::file_icon(&self.path, unscale_px(size), dark)),
             )
             .when(outlined, |s| {
                 s.child(

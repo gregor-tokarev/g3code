@@ -41,6 +41,9 @@ struct DiffView {
 
 impl RenderOnce for DiffView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // GPUI computes diff font size as `rem * mono_font_size / 16`; both
+        // `window.rem_size()` and `mono_font_size` already include UI scale,
+        // so divide by raw `mono_font_size` to avoid scaling diff rows twice.
         let mono = f32::from(Theme::global(cx).mono_font_size);
         let rem = window.rem_size() * (self.line_height / (mono * 1.6));
         let mut diff = window.with_rem_size(Some(rem), |window| {

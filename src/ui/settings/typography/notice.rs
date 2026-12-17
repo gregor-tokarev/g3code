@@ -54,7 +54,7 @@ impl Workspace {
     pub(super) fn font_notice(&self, w: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let note = self.preferences.fonts.notice.as_ref()?;
         let right = if self.preferences.phone { 14. } else { 32. };
-        let width = f32::from(w.viewport_size().width);
+        let width = unscale_px(w.viewport_size().width);
         let copied = note.copied.is_some();
         let label = if copied { "Copied error" } else { "Copy error" };
         let card = row()

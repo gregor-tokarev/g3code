@@ -191,6 +191,7 @@ pub(super) enum Act {
     Submit,
     OpenFolder,
     TextSize(i8),
+    UiScale(i8),
 }
 impl Workspace {
     pub(super) fn temporary_notice(&mut self, label: String, cx: &mut Context<Self>) {
@@ -1106,6 +1107,9 @@ impl Workspace {
                     .clamp(11, 22);
                 self.save_settings();
             }
+            A::UiScale(delta) => {
+                self.adjust_ui_scale(delta, window, cx);
+            }
             A::OpenFolder if self.client.remote => {
                 self.toast = Some("Remote workspace. Use the server’s file panel.".into())
             }
@@ -1621,6 +1625,12 @@ impl Workspace {
         }
         if primary && !mods.alt && !mods.shift && key == "q" {
             self.quit_shortcut(window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if let Some(delta) = self.ui_scale_shortcut(k, window, cx) {
+            self.adjust_ui_scale(delta, window, cx);
             cx.stop_propagation();
             window.prevent_default();
             return;

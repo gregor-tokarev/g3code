@@ -184,7 +184,7 @@ impl Workspace {
         self.media.as_mut()?.viewer.refit(window);
         let media = self.media.as_ref()?;
         let layout = media.layout(window);
-        let width = f32::from(window.viewport_size().width);
+        let width = unscale_px(window.viewport_size().width);
         let file = &media.path;
         let mut name = if media.diagram {
             "Mermaid diagram".to_owned()

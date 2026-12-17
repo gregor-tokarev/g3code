@@ -221,7 +221,7 @@ impl Workspace {
     fn open_menu_surface(&self, surface: Surface, window: &Window, cx: &mut Context<Self>) {
         let mut frame = surface.bounds;
         // gpui-fast's X11 backend adds two device pixels to CreateWindow's x.
-        frame.origin.x -= px(2. / window.scale_factor());
+        frame.origin.x -= raw_px(2. / window.scale_factor());
         let workspace = cx.weak_entity();
         let parent = window.window_handle();
         let opening = cx.open_window(

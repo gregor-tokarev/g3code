@@ -220,11 +220,11 @@ fn picker_icon(provider: &str, rail: bool, color: Option<Rgba>) -> AnyElement {
 
 fn horizontal(bounds: Bounds<Pixels>, width: f32, viewport: f32) -> f32 {
     // The end-aligned popover leaves a five-pixel gutter at the screen edge.
-    (f32::from(bounds.right()) - width).clamp(5., (viewport - width - 5.).max(5.))
+    (unscale_px(bounds.right()) - width).clamp(5., (viewport - width - 5.).max(5.))
 }
 fn vertical(bounds: Bounds<Pixels>, height: f32, viewport: f32) -> f32 {
-    let above = f32::from(bounds.top()) - height - 4.;
-    let below = f32::from(bounds.bottom()) + 4.;
+    let above = unscale_px(bounds.top()) - height - 4.;
+    let below = unscale_px(bounds.bottom()) + 4.;
     if above >= 8. {
         above
     } else if below + height <= viewport - 8. {
@@ -566,7 +566,7 @@ impl Workspace {
                 .chars()
                 .map(|ch| {
                     text.advance(face, px(size), ch)
-                        .map_or(size * 0.5, |size| f32::from(size.width))
+                        .map_or(size * 0.5, |size| unscale_px(size.width))
                 })
                 .sum()
         };
@@ -599,8 +599,8 @@ impl Workspace {
         // or below it, while a tall list can also fit beside it on desktop.
         let side = thread_picker
             .then(|| {
-                let right = f32::from(bounds.right()) + 5.;
-                let left = f32::from(bounds.left()) - width - 5.;
+                let right = unscale_px(bounds.right()) + 5.;
+                let left = unscale_px(bounds.left()) - width - 5.;
                 (right + width <= w - 5.)
                     .then_some(right)
                     .or_else(|| (left >= 5.).then_some(left))
@@ -640,7 +640,7 @@ impl Workspace {
         let height = if setting.is_some() {
             // Keep the popup at its unfiltered height during a search, even
             // when the rail and all setup guidance disappear.
-            let available = f32::from(bounds.top()).max(h - f32::from(bounds.bottom())) - 8.;
+            let available = unscale_px(bounds.top()).max(h - unscale_px(bounds.bottom())) - 8.;
             let rail = 51. + 40. * providers.len() as f32;
             // Fit the tallest provider tab, counting a collapsed legacy
             // group as one row. Favorites borrow rows across all providers.
@@ -708,7 +708,7 @@ impl Workspace {
         // button needs a second viewport around the model list.
         let placement_height = height;
         let beside = side.filter(|_| {
-            f32::from(bounds.top()) < height + 8. && h - f32::from(bounds.bottom()) < height + 8.
+            unscale_px(bounds.top()) < height + 8. && h - unscale_px(bounds.bottom()) < height + 8.
         });
         let height = if beside.is_some() {
             catalog_height.min(h - 10.)
@@ -1354,8 +1354,8 @@ impl Workspace {
                         .w_full(),
                 ),
             );
-        let y = -f32::from(self.menu_scroll.offset().y);
-        let max_y = f32::from(self.menu_scroll.max_offset().y);
+        let y = -unscale_px(self.menu_scroll.offset().y);
+        let max_y = unscale_px(self.menu_scroll.max_offset().y);
         // End and Up expose the last button with different amounts of
         // padding. Neither position should fade the disclosure's text.
         let fade_threshold = if short_disclosure { 12. } else { 6. };
@@ -1464,7 +1464,7 @@ impl Workspace {
         });
         let top = if beside.is_some() {
             // Use the edge that leaves more room alongside the trigger.
-            let above = f32::from(bounds.top()) > h - f32::from(bounds.bottom());
+            let above = unscale_px(bounds.top()) > h - unscale_px(bounds.bottom());
             self.model_picker.settings_layout.set(Some(SettingsLayout {
                 trigger: bounds,
                 viewport,
@@ -1473,14 +1473,14 @@ impl Workspace {
                 above,
             }));
             let aligned = if above {
-                f32::from(bounds.bottom()) - placement_height + 1.
+                unscale_px(bounds.bottom()) - placement_height + 1.
             } else {
-                f32::from(bounds.top()) - 1.
+                unscale_px(bounds.top()) - 1.
             };
             aligned.clamp(5., h - placement_height - 5.)
         } else if setting.is_some() {
-            let below = f32::from(bounds.bottom()) + 5.;
-            let above = f32::from(bounds.top()) - height - 5.;
+            let below = unscale_px(bounds.bottom()) + 5.;
+            let above = unscale_px(bounds.top()) - height - 5.;
             // Avoid moving the provider rail across the trigger when the
             // user switches from a longer notice to a shorter one.
             let open_above = below + height > h - 3.
@@ -1495,15 +1495,15 @@ impl Workspace {
             if open_above { above.max(3.) } else { below }
         } else {
             // Shift the docked popup over the composer on a short window.
-            (f32::from(bounds.top()) - height - 4.).max(5.)
+            (unscale_px(bounds.top()) - height - 4.).max(5.)
         };
         let left = if let Some(left) = beside {
             left
         } else if setting.is_some() {
             // The settings picker opens at the start edge. Before shifting it
             // into view, try the other edge of the same button.
-            let start = f32::from(bounds.left()) - 1.;
-            let end = f32::from(bounds.right()) + 1. - width;
+            let start = unscale_px(bounds.left()) - 1.;
+            let end = unscale_px(bounds.right()) + 1. - width;
             let last = (w - width - 5.).max(5.);
             if start - last > (5. - end).max(0.) {
                 end.clamp(5., last)
@@ -1516,7 +1516,7 @@ impl Workspace {
         {
             5.
         } else if stacked && self.model_picker.resting {
-            f32::from(bounds.left()).clamp(5., (w - width - 5.).max(5.))
+            unscale_px(bounds.left()).clamp(5., (w - width - 5.).max(5.))
         } else {
             horizontal(bounds, width, w)
         };

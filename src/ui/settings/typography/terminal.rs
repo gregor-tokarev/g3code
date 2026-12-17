@@ -59,7 +59,7 @@ impl Workspace {
         let font = system.resolve_font(&font(self.preference(family, font_name).to_owned()));
         let cell = system
             .advance(font, px(size), '0')
-            .map_or(size * 0.6, |s| f32::from(s.width))
+            .map_or(size * 0.6, |s| unscale_px(s.width))
             .max(1.);
         let height = (size * 1.35).round();
         let columns = ((self.preferences.row_width - 10.) / cell).floor().max(1.) as usize;

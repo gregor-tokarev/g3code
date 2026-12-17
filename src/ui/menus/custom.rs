@@ -781,17 +781,17 @@ impl Workspace {
             .child(dialog);
         if state.popup != Popup::Closed {
             let size = window.viewport_size();
-            let left = (f32::from(size.width) - 448.) / 2. + 25.;
-            let top = (f32::from(size.height) - 286.) / 2. + 165.
+            let left = (unscale_px(size.width) - 448.) / 2. + 25.;
+            let top = (unscale_px(size.height) - 286.) / 2. + 165.
                 - if state.error.is_some() { 20. } else { 0. };
             let popup = match state.popup {
                 Popup::Calendar(day) => self.snooze_calendar(day, window, cx).left(px(left)).top(
-                    px((top + 36.).min(f32::from(size.height) - calendar_height(day) - 8.)),
+                    px((top + 36.).min(unscale_px(size.height) - calendar_height(day) - 8.)),
                 ),
                 Popup::Clock(first) => self
                     .snooze_clock(first, cx)
                     .left(px(left + 206.))
-                    .top(px((top + 30.).min(f32::from(size.height) - 260.))),
+                    .top(px((top + 30.).min(unscale_px(size.height) - 260.))),
                 Popup::Units(index) => self
                     .snooze_units(index, cx)
                     .left(px(left + 204.))
@@ -1011,7 +1011,7 @@ impl Workspace {
                 .h_full()
                 .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
                     cx.stop_propagation();
-                    let dy = f32::from(e.delta.pixel_delta(px(36.)).y);
+                    let dy = unscale_px(e.delta.pixel_delta(px(36.)).y);
                     if dy != 0. {
                         this.custom_snooze
                             .scroll_clock(i, if dy > 0. { -1 } else { 1 });

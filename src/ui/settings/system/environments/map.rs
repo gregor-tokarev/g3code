@@ -1071,10 +1071,10 @@ impl Workspace {
                     let anchor = e.position - map.center.get();
                     // X11 sends three lines per notch, matching Chromium's
                     // 120-pixel wheel delta. Preserve continuous trackpad deltas.
-                    let delta = f32::from(e.delta.pixel_delta(px(40.)).y);
+                    let delta = unscale_px(e.delta.pixel_delta(px(40.)).y);
                     map.zoom(
                         (delta * 0.01).exp(),
-                        point(f32::from(anchor.x), f32::from(anchor.y)),
+                        point(unscale_px(anchor.x), unscale_px(anchor.y)),
                     );
                     cx.stop_propagation();
                     cx.notify();
@@ -1085,9 +1085,9 @@ impl Workspace {
                     move |b, _, _| origin.set(b.center()),
                     move |b, _, window, _| {
                         let mut x = (left + grid / 2.).rem_euclid(grid);
-                        while x < f32::from(b.size.width) {
+                        while x < unscale_px(b.size.width) {
                             let mut y = (top + grid / 2.).rem_euclid(grid);
-                            while y < f32::from(b.size.height) {
+                            while y < unscale_px(b.size.height) {
                                 window.paint_quad(
                                     fill(
                                         Bounds::new(

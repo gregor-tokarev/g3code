@@ -91,12 +91,12 @@ impl Hatching {
                 move |bounds, _, _| {
                     let mut rows = rows.borrow_mut();
                     let row = rows
-                        .entry(f32::from(bounds.origin.y).round() as i32)
+                        .entry(unscale_px(bounds.origin.y).round() as i32)
                         .or_default();
                     row.original |= original;
                     row.bottom = row.bottom.max(bounds.bottom());
                     row.positions[usize::from(original)] = Some(position);
-                    row.gutter = f32::from(bounds.size.width) + 10.;
+                    row.gutter = unscale_px(bounds.size.width) + 10.;
                     row.modified |= !original;
                     row.changed |= changed;
                     row.paired |= paired;
@@ -114,7 +114,7 @@ impl Hatching {
                     // GPUI's solid text-selection blue on a line selection.
                     // Also cover the shorter half of a wrapped replacement.
                     let viewport = viewport.get();
-                    let top = f32::from(bounds.top()).round() as i32;
+                    let top = unscale_px(bounds.top()).round() as i32;
                     let bottom = source_rows
                         .borrow()
                         .range((top + 1)..)
@@ -165,7 +165,7 @@ impl Hatching {
                 move |bounds, _, _| {
                     let mut rows = rows.borrow_mut();
                     let row = rows
-                        .entry((f32::from(bounds.origin.y) - inset).round() as i32)
+                        .entry((unscale_px(bounds.origin.y) - inset).round() as i32)
                         .or_default();
                     row.bottom = row.bottom.max(bounds.bottom() + px(inset));
                 },
@@ -244,7 +244,7 @@ impl Hatching {
         if !gutter::Layout::below_header(bounds).contains(&pointer) {
             return None;
         }
-        let y = f32::from(pointer.y).floor() as i32;
+        let y = unscale_px(pointer.y).floor() as i32;
         let (top, row) = rows.range(..=y).next_back()?;
         if rows.range((top + 1)..).next().is_none() && (y - top) as f32 >= height {
             return None;
@@ -423,8 +423,8 @@ impl Hatching {
                     }
                     let rows = self.rows.borrow();
                     let mut visible = rows.iter().peekable();
-                    let x = f32::from(bounds.origin.x);
-                    let width = f32::from(bounds.size.width);
+                    let x = unscale_px(bounds.origin.x);
+                    let width = unscale_px(bounds.size.width);
                     let mut ink = PathBuilder::stroke(px(1.));
                     let mut painted = false;
                     while let Some((y, row)) = visible.next() {
@@ -432,7 +432,7 @@ impl Hatching {
                         let bottom = visible
                             .peek()
                             .map_or(top + height, |(next, _)| **next as f32);
-                        let h = (bottom - top).min(f32::from(bounds.size.height));
+                        let h = (bottom - top).min(unscale_px(bounds.size.height));
                         if row.paired && (row.original || row.modified) {
                             let left = bounds.center().x - px(1.);
                             window.paint_quad(fill(
@@ -513,7 +513,7 @@ impl Hatching {
                             bg,
                         ));
                         // Keep adjacent empty rows on the same stripe grid.
-                        let mut x0 = left - h - (top - f32::from(bounds.top())).rem_euclid(8.);
+                        let mut x0 = left - h - (top - unscale_px(bounds.top())).rem_euclid(8.);
                         while x0 < right {
                             let x1 = x0.max(left);
                             let x2 = (x0 + h).min(right);

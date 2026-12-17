@@ -1246,6 +1246,7 @@ impl Workspace {
                 Act::ProjectSettings(_) => {
                     "project settings name icon scripts model workspace grouping checkout remove g3.json"
                 }
+                Act::UiScale(_) => "scale scaling interface scale zoom ui scale",
                 _ => "",
             };
             if matches!(menu, M::Palette | M::AddProject) && !query.trim().is_empty() {
@@ -1713,6 +1714,30 @@ impl Workspace {
                 );
                 // Direct commands remain reachable without crowding searches
                 // for a setting or a thread with duplicated control names.
+                if query.starts_with('>')
+                    || query.contains("zoom")
+                    || query.contains("scale")
+                    || query.contains("scaling")
+                {
+                    add(
+                        "zoom-in",
+                        "Zoom in",
+                        &shortcuts::label(self.binding("view.zoomIn")),
+                        Act::UiScale(1),
+                    );
+                    add(
+                        "zoom-out",
+                        "Zoom out",
+                        &shortcuts::label(self.binding("view.zoomOut")),
+                        Act::UiScale(-1),
+                    );
+                    add(
+                        "rotate-ccw",
+                        "Reset zoom",
+                        &shortcuts::label(self.binding("view.resetZoom")),
+                        Act::UiScale(0),
+                    );
+                }
                 if query.starts_with('>') || query.contains("text size") {
                     add("zoom-in", "Increase chat text size", "", Act::TextSize(1));
                     add("zoom-out", "Decrease chat text size", "", Act::TextSize(-1));

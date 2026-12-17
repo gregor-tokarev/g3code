@@ -387,8 +387,8 @@ impl Workspace {
         } else {
             160.
         };
-        let available = f32::from(w.viewport_size().width) - self.sidebar_space(w);
-        let height = f32::from(w.viewport_size().height);
+        let available = unscale_px(w.viewport_size().width) - self.sidebar_space(w);
+        let height = unscale_px(w.viewport_size().height);
         let at = if right < width + 4. {
             right + if page.pulls { 180. } else { 204. }
         } else {

@@ -2260,7 +2260,7 @@ impl Workspace {
                 .as_ref()
                 .map_or(0., |r| r.rows.get() as f32 * line_height);
             let header = if self.panel_sheet(window) { 144. } else { 92. };
-            let viewport_height = f32::from(window.viewport_size().height) - header;
+            let viewport_height = unscale_px(window.viewport_size().height) - header;
             // The GPUI editor always reserves a right scrollbar lane. A short
             // wrapped document can use that space until it needs scrolling.
             let spare = if wrap && height + review_height + line_height < viewport_height {

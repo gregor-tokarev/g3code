@@ -18,6 +18,9 @@ fn main() -> Result<()> {
         return gtk_folder::run_dialog();
     }
     let args = cli::Args::parse();
+    // SAFETY: still on the sole startup thread, before Tokio, the server,
+    // and GPUI spawn any worker threads.
+    unsafe { g3_server::hydrate_process_env() };
     #[cfg(target_os = "linux")]
     if args.command.is_none() {
         // GPUI's WGPU backend applies additional contrast to grayscale glyphs.

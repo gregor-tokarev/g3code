@@ -101,7 +101,7 @@ impl FontMenu {
         let bottom = top + self.item_height;
         let start = top - ARROW_HEIGHT;
         let end = bottom + ARROW_HEIGHT - height;
-        let offset = -f32::from(self.scroll.offset().y);
+        let offset = -unscale_px(self.scroll.offset().y);
         self.scroll
             .set_offset(point(px(0.), px(-offset.clamp(end, start).clamp(0., max))));
     }
@@ -191,8 +191,8 @@ impl Workspace {
             333.
         };
         let margin = if control.size { 7. } else { 10. };
-        let top = f32::from(bounds.top()) - margin;
-        let bottom = f32::from(w.viewport_size().height - bounds.bottom()) - margin;
+        let top = unscale_px(bounds.top()) - margin;
+        let bottom = unscale_px(w.viewport_size().height - bounds.bottom()) - margin;
         let above = bottom < desired && top > bottom;
         let max_height = (if above { top } else { bottom }).max(88.);
         let selected = control.value(self);
