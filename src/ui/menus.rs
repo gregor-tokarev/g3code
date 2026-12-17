@@ -701,18 +701,21 @@ impl Workspace {
             Menu::ConfirmOrganize(_, Section::Archived) => "Archive this thread?",
             Menu::ConfirmOrganize(..) => "Unpin this thread?",
             Menu::ConfirmTerminal(_) => "Close this terminal and stop any running processes?",
-            Menu::ConfirmQuit if self.desktop_running_agents(cx) => {
+            Menu::ConfirmQuit { restart: true } => {
+                "Restarting may discard unsaved edits and stop running agents. Restart anyway?"
+            }
+            Menu::ConfirmQuit { .. } if self.desktop_running_agents(cx) => {
                 "Quitting can stop running agents on this device or over SSH. Quit anyway?"
             }
-            Menu::ConfirmQuit if self.disconnected => {
+            Menu::ConfirmQuit { .. } if self.disconnected => {
                 "Disconnected. Save unsent work locally before quitting?"
             }
-            Menu::ConfirmQuit
+            Menu::ConfirmQuit { .. }
                 if self.unfinished_diff(cx) || self.docs.values().any(|doc| doc.reviewing(cx)) =>
             {
                 "Discard unfinished file comments and quit?"
             }
-            Menu::ConfirmQuit => "Unsaved files or running agents. Quit anyway?",
+            Menu::ConfirmQuit { .. } => "Unsaved files or running agents. Quit anyway?",
             Menu::ConfirmReload(id) if self.docs.get(&id).is_some_and(|doc| doc.reviewing(cx)) => {
                 "Discard the unfinished comment and reopen from disk?"
             }
@@ -1267,7 +1270,7 @@ impl Workspace {
                         | M::ConfirmRewind(..)
                         | M::ConfirmOrganize(..)
                         | M::ConfirmTerminal(_)
-                        | M::ConfirmQuit
+                        | M::ConfirmQuit { .. }
                         | M::ConfirmReload(_)
                         | M::ConfirmDelete(_)
                         | M::ConfirmSelection(_)
@@ -1639,6 +1642,7 @@ impl Workspace {
                     );
                 }
                 add("settings", "Open settings", "", Act::Settings("General"));
+                add("refresh-cw", "Check for updates", "", Act::CheckUpdates);
                 if let Some(project) = current.and_then(|t| t.project) {
                     let project_name = self.project_name_str(Some(project));
                     if query.contains("rename") {
@@ -2125,7 +2129,7 @@ impl Workspace {
                     Act::Request(Request::Edit(id, Edit::Delete)),
                 );
             }
-            M::ConfirmQuit => {
+            M::ConfirmQuit { restart } => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
                 for (id, doc) in &self.docs {
                     if doc.dirty(cx) || doc.reviewing(cx) {
@@ -2139,13 +2143,14 @@ impl Workspace {
                 }
                 add(
                     "power",
-                    if self.disconnected {
-                        "Save recovery files and quit"
-                    } else {
-                        "Discard edits and quit"
+                    match (self.disconnected, restart) {
+                        (true, true) => "Save recovery files and restart",
+                        (true, false) => "Save recovery files and quit",
+                        (false, true) => "Discard edits and restart",
+                        (false, false) => "Discard edits and quit",
                     },
                     "",
-                    Act::DiscardAndQuit,
+                    Act::DiscardAndQuit { restart },
                 );
             }
             M::ConfirmReload(id) => {

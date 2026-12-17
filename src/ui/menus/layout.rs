@@ -638,7 +638,7 @@ impl Workspace {
         }
         let confirm = matches!(
             menu,
-            Menu::ConfirmQuit
+            Menu::ConfirmQuit { .. }
                 | Menu::ConfirmReload(_)
                 | Menu::ConfirmPush
                 | Menu::ConfirmScript(_)

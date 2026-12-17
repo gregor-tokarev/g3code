@@ -11,6 +11,39 @@ impl Render for Desktop {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn foreground(cx: &App) -> Entity<Workspace> {
+        cx.global::<Routes>().foreground.clone()
+    }
+
+    pub(in crate::ui) fn open_link(id: Id, window: &mut Window, cx: &mut App) {
+        let view = Self::foreground(cx);
+        let target = cx
+            .global::<Routes>()
+            .open
+            .iter()
+            .find(|route| {
+                route
+                    .workspace
+                    .read(cx)
+                    .state
+                    .threads
+                    .iter()
+                    .any(|t| t.id == id && !t.unsent)
+            })
+            .map(|route| route.workspace.entity_id());
+        cx.activate(true);
+        window.activate_window();
+        view.update(cx, |this, cx| {
+            if let Some(host) = target.filter(|host| *host != this.host_id) {
+                this.act(Act::HostThread(host, id), window, cx);
+            } else if !this.loaded && !this.client.chooser {
+                this.startup_path = Some(composer::thread::url(id).into());
+            } else {
+                this.open_thread_reference(id, window, cx);
+            }
+        });
+    }
+
     pub(in crate::ui) fn notify_foreground(cx: &mut App) {
         let fg = cx.global::<Routes>().foreground.clone();
         fg.update(cx, |_, cx| cx.notify());

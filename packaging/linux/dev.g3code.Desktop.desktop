@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=G3 Code
+GenericName=Development Environment
+Comment=Manage coding projects and conversations
+Exec=g3code %u
+Icon=dev.g3code.Desktop
+Terminal=false
+Categories=Development;IDE;
+MimeType=x-scheme-handler/g3code;
+StartupWMClass=dev.g3code.Desktop

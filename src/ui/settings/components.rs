@@ -1888,6 +1888,10 @@ impl Workspace {
         {
             self.preferences.picker = None;
         }
+        if key == "update-track" {
+            Updates::set_track(value, cx);
+            return;
+        }
         if key == "checkout-rule" {
             self.set_grouping(value);
             return;

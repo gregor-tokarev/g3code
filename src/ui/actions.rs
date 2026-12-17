@@ -78,7 +78,7 @@ pub(super) enum Menu {
     ConfirmDelete(Id),
     ConfirmSelection(sidebar::selection::Operation),
     ConfirmPush,
-    ConfirmQuit,
+    ConfirmQuit { restart: bool },
     ConfirmReload(Id),
     ConfirmScript(usize),
 }
@@ -184,7 +184,7 @@ pub(super) enum Act {
     Minimize,
     Maximize,
     Quit,
-    DiscardAndQuit,
+    DiscardAndQuit { restart: bool },
     Reload(Id),
     Review(Id),
     Fold(String),
@@ -193,9 +193,6 @@ pub(super) enum Act {
     TextSize(i8),
 }
 impl Workspace {
-    pub(super) const MANUAL_UPDATE_NOTICE: &'static str =
-        "Automatic updates are not available in this build.";
-
     pub(super) fn temporary_notice(&mut self, label: String, cx: &mut Context<Self>) {
         self.toast = Some(label.clone());
         cx.spawn(async move |this, cx| {
@@ -480,7 +477,7 @@ impl Workspace {
             }
             A::Panel(Panel::Linked) if !self.has_links() => {}
             A::Theme(name) => self.apply_theme(name),
-            A::CheckUpdates => self.temporary_notice(Self::MANUAL_UPDATE_NOTICE.into(), cx),
+            A::CheckUpdates => self.check_updates(cx),
             A::Appearance(mode) => {
                 self.apply_setting("scheme", mode, window, cx);
                 if !matches!(previous, Some(Menu::Palette | Menu::Appearance)) {
@@ -1065,9 +1062,10 @@ impl Workspace {
                     window.remove_window();
                 }
             }
-            A::DiscardAndQuit => {
-                if self.desktop_ready_to_close(window, cx) && self.flush_and_close(cx) {
-                    window.remove_window();
+            A::DiscardAndQuit { restart } => {
+                if self.desktop_ready_to_close(window, cx) {
+                    let ready = self.flush_and_close(cx);
+                    self.finish_quit(ready, restart, window, cx);
                 }
             }
             A::Reload(id) => {

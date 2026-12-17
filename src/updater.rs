@@ -1,0 +1,434 @@
+//! Release discovery and staging run on Tokio. Only the desktop can choose
+//! the update channel or start an installer, even on a remote workspace.
+use anyhow::{Context, Result, ensure};
+use g3_server::http_client::{Client, Response, StatusCode, redirect};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt;
+use url::Url;
+
+const RELEASES: &str = "https://github.com/gregor-tokarev/g3code/releases";
+const API: &str = "https://api.github.com/repos/gregor-tokarev/g3code/releases";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    pub url: String,
+    sha256: String,
+}
+
+pub enum State {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Manifest),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying(String),
+    Ready(String),
+    Error(String),
+}
+
+impl State {
+    pub fn status(&self) -> String {
+        match self {
+            Self::Idle => "Check for a new version of G3 Code and its embedded server.".into(),
+            Self::Checking => "Checking for updates…".into(),
+            Self::UpToDate => "G3 Code is up to date.".into(),
+            Self::Available(m) => format!("G3 Code {} is available.", m.version),
+            Self::Downloading {
+                version,
+                downloaded,
+                total,
+            } => match total.filter(|n| *n > 0) {
+                Some(n) => format!("Downloading {version}… {}%", downloaded * 100 / n),
+                None => format!("Downloading {version}… {:.1} MB", *downloaded as f64 / 1e6),
+            },
+            Self::Verifying(v) => format!("Verifying G3 Code {v}…"),
+            Self::Ready(v) => format!("G3 Code {v} is ready to install."),
+            Self::Error(message) => format!("Update failed. {message}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Package {
+    target: &'static str,
+    suffix: &'static str,
+}
+
+#[cfg(target_os = "macos")]
+fn package() -> Package {
+    Package {
+        target: "macos-arm64",
+        suffix: "-macos-arm64.app.zip",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn package() -> Package {
+    if install_path().is_some() {
+        return Package {
+            target: "appimage",
+            suffix: "-x86_64.AppImage",
+        };
+    }
+    let marker = env::current_exe()
+        .ok()
+        .filter(|p| p == Path::new("/usr/bin/g3code"))
+        .and_then(|_| fs::read_to_string("/usr/share/g3code/package").ok());
+    match marker.as_deref().map(str::trim) {
+        Some("debian") => Package {
+            target: "debian",
+            suffix: "_amd64.deb",
+        },
+        Some("rpm") => Package {
+            target: "rpm",
+            suffix: ".x86_64.rpm",
+        },
+        _ => Package {
+            target: "linux-x86_64",
+            suffix: "-x86_64-linux.tar.gz",
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_path() -> Option<PathBuf> {
+    env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file() && !p.is_symlink())
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_path() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let bundle = exe.ancestors().nth(3)?;
+    (exe.ends_with("Contents/MacOS/g3code") && bundle.extension()? == "app")
+        .then(|| bundle.to_owned())
+}
+
+fn allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        || (url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(url::Host::Domain("localhost")) => true,
+                _ => false,
+            })
+}
+
+fn client() -> Result<Client> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    Ok(Client::builder()
+        .user_agent(concat!("g3code/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect_policy(redirect::Policy::custom(|attempt| {
+            if !allowed(attempt.url()) || attempt.previous().len() >= 10 {
+                attempt.error("Unsafe update redirect or too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()?)
+}
+
+fn checked_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw)?;
+    ensure!(allowed(&url), "Updates require HTTPS or loopback HTTP.");
+    Ok(url)
+}
+
+async fn metadata(client: &Client, url: &str) -> Result<Option<Vec<u8>>> {
+    let response = client.get(checked_url(url)?).send().await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let mut response = response.error_for_status()?;
+    let mut body = vec![];
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= 8 << 20,
+            "Release metadata is too large."
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
+async fn discover(client: &Client, nightly: bool) -> Result<Manifest> {
+    if let Ok(url) = env::var("G3CODE_UPDATE_MANIFEST_URL") {
+        let bytes = metadata(client, &url)
+            .await?
+            .context("Update manifest not found.")?;
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+    let package = package();
+    let name = format!("g3code-update-{}.json", package.target);
+    if !nightly
+        && let Some(bytes) = metadata(client, &format!("{RELEASES}/latest/download/{name}")).await?
+    {
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+    let release: Release = if nightly {
+        let bytes = metadata(client, &format!("{API}?per_page=20"))
+            .await?
+            .context("No releases found.")?;
+        serde_json::from_slice::<Vec<Release>>(&bytes)?
+            .into_iter()
+            .find(|r| !r.draft)
+            .context("No published release found.")?
+    } else {
+        let bytes = metadata(client, &format!("{API}/latest"))
+            .await?
+            .context("No stable release found.")?;
+        serde_json::from_slice(&bytes)?
+    };
+    let asset = |name: &str| release.assets.iter().find(|a| a.name == name);
+    if let Some(file) = asset(&name)
+        && let Some(bytes) = metadata(client, &file.browser_download_url).await?
+    {
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+    let file = release
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(package.suffix))
+        .context("No release file for this platform.")?;
+    let sums = asset("SHA256SUMS.txt")
+        .or_else(|| asset("SHA256SUMS"))
+        .context("This release has no checksums.")?;
+    let bytes = metadata(client, &sums.browser_download_url)
+        .await?
+        .context("Missing checksums.")?;
+    let sha256 = std::str::from_utf8(&bytes)?
+        .lines()
+        .find_map(|line| {
+            let (hash, path) = line.split_once(char::is_whitespace)?;
+            (path.trim().trim_start_matches('*') == file.name).then(|| hash.to_owned())
+        })
+        .context("Missing checksum for this release file.")?;
+    Ok(Manifest {
+        version: release.tag_name.trim_start_matches('v').to_owned(),
+        url: file.browser_download_url.clone(),
+        sha256,
+    })
+}
+
+// SemVer precedence: numeric prerelease parts sort before labels, and the
+// final release sorts after all of its prereleases. Ignore build metadata.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Part<'a> {
+    Number(u64),
+    Label(&'a str),
+}
+
+fn version(raw: &str) -> Result<([u64; 3], bool, Vec<Part<'_>>)> {
+    let text = raw.split('+').next().unwrap_or_default();
+    let (core, pre) = text
+        .split_once('-')
+        .map_or((text, None), |(a, b)| (a, Some(b)));
+    let numbers = core
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let core = numbers
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid release version."))?;
+    let mut parts = vec![];
+    if let Some(pre) = pre {
+        for item in pre.split('.') {
+            ensure!(
+                !item.is_empty() && item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "Invalid prerelease version."
+            );
+            parts.push(item.parse().map(Part::Number).unwrap_or(Part::Label(item)));
+        }
+    }
+    Ok((core, pre.is_none(), parts))
+}
+
+pub async fn check(nightly: bool) -> Result<State> {
+    let manifest = discover(&client()?, nightly).await?;
+    checked_url(&manifest.url)?;
+    ensure!(
+        manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|v| v.is_ascii_hexdigit()),
+        "Invalid SHA-256 checksum."
+    );
+    Ok(if version(&manifest.version)? > version(VERSION)? {
+        State::Available(manifest)
+    } else {
+        State::UpToDate
+    })
+}
+
+pub struct Prepared {
+    dir: tempfile::TempDir,
+    current: PathBuf,
+    new: PathBuf,
+}
+
+pub async fn download(
+    manifest: Manifest,
+    progress: async_channel::Sender<State>,
+) -> Result<Prepared> {
+    let current = install_path().context("No replaceable installation.")?;
+    let dir = tempfile::Builder::new()
+        .prefix(".g3code-update-")
+        .tempdir_in(
+            current
+                .parent()
+                .context("Missing installation directory.")?,
+        )
+        .context("The app folder must be writable. Move the app to a writable folder and retry.")?;
+    let archive = dir.path().join("download");
+    let mut response: Response = client()?
+        .get(checked_url(&manifest.url)?)
+        .timeout(Duration::from_secs(900))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut out = tokio::fs::File::create(&archive).await?;
+    let total = response.content_length();
+    let mut downloaded = 0;
+    let mut hash = Sha256::new();
+    let mut tick = Instant::now();
+    while let Some(chunk) = response.chunk().await? {
+        downloaded += chunk.len() as u64;
+        ensure!(downloaded <= 2 << 30, "Update exceeds 2 GiB.");
+        hash.update(&chunk);
+        out.write_all(&chunk).await?;
+        if tick.elapsed() > Duration::from_millis(100) || Some(downloaded) == total {
+            progress
+                .send(State::Downloading {
+                    version: manifest.version.clone(),
+                    downloaded,
+                    total,
+                })
+                .await?;
+            tick = Instant::now();
+        }
+    }
+    out.flush().await?;
+    drop(out);
+    progress.send(State::Verifying(manifest.version)).await?;
+    ensure!(
+        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&manifest.sha256),
+        "SHA-256 checksum mismatch. The download was discarded."
+    );
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let new = extract(&archive, &current, dir.path())?;
+        #[cfg(target_os = "linux")]
+        let new = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o755))?;
+            archive
+        };
+        Ok(Prepared { dir, current, new })
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+fn extract(archive: &Path, current: &Path, dir: &Path) -> Result<PathBuf> {
+    ensure!(
+        Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(archive)
+            .arg(dir)
+            .status()?
+            .success(),
+        "Could not extract update."
+    );
+    let new = dir.join("G3 Code.app");
+    ensure!(
+        new.is_dir() && !new.is_symlink(),
+        "Missing G3 Code.app in update."
+    );
+    let mut verify = Command::new("/usr/bin/codesign");
+    verify.args(["--verify", "--deep", "--strict"]);
+    let signature = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(current)
+        .output()?;
+    let info = String::from_utf8_lossy(&signature.stderr);
+    ensure!(
+        signature.status.success(),
+        "Could not identify the installed app's signature."
+    );
+    if !info.lines().any(|l| l == "Signature=adhoc") {
+        ensure!(
+            info.lines().any(|l| l == "TeamIdentifier=P2M3JQ4DR5"),
+            "Unrecognized signing team."
+        );
+        verify.args(["-R", r#"=anchor apple generic and identifier "dev.g3code.Desktop" and certificate leaf[subject.OU] = "P2M3JQ4DR5" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#]);
+    }
+    ensure!(
+        verify.arg(&new).status()?.success(),
+        "Update signature verification failed."
+    );
+    Ok(new)
+}
+
+impl Prepared {
+    pub fn install(self, base: &Path) -> Result<()> {
+        let mut backup = self.current.as_os_str().to_owned();
+        backup.push(".previous");
+        ensure!(
+            !Path::new(&backup).try_exists()?,
+            "The previous backup still exists."
+        );
+        Command::new("/bin/sh")
+            .args(["-c", include_str!("updater/install.sh"), "g3code-installer"])
+            .arg(std::process::id().to_string())
+            .arg(&self.current)
+            .arg(&self.new)
+            .arg(self.dir.path())
+            .arg(base)
+            .arg(env::consts::OS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let _ = self.dir.keep();
+        Ok(())
+    }
+}
+
+pub fn confirm_startup() {
+    if let Some(dir) = env::var_os("G3CODE_UPDATE_PENDING").map(PathBuf::from)
+        && let Some(app) = install_path()
+        && dir.parent() == app.parent()
+        && dir
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with(".g3code-update-"))
+    {
+        let _ = fs::remove_file(dir.join("pending"));
+    }
+}
