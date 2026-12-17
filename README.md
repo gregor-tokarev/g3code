@@ -19,7 +19,7 @@ cargo build --locked --profile dist --workspace
 
 Click **Start** on the welcome screen or choose **Start without an agent** to explore. Once an agent is ready, choose **Add project** or **Start without a project**, type a message and press Enter. The app starts in Supervised mode. Agent CLIs control their own permissions and sandboxing. Only use agents and workspaces you trust.
 
-The macOS package is for Apple Silicon and is ad-hoc signed. It has no Apple notarization. The Linux package needs an amd64 system with glibc 2.43 or newer. Build from source on older distributions.
+Release artifacts are built by the [release workflow](.github/workflows/release.yml): Apple Silicon macOS packages (`.dmg`, `.app.zip`, and CLI tarball) are Developer ID signed and Apple notarized when Apple signing secrets are configured (local unsigned builds fall back to ad-hoc signing), and Linux x86_64 packages (`.AppImage`, `.deb`, `.rpm`, and tarball) are built on Debian 12 (`bookworm`, glibc 2.36) for broad distribution portability. See [packaging/windows/README.md](packaging/windows/README.md) for current Windows port requirements.
 
 | Action | Shortcut on Linux |
 | --- | --- |
@@ -45,7 +45,7 @@ On macOS, press **Cmd+Q** once to quit. On Linux, hold **Ctrl+Q**. Change this u
 
 Click **Search** in the sidebar to filter conversations by title, thread ID, project, known branch, linked pull request or message text. Select an excerpt to open the conversation with Find on that message. Press Escape to clear a search. With the field empty, the history button recalls up to ten recent queries. **Clear search history** removes the saved list on this desktop. **Ctrl+K** opens the separate command palette. In Settings, **Ctrl+F** selects the search field.
 
-Right-click a conversation and choose **Copy** to copy its ID or link. Paste a link into another draft in the same G3 workspace to insert a thread reference. The reference identifies the thread by title and ID. It does not transfer the conversation history or grant access to the workspace. To open the conversation from a shell, pass the copied link to the desktop, for example `g3code 'g3code://threads/<uuid>'`. The installers do not register an operating system URL handler.
+Right-click a conversation and choose **Copy** to copy its ID or link. Paste a link into another draft in the same G3 workspace to insert a thread reference. The reference identifies the thread by title and ID. It does not transfer the conversation history or grant access to the workspace. The macOS bundle registers the `g3code://` URL scheme (`CFBundleURLTypes`) and the Linux packages register `x-scheme-handler/g3code`, so opening `g3code://threads/<uuid>` focuses the desktop and jumps straight to that conversation. You can also pass a link directly on the command line: `g3code 'g3code://threads/<uuid>'`.
 
 In the sidebar, Ctrl-click or Command-click selects individual conversation cards and Shift-click selects a range. Right-click the selection for group actions. Drag a card to reorder it or move it between sections. Press Escape during a drag to cancel. The sidebar keeps a reopened draft’s original preview while you type. Leaving the draft updates its preview.
 
@@ -61,7 +61,7 @@ SSH sessions stay in the same window when you close Settings. Saved SSH connecti
 
 For a new conversation, choose a project or **No project**. Click the machine below the unsent draft or press **Cmd+Shift+H** on Mac or **Ctrl+Shift+H** on Linux. In **Run on**, choose the other host. If it lacks the repository, use **Add project** to open or clone it there. Attached files stay on the original machine. A sent thread stays on its original host.
 
-To try delegation, enable and sign into Codex and Claude on the chosen machine. Ask Codex to run an Opus subagent and say hi. In Supervised mode approve the launch when prompted. Click the subagent card to open the child conversation beside the parent. The child receives the assigned task, uses the same checkout and cannot request a higher permission mode. Separate worktrees and sending a child to another machine are unavailable.
+To try delegation, enable and sign into Codex and Claude on the chosen machine. Ask Codex to run an Opus subagent and say hi. In Supervised mode approve the launch when prompted. Click the subagent card to open the child conversation beside the parent. The child receives the assigned task and cannot request a higher permission mode. Delegation supports both shared checkouts and separate Git worktrees (`isolation: "worktree"`), as well as cross-host delegation to linked G3 environments (`environmentId`). Subagent cards display the worktree branch or remote host badge.
 
 Turning off **Local environment** stops the local desktop engine. With no other host open the desktop shows the environment picker. The choice persists. Enable the switch there to reopen local projects. A CLI command can still launch an independent local engine when the desktop engine is off.
 
@@ -121,7 +121,7 @@ In **Settings → Worktrees**, choose a destination and branch prefix. Under **A
 
 Each task belongs to a thread. It can continue that conversation, start with a fresh agent session in the same thread, or create a new thread on each run. In the last mode the schedule moves to the latest thread. New schedules use Supervised permissions. The separate **Schedule current draft** command uses the draft’s current permissions and attachments. Check which agent and permission level you have chosen before scheduling.
 
-In **Settings → Maintenance**, background activity controls how often G3 checks local providers. **Keep awake while agents work** is optional and requires an OS power management service. **About → View licenses** includes searchable notices for direct dependencies and bundled assets. The mobile store links there are for the original T3 Code service.
+In **Settings → Maintenance**, background activity controls how often G3 checks local providers. **Keep awake while agents work** is optional and requires an OS power management service. Under **Settings → About**, choose an update track (**Stable**, **Nightly**, or **Manual**) to check release manifests, verify SHA-256 digests and macOS Team-ID signatures, and apply atomic self-updates with automatic rollback if a new build fails to start. **About → View licenses** includes searchable notices for direct dependencies and bundled assets. The mobile store links there are for the original T3 Code service.
 
 Use the paperclip for file and folder paths. In a local thread, paste an image and click its thumbnail to open or annotate it. Codex receives supported local images directly. Other agents receive paths. The desktop stores pasted images under the app data directory. It does not upload folders.
 
@@ -131,7 +131,8 @@ Type `@` for files, projects, threads or models, `/` for actions and `$` for ski
 
 - Open **Settings → Environments** to add a server using a pairing link or SSH. SSH suggestions come from local configuration and unhidden entries in the local known-hosts file. Search by alias or hostname. Selecting a suggestion starts the connection. The SSH route uses your SSH identity. No separate application password is required.
 - To let a second G3 desktop see a machine, use **Settings → Sharing & access** on the machine you want to share. Create a link, choose its permissions and paste it into the other desktop. Keep pairing links private. To grant an agent access across machines, enable **Linked environments** under Labs on both hosts and choose the access level on the map. Use **Forget** to remove the link. This uses G3’s own protocol.
-- The Changes view can show a patch for an individual turn. It compares the worktree at the start and end of the run. Concurrent edits can appear in the patch. A conversation rewind does not restore the files.
+- The Changes view can show a patch for an individual turn. It compares the worktree at the start and end of the run. Concurrent edits can appear in the patch. Rewinding a prompt lets you choose **Rewind and restore files** (rolling back affected file edits and created/deleted files to the turn checkpoint in both Git and non-Git folders) or **Rewind messages only**.
+- Host terminals run inside detached PTY holder processes with bounded scrollback, so active shells survive `g3-server` restarts and desktop relaunches.
 - [Workflows](docs/workflows.md) explains how to run trusted TypeScript programs, inspect a run, pause for input and resume. Loading workflow modules can execute code on the host. Use a private directory with programs you trust.
 - The optional browser panel uses a separate browser process and a temporary profile. HTML replies run in an isolated offline page. Neither shares cookies with your everyday browser.
 

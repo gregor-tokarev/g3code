@@ -135,8 +135,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
             cmake clang pkg-config dpkg-dev rpm file patchelf libfontconfig-dev libfreetype-dev \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
-            libvulkan1 librsvg2-bin desktop-file-utils
+            libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
+            libvulkan1 libvulkan-dev libasound2-dev libclang-dev librsvg2-bin desktop-file-utils
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
