@@ -79,7 +79,28 @@ struct Layer {
 }
 
 impl Layer {
-    fn change_palette(&mut self, old: (Rgba, Rgba), new: (Rgba, Rgba)) {
+    fn clear(&mut self, window: &mut Window) {
+        if let Some(old) = self.image.take()
+            && Arc::strong_count(&old) == 1
+        {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn set_image(&mut self, image: Option<Arc<RenderImage>>, window: &mut Window) {
+        if let Some(old) = std::mem::replace(&mut self.image, image)
+            && Arc::strong_count(&old) == 1
+        {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn reset(&mut self, window: &mut Window) {
+        self.open = false;
+        self.clear(window);
+    }
+
+    fn change_palette(&mut self, old: (Rgba, Rgba), new: (Rgba, Rgba), window: &mut Window) {
         let Some(source) = &self.image else { return };
         let Some(bytes) = source.as_bytes(0) else {
             return;
@@ -96,7 +117,7 @@ impl Layer {
         let base = luminance(old.0);
         let range = luminance(old.1) - base;
         if range.abs() < 0.05 {
-            self.image = None;
+            self.clear(window);
             return;
         }
         let (bg, fg) = new;
@@ -109,8 +130,23 @@ impl Layer {
             let [b, g, r, _] = pixel.0.map(usize::from);
             pixel.0 = colors[(77 * r + 150 * g + 29 * b + 128) >> 8];
         }
-        self.image = Some(Arc::new(RenderImage::new([Frame::new(pixels)])));
+        self.set_image(Some(Arc::new(RenderImage::new([Frame::new(pixels)]))), window);
     }
+}
+
+#[cfg(target_os = "macos")]
+struct CachedBackdrop {
+    key: u64,
+    radius_bits: u32,
+    image: Arc<RenderImage>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum BlurTarget {
+    Layer(usize),
+    Drawer,
+    Picker { launcher: bool },
 }
 
 pub(super) struct Backdrop {
@@ -122,12 +158,19 @@ pub(super) struct Backdrop {
     picker: Layer,
     launcher_background: Layer,
     drawer: Layer,
+    #[cfg(target_os = "macos")]
+    cached: Option<CachedBackdrop>,
+    #[cfg(target_os = "macos")]
+    blur_tasks: [Option<Task<()>>; 5],
+    #[cfg(target_os = "macos")]
+    generation: u64,
 }
 
 // Modal backdrops only need opaque BGR samples. Precompute horizontal
 // spans once per capture and stream contiguous rows instead of fetching
 // individual pixels through the generic thumbnail conversion. Keep its
 // box boundaries and round each channel to the nearest integer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn downsample(pixels: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
     let (source_w, source_h) = pixels.dimensions();
     if source_w < width || source_h < height {
@@ -177,19 +220,88 @@ impl Backdrop {
             picker: Layer::default(),
             launcher_background: Layer::default(),
             drawer: Layer::default(),
+            #[cfg(target_os = "macos")]
+            cached: None,
+            #[cfg(target_os = "macos")]
+            blur_tasks: Default::default(),
+            #[cfg(target_os = "macos")]
+            generation: 0,
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn invalidate_cache(&mut self, window: &mut Window) {
+        self.generation = self.generation.wrapping_add(1);
+        for task in &mut self.blur_tasks {
+            *task = None;
+        }
+        if let Some(old) = self.cached.take()
+            && Arc::strong_count(&old.image) == 1
+        {
+            let _ = window.drop_image(old.image);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn store_cached(&mut self, key: u64, radius: f32, image: Arc<RenderImage>, window: &mut Window) {
+        if let Some(old) = self.cached.replace(CachedBackdrop {
+            key,
+            radius_bits: radius.to_bits(),
+            image,
+        }) && Arc::strong_count(&old.image) == 1
+        {
+            let _ = window.drop_image(old.image);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cached_image(&self, key: u64, radius: f32) -> Option<Arc<RenderImage>> {
+        self.cached
+            .as_ref()
+            .filter(|c| c.key == key && c.radius_bits == radius.to_bits())
+            .map(|c| c.image.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn capture_raw(window: &Window, scale: f32) -> Option<(image::RgbaImage, u32, u32)> {
+        let size = window.viewport_size();
+        let width = f32::from(size.width);
+        let height = f32::from(size.height);
+        if !(width >= 40. && height >= 40.)
+            || width * height * window.scale_factor().powi(2) > 12_000_000.
+        {
+            return None;
+        }
+        let pixels = window.render_to_image().ok()?;
+        let target_w = ((width / scale) as u32).max(1);
+        let target_h = ((height / scale) as u32).max(1);
+        Some((pixels, target_w, target_h))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn process_raw(pixels: &image::RgbaImage, target_w: u32, target_h: u32) -> image::RgbaImage {
+        let mut small = downsample(pixels, target_w, target_h);
+        for p in small.pixels_mut() {
+            // Atlas textures are BGRA on macOS.
+            p.0.swap(0, 2);
+            p[3] = 255;
+        }
+        small
+    }
+
+    #[cfg(target_os = "linux")]
     fn sample(&self, window: &Window, radius: f32) -> Option<Arc<RenderImage>> {
         let small = self.sample_window(window, if radius == 1. { 3. } else { 4. })?;
         Some(Self::defocus(&small, radius))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn defocus(pixels: &image::RgbaImage, radius: f32) -> Arc<RenderImage> {
         let frame = Frame::new(imageops::fast_blur(pixels, radius));
         Arc::new(RenderImage::new([frame]))
     }
 
+    #[cfg(target_os = "linux")]
     fn sample_window(&self, window: &Window, scale: f32) -> Option<image::RgbaImage> {
         let size = window.viewport_size();
         let width = f32::from(size.width);
@@ -199,10 +311,7 @@ impl Backdrop {
         {
             return None;
         }
-        #[cfg(target_os = "linux")]
         let pixels = self.surface.as_ref()?.pixels().ok()?;
-        #[cfg(target_os = "macos")]
-        let pixels = window.render_to_image().ok()?;
         // The blurred texture is cached only until dismissal. Downsampling
         // before filtering keeps its dimensions independent of Retina scale.
         // Three small box passes plus the resize give a little over four
@@ -210,16 +319,15 @@ impl Backdrop {
         let mut small = downsample(&pixels, (width / scale) as u32, (height / scale) as u32);
         for p in small.pixels_mut() {
             // Atlas textures are BGRA. X11 already uses this byte order.
-            #[cfg(target_os = "macos")]
-            p.0.swap(0, 2);
             p[3] = 255;
         }
         Some(small)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn update(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         main: bool,
         nested: bool,
         confirm: bool,
@@ -230,11 +338,11 @@ impl Backdrop {
         // itself in the backing.
         for (index, open) in [main, nested, confirm].into_iter().enumerate() {
             if !open {
-                self.layers[index].image = None;
+                self.layers[index].clear(window);
             } else if !self.layers[index].open {
                 // A dialog can replace a context menu within a single frame.
                 // The last presented frame still includes the dismissed menu.
-                self.layers[index].image = if index == 0 && self.drawer.open && !drawer {
+                let next = if index == 0 && self.drawer.open && !drawer {
                     self.drawer.image.take()
                 } else if index == 0 && self.launcher_background.image.is_some() {
                     self.launcher_background.image.take()
@@ -243,20 +351,20 @@ impl Backdrop {
                 } else {
                     self.sample(window, 1.)
                 };
+                self.layers[index].set_image(next, window);
             }
             self.layers[index].open = open;
         }
         // A drawer command may close the drawer and open a dialog in one
         // frame. Keep the workspace behind the drawer for that transition.
         if drawer != self.drawer.open {
-            self.drawer = Layer {
-                open: drawer,
-                image: if drawer {
-                    self.sample(window, 1.)
-                } else {
-                    None
-                },
+            let next = if drawer {
+                self.sample(window, 1.)
+            } else {
+                None
             };
+            self.drawer.open = drawer;
+            self.drawer.set_image(next, window);
         }
     }
 
@@ -340,29 +448,168 @@ impl Workspace {
         }
     }
 
-    pub(super) fn prepare_backdrop(&mut self, window: &Window) {
+    #[cfg(target_os = "macos")]
+    fn can_reuse_backdrop_cache(&self) -> bool {
+        self.panel.is_none()
+            && self.console.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && !self.has_floating_preview()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn backdrop_visual_key(&self, window: &Window) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let vp = window.viewport_size();
+        f32::from(vp.width).to_bits().hash(&mut h);
+        f32::from(vp.height).to_bits().hash(&mut h);
+        window.scale_factor().to_bits().hash(&mut h);
+        self.state.options.light.hash(&mut h);
+        self.bg().r.to_bits().hash(&mut h);
+        self.bg().g.to_bits().hash(&mut h);
+        self.bg().b.to_bits().hash(&mut h);
+        self.sidebar.hash(&mut h);
+        self.sidebar_width.to_bits().hash(&mut h);
+        self.sidebar_drawer.hash(&mut h);
+        self.selected.hash(&mut h);
+        self.messages.len().hash(&mut h);
+        if let Some(last) = self.messages.last() {
+            last.id.hash(&mut h);
+            last.text.len().hash(&mut h);
+        }
+        (f32::from(self.timeline.offset().y).round() as i32).hash(&mut h);
+        (f32::from(self.area_focus.row_scroll.offset().y).round() as i32).hash(&mut h);
+        self.panel.hash(&mut h);
+        self.panel_sheet(window).hash(&mut h);
+        self.console.is_some().hash(&mut h);
+        self.inbox.is_some().hash(&mut h);
+        self.workflows.is_some().hash(&mut h);
+        self.welcome.hash(&mut h);
+        (f32::from(self.composer_bounds.get().size.height).round() as i32).hash(&mut h);
+        self.composer_text_state.is_blank.hash(&mut h);
+        self.composer_text_state.height_tier.hash(&mut h);
+        if let Some(id) = self.selected
+            && let Some(draft) = self.drafts.get(&id)
+        {
+            draft.text.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn schedule_macos_blur(
+        &mut self,
+        target: BlurTarget,
+        cache_key: Option<u64>,
+        scale: f32,
+        radius: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pixels, target_w, target_h)) = Backdrop::capture_raw(window, scale) else {
+            return;
+        };
+        let generation = self.backdrop.generation;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (primary, launcher_bg) = cx
+                .background_executor()
+                .spawn(async move {
+                    let small = Backdrop::process_raw(&pixels, target_w, target_h);
+                    let primary = Backdrop::defocus(&small, radius);
+                    let launcher_bg = matches!(target, BlurTarget::Picker { launcher: true })
+                        .then(|| Backdrop::defocus(&small, 1.));
+                    (primary, launcher_bg)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.backdrop.generation != generation {
+                    if Arc::strong_count(&primary) == 1 {
+                        let _ = window.drop_image(primary);
+                    }
+                    if let Some(bg) = launcher_bg
+                        && Arc::strong_count(&bg) == 1
+                    {
+                        let _ = window.drop_image(bg);
+                    }
+                    return;
+                }
+                let still_open = match target {
+                    BlurTarget::Layer(index) => this.backdrop.layers[index].open,
+                    BlurTarget::Drawer => this.backdrop.drawer.open,
+                    BlurTarget::Picker { .. } => this.backdrop.picker.open,
+                };
+                if !still_open {
+                    if Arc::strong_count(&primary) == 1 {
+                        let _ = window.drop_image(primary);
+                    }
+                    if let Some(bg) = launcher_bg
+                        && Arc::strong_count(&bg) == 1
+                    {
+                        let _ = window.drop_image(bg);
+                    }
+                    return;
+                }
+                if let Some(key) = cache_key
+                    && matches!(target, BlurTarget::Layer(0) | BlurTarget::Drawer)
+                {
+                    this.backdrop
+                        .store_cached(key, radius, primary.clone(), window);
+                }
+                match target {
+                    BlurTarget::Layer(index) => {
+                        this.backdrop.layers[index].set_image(Some(primary), window);
+                    }
+                    BlurTarget::Drawer => {
+                        this.backdrop.drawer.set_image(Some(primary), window);
+                    }
+                    BlurTarget::Picker { .. } => {
+                        if let Some(bg) = launcher_bg {
+                            this.backdrop
+                                .launcher_background
+                                .set_image(Some(bg), window);
+                        }
+                        this.backdrop.picker.set_image(Some(primary), window);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        let slot_idx = match target {
+            BlurTarget::Layer(index) => index.min(2),
+            BlurTarget::Drawer => 3,
+            BlurTarget::Picker { .. } => 4,
+        };
+        self.backdrop.blur_tasks[slot_idx] = Some(task);
+    }
+
+    pub(super) fn prepare_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sheet = self.panel.is_some() && self.panel_sheet(window);
         if sheet != self.backdrop.panel_sheet {
             self.backdrop.panel_sheet = sheet;
             // A docked panel and a sheet have different contents behind
             // the dialog. Use the live tinted workspace until dismissal.
-            self.backdrop.layers[0].image = None;
+            self.backdrop.layers[0].clear(window);
             if self.completion.is_some() {
-                self.backdrop.picker.image = None;
+                self.backdrop.picker.clear(window);
             }
+            #[cfg(target_os = "macos")]
+            self.backdrop.invalidate_cache(window);
         }
         let palette = (self.bg(), self.base_fg());
         if let Some(old) = self.backdrop.palette.replace(palette)
             && old != palette
         {
             for layer in &mut self.backdrop.layers {
-                layer.change_palette(old, palette);
+                layer.change_palette(old, palette, window);
             }
-            self.backdrop.drawer.change_palette(old, palette);
-            self.backdrop.picker.change_palette(old, palette);
+            self.backdrop.drawer.change_palette(old, palette, window);
+            self.backdrop.picker.change_palette(old, palette, window);
             self.backdrop
                 .launcher_background
-                .change_palette(old, palette);
+                .change_palette(old, palette, window);
+            #[cfg(target_os = "macos")]
+            self.backdrop.invalidate_cache(window);
         }
         let modal_menu = matches!(
             self.menu,
@@ -393,24 +640,104 @@ impl Workspace {
         // Its picker image was taken before the card was drawn. Read the
         // visible card now instead of reusing that older image.
         if self.default_ref_warning().is_some() && self.floating_details(window) {
-            self.backdrop.picker = Layer::default();
+            self.backdrop.picker.reset(window);
         }
-        self.backdrop.update(
-            window,
-            self.settings.is_some()
-                || modal_menu
-                || self.removing_image.is_some()
-                || self.inbox.as_ref().is_some_and(|i| i.saving)
-                || self
-                    .workflows
-                    .as_ref()
-                    .is_some_and(|page| page.confirming()),
-            self.action_dialog_open()
-                || self.settings.is_some() && self.preferences.dialog_visible(),
-            self.action_confirmation_open(),
-            self.sidebar_drawer,
-            self.completion.is_some(),
-        );
+        let main = self.settings.is_some()
+            || modal_menu
+            || self.removing_image.is_some()
+            || self.inbox.as_ref().is_some_and(|i| i.saving)
+            || self
+                .workflows
+                .as_ref()
+                .is_some_and(|page| page.confirming());
+        let nested = self.action_dialog_open()
+            || self.settings.is_some() && self.preferences.dialog_visible();
+        let confirm = self.action_confirmation_open();
+        let drawer = self.sidebar_drawer;
+        let keep_completions = self.completion.is_some();
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = cx;
+            self.backdrop
+                .update(window, main, nested, confirm, drawer, keep_completions);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let base_key = self
+                .can_reuse_backdrop_cache()
+                .then(|| self.backdrop_visual_key(window));
+            if self
+                .backdrop
+                .cached
+                .as_ref()
+                .is_some_and(|c| Some(c.key) != base_key)
+            {
+                self.backdrop.invalidate_cache(window);
+            }
+            for (index, open) in [main, nested, confirm].into_iter().enumerate() {
+                if !open {
+                    self.backdrop.layers[index].clear(window);
+                } else if !self.backdrop.layers[index].open {
+                    let reused = if index == 0 && self.backdrop.drawer.open && !drawer {
+                        self.backdrop.drawer.image.take()
+                    } else if index == 0 && self.backdrop.launcher_background.image.is_some() {
+                        self.backdrop.launcher_background.image.take()
+                    } else if index == 0 && self.backdrop.picker.open && !keep_completions {
+                        self.backdrop.picker.image.clone()
+                    } else if index == 0
+                        && let Some(key) = base_key
+                    {
+                        self.backdrop.cached_image(key, 1.)
+                    } else {
+                        None
+                    };
+                    self.backdrop.layers[index].open = true;
+                    if let Some(image) = reused {
+                        self.backdrop.layers[index].set_image(Some(image), window);
+                    } else {
+                        self.backdrop.layers[index].clear(window);
+                        self.schedule_macos_blur(
+                            BlurTarget::Layer(index),
+                            (index == 0).then_some(base_key).flatten(),
+                            3.,
+                            1.,
+                            window,
+                            cx,
+                        );
+                    }
+                    continue;
+                }
+                self.backdrop.layers[index].open = open;
+            }
+            if drawer != self.backdrop.drawer.open {
+                self.backdrop.drawer.open = drawer;
+                if drawer {
+                    if let Some(key) = base_key
+                        && let Some(image) = self.backdrop.cached_image(key, 1.)
+                    {
+                        self.backdrop.drawer.set_image(Some(image), window);
+                    } else {
+                        self.backdrop.drawer.clear(window);
+                        self.schedule_macos_blur(
+                            BlurTarget::Drawer,
+                            base_key,
+                            3.,
+                            1.,
+                            window,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.backdrop.drawer.clear(window);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (main, nested, confirm, drawer, keep_completions, cx);
+        }
+
         // Keep the original window behind a popover until a replacement
         // dialog has had a chance to reuse it (for example Snooze → Custom).
         let settings_menu = self.settings.is_some() && self.preferences.glass_menu_open();
@@ -428,49 +755,69 @@ impl Workspace {
                     || self.model_preview.is_some()
                     || self.thread_search.history_open());
         if self.backdrop.picker.open != picker {
-            self.backdrop.launcher_background = Layer::default();
-            self.backdrop.picker = Layer {
-                open: picker,
-                image: if picker
-                    && (self.surface_menu_open()
-                        || matches!(self.menu, Some(Menu::Projects | Menu::FilterProjects)))
-                {
-                    // Device setup and Add project can replace a menu on the next frame.
-                    // Derive both blur strengths from the same clean workspace.
-                    self.backdrop.sample_window(window, 3.).map(|pixels| {
-                        self.backdrop.launcher_background.image =
-                            Some(Backdrop::defocus(&pixels, 1.));
-                        Backdrop::defocus(&pixels, 4.)
-                    })
-                } else if picker {
-                    self.backdrop.sample(
-                        window,
-                        if matches!(
-                            self.menu,
-                            Some(
-                                Menu::Models
-                                    | Menu::Permissions
-                                    | Menu::Projects
-                                    | Menu::FilterProjects
-                                    | Menu::Branches
-                                    | Menu::DraftWorkspace
-                                    | Menu::DraftHost
-                            )
-                        ) || self.floating_details(window)
-                            || self.completion.is_some()
-                            || self.skill_preview.is_some()
-                            || self.model_preview.is_some()
-                            || settings_menu
-                        {
-                            3.
-                        } else {
-                            1.
-                        },
+            self.backdrop.launcher_background.reset(window);
+            self.backdrop.picker.open = picker;
+            if !picker {
+                self.backdrop.picker.clear(window);
+            } else {
+                let launcher = self.surface_menu_open()
+                    || matches!(self.menu, Some(Menu::Projects | Menu::FilterProjects));
+                let radius = if launcher {
+                    4.
+                } else if matches!(
+                    self.menu,
+                    Some(
+                        Menu::Models
+                            | Menu::Permissions
+                            | Menu::Projects
+                            | Menu::FilterProjects
+                            | Menu::Branches
+                            | Menu::DraftWorkspace
+                            | Menu::DraftHost
                     )
+                ) || self.floating_details(window)
+                    || self.completion.is_some()
+                    || self.skill_preview.is_some()
+                    || self.model_preview.is_some()
+                    || settings_menu
+                {
+                    3.
                 } else {
-                    None
-                },
-            };
+                    1.
+                };
+                #[cfg(target_os = "linux")]
+                {
+                    let next_picker = if launcher {
+                        let sampled = self.backdrop.sample_window(window, 3.);
+                        sampled.map(|pixels| {
+                            self.backdrop
+                                .launcher_background
+                                .set_image(Some(Backdrop::defocus(&pixels, 1.)), window);
+                            Backdrop::defocus(&pixels, 4.)
+                        })
+                    } else {
+                        self.backdrop.sample(window, radius)
+                    };
+                    self.backdrop.picker.set_image(next_picker, window);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let scale = if launcher || radius == 1. { 3. } else { 4. };
+                    self.backdrop.picker.clear(window);
+                    self.schedule_macos_blur(
+                        BlurTarget::Picker { launcher },
+                        None,
+                        scale,
+                        radius,
+                        window,
+                        cx,
+                    );
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = radius;
+                }
+            }
         }
     }
 }

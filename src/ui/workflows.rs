@@ -479,7 +479,12 @@ impl Workspace {
         }
     }
 
-    pub(super) fn workflow_view(&self, page: &Page, w: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn workflow_view(
+        &self,
+        page: &Page,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut header = row()
             .flex_none()
             .h(px(52.))

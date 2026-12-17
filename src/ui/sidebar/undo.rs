@@ -212,6 +212,7 @@ impl Workspace {
                     self.composer.update(cx, |input, cx| {
                         input.set_value(self.draft_content(updated.draft.clone()), window, cx)
                     });
+                    self.sync_composer_text_state(cx);
                     self.completion = None;
                 }
             }

@@ -205,112 +205,137 @@ pub(in crate::ui) fn observe(
     });
     let mut last = None;
     let mut references = reference::References::default();
-    cx.observe_in(input, window, move |this, input, window, cx| {
-        let state = input.read(cx);
-        let text = state.value();
-        let selection = state.selected_range();
-        let owner = this.selected.and_then(|id| {
-            if this.composer == input {
-                Some(id)
-            } else if this.queue_input() == &input {
-                Some(this.queue_owner(id))
-            } else if let Some(Panel::Side(id)) = this.panel
-                && this
-                    .reply_context(id)
-                    .is_some_and(|(_, _, editor)| editor == &input)
-            {
-                Some(id)
-            } else {
-                None
+    let ws = cx.weak_entity();
+    window
+        .observe(input, cx, move |input, window, cx| {
+            let Some(ws_entity) = ws.upgrade() else {
+                return;
+            };
+            let (owner, text, selection, rich, needs_suggest, has_links, needs_format) = {
+                let state = input.read(cx);
+                let text = state.value();
+                let selection = state.selected_range();
+                let this = ws_entity.read(cx);
+                let owner = this.selected.and_then(|id| {
+                    if this.composer == input {
+                        Some(id)
+                    } else if this.queue_input() == &input {
+                        Some(this.queue_owner(id))
+                    } else if let Some(Panel::Side(id)) = this.panel
+                        && this
+                            .reply_context(id)
+                            .is_some_and(|(_, _, editor)| editor == &input)
+                    {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                });
+                let rich = this.pref_on("rich-text", true)
+                    && text.len() <= 16384
+                    && (text.contains(['*', '_', '~', '`'])
+                        || text.contains("- ")
+                        || text.contains("+ ")
+                        || text.contains(". ")
+                        || text.contains(") "));
+                if last.as_ref().is_some_and(|(id, t, s, r)| {
+                    id == &owner && t == &text && s == &selection && r == &rich
+                }) {
+                    return;
+                }
+                let needs_suggest = owner.filter(|&id| {
+                    (this.completing(id) || this.completion_dismissed.is_some_and(|t| t.0 == id))
+                        && last
+                            .as_ref()
+                            .is_some_and(|(_, t, s, _)| t == &text && s != &selection)
+                });
+                let has_links = text.contains("model:")
+                    || text.contains("](/")
+                    || text.contains("t3-context://v1/image/")
+                    || text.contains("t3-context://v1/thread/")
+                    || text.contains("t3-citation://v1/")
+                    || text.contains("[[terminal:");
+                let needs_format = has_links
+                    || rich
+                    || !state.decorations().is_empty()
+                    || references.active()
+                    || text.contains("](")
+                    || (!this.skills_for(owner).is_empty() && trigger::has_symbol(&text))
+                    || state
+                        .tokens()
+                        .iter()
+                        .any(|t| t.token().id().starts_with("md:"));
+                (
+                    owner,
+                    text,
+                    selection,
+                    rich,
+                    needs_suggest,
+                    has_links,
+                    needs_format,
+                )
+            };
+            if let Some(id) = needs_suggest {
+                ws_entity.update(cx, |this, cx| {
+                    this.suggest_for(id, false, cx);
+                    cx.notify();
+                });
             }
-        });
-        let rich = this.pref_on("rich-text", true)
-            && text.len() <= 16384
-            && (text.contains(['*', '_', '~', '`'])
-                || text.contains("- ")
-                || text.contains("+ ")
-                || text.contains(". ")
-                || text.contains(") "));
-        if last.as_ref().is_some_and(|(id, t, s, r)| {
-            id == &owner && t == &text && s == &selection && r == &rich
-        }) {
-            return;
-        }
-        if let Some(id) = owner
-            && (this.completing(id) || this.completion_dismissed.is_some_and(|t| t.0 == id))
-            && last
+            let previous = last.replace((owner, text.clone(), selection.clone(), rich));
+            if previous
                 .as_ref()
-                .is_some_and(|(_, t, s, _)| t == &text && s != &selection)
-        {
-            this.suggest_for(id, false, cx);
-            cx.notify();
-        }
-        let previous = last.replace((owner, text.clone(), selection.clone(), rich));
-        if previous
-            .as_ref()
-            .is_some_and(|(old, _, _, _)| old != &owner)
-        {
-            cx.default_global::<RedoSelections>()
-                .0
-                .remove(&input.entity_id());
-        }
-        let state = input.read(cx);
-        // Undo, redo and pasted clipboard text can restore serialized links
-        // without their inline rendering. Rebuild them from the current text.
-        let base = if text.contains("model:")
-            || text.contains("](/")
-            || text.contains("t3-context://v1/image/")
-            || text.contains("t3-context://v1/thread/")
-            || text.contains("t3-citation://v1/")
-            || text.contains("[[terminal:")
-        {
-            this.draft_content_for(
-                owner,
-                text.to_string(),
-                previous
-                    .as_ref()
-                    .filter(|(id, _, _, _)| id == &owner)
-                    .map(|(_, old, _, _)| (state, old.as_ref())),
-            )
-        } else if rich
-            || !state.decorations().is_empty()
-            || references.active()
-            || text.contains("](")
-            || (!this.skills_for(owner).is_empty() && trigger::has_symbol(&text))
-            || state
-                .tokens()
-                .iter()
-                .any(|t| t.token().id().starts_with("md:"))
-        {
-            plain(state)
-        } else {
-            return;
-        };
-        let base = match owner {
-            Some(owner) => references.update(this, owner, state, base, cx),
-            None => base,
-        };
-        let base = skill::tokens(base, this.skills_for(owner), false);
-        let (content, styles) = if rich {
-            let anchor = (!selection.is_empty() && !window.last_input_was_keyboard()).then(|| {
-                if state.is_selection_reversed() {
-                    selection.end
+                .is_some_and(|(old, _, _, _)| old != &owner)
+            {
+                cx.default_global::<RedoSelections>()
+                    .0
+                    .remove(&input.entity_id());
+            }
+            if !needs_format {
+                return;
+            }
+            let (content, styles) = ws_entity.update(cx, |this, cx| {
+                let state = input.read(cx);
+                // Undo, redo and pasted clipboard text can restore serialized links
+                // without their inline rendering. Rebuild them from the current text.
+                let base = if has_links {
+                    this.draft_content_for(
+                        owner,
+                        text.to_string(),
+                        previous
+                            .as_ref()
+                            .filter(|(id, _, _, _)| id == &owner)
+                            .map(|(_, old, _, _)| (state, old.as_ref())),
+                    )
                 } else {
-                    selection.start
+                    plain(state)
+                };
+                let base = match owner {
+                    Some(owner) => references.update(this, owner, state, base, cx),
+                    None => base,
+                };
+                let base = skill::tokens(base, this.skills_for(owner), false);
+                if rich {
+                    let anchor =
+                        (!selection.is_empty() && !window.last_input_was_keyboard()).then(|| {
+                            if state.is_selection_reversed() {
+                                selection.end
+                            } else {
+                                selection.start
+                            }
+                        });
+                    formatted(base, selection, anchor, cx)
+                } else {
+                    (base, Vec::new())
                 }
             });
-            formatted(base, selection, anchor, cx)
-        } else {
-            (base, Vec::new())
-        };
-        // GPUI declines annotation changes while the input method is composing.
-        input.update(cx, |s, cx| {
-            if s.set_tokens(content, cx).is_ok() {
-                s.set_decorations(styles, cx);
-            }
-        });
-    })
-    .detach();
+            // GPUI declines annotation changes while the input method is composing.
+            input.update(cx, |s, cx| {
+                if s.set_tokens(content, cx).is_ok() {
+                    s.set_decorations(styles, cx);
+                }
+            });
+        })
+        .detach();
 }
 
 // The upstream rich editor serializes emphasis with asterisks. Only rewrite
@@ -670,12 +695,19 @@ fn history<A>(
 }
 
 pub(in crate::ui) fn editor(field: &Entity<TextareaState>) -> Div {
+    editor_actions(field).child(fence_background(field))
+}
+
+pub(in crate::ui) fn fence_background(field: &Entity<TextareaState>) -> impl IntoElement {
+    fence::background(field)
+}
+
+pub(in crate::ui) fn editor_actions(field: &Entity<TextareaState>) -> Div {
     use kit::base::{
         actions::{SelectLeft, SelectRight},
         input::{MoveHome, MoveToStart, SelectToNextWordEnd, SelectToPreviousWordStart},
     };
     div()
-        .child(fence::background(field))
         .capture_action(list_home::<MoveHome>(field))
         .capture_action(list_home::<MoveToStart>(field))
         .capture_action(extend::<SelectLeft>(field, true, false))

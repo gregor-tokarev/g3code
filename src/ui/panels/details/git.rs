@@ -71,7 +71,18 @@ impl Workspace {
     // invalidates it, as does changing the comparison or whitespace setting.
     pub(in crate::ui::panels) fn update_git_preview(&mut self, new_status: bool) {
         if new_status {
-            self.panel_state.details.git = Default::default();
+            let git = &mut self.panel_state.details.git;
+            git.source = None;
+            git.pending = None;
+            git.summary = None;
+            if self
+                .panel_state
+                .details
+                .git_refresh
+                .is_none_or(|(_, pending)| pending.is_none())
+            {
+                self.panel_state.details.git_refresh = Some((std::time::Instant::now(), None));
+            }
         }
         let Some(thread) = self.current() else { return };
         if self.status.branch.is_empty()
@@ -101,11 +112,11 @@ impl Workspace {
             ignore_space,
             untracked: self.status.changes.iter().any(|c| c.status == "??"),
         };
-        self.panel_state.details.git = GitPreview {
-            source: Some((base, ignore_space)),
-            pending: self.client.send(Request::Workspace(thread.id, action)).ok(),
-            summary: None,
-        };
+        let pending = self.client.send(Request::Workspace(thread.id, action)).ok();
+        let git = &mut self.panel_state.details.git;
+        git.source = Some((base, ignore_space));
+        git.pending = pending;
+        git.summary = None;
         if self.status.github.is_some()
             && self.project_sources.root.is_none()
             && self.offer_github()

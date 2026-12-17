@@ -7,6 +7,225 @@ pub(in crate::ui) enum CompactComposer {
     Preview(Id),
 }
 
+struct ComposerTextareaProps {
+    workspace: WeakEntity<Workspace>,
+    field: Entity<TextareaState>,
+    owner: Id,
+    root: Option<PathBuf>,
+    images: HashMap<Id, PathBuf>,
+    editing_quote: Option<std::ops::Range<usize>>,
+    hovered_skill: Option<usize>,
+    size: f32,
+}
+
+impl ComposerTextareaProps {
+    fn same(&self, other: &Self) -> bool {
+        self.field.entity_id() == other.field.entity_id()
+            && self.owner == other.owner
+            && self.root == other.root
+            && self.images == other.images
+            && self.editing_quote == other.editing_quote
+            && self.hovered_skill == other.hovered_skill
+            && self.size.to_bits() == other.size.to_bits()
+    }
+}
+
+/// Dedicated GPUI view boundary around the composer `Textarea` and fence
+/// background canvas so keystrokes in `TextareaState` only invalidate this
+/// small view instead of re-rendering the entire `Workspace`.
+struct ComposerTextareaView {
+    token: Entity<u64>,
+    props: std::rc::Rc<std::cell::RefCell<ComposerTextareaProps>>,
+}
+
+struct ComposerTextareaSlot {
+    token: Entity<u64>,
+    props: std::rc::Rc<std::cell::RefCell<ComposerTextareaProps>>,
+    view: Entity<ComposerTextareaView>,
+}
+
+impl Render for ComposerTextareaView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = *self.token.read(cx);
+        let p = self.props.borrow();
+        let weak = p.workspace.clone();
+        let context = p.workspace.clone();
+        let composer = p.field.downgrade();
+        let owner = p.owner;
+        let root = p.root.clone();
+        let images = p.images.clone();
+        let editing_quote = p.editing_quote.clone();
+        let hovered_skill = p.hovered_skill;
+        let size = p.size;
+        let hover_ws = p.workspace.clone();
+        let click_ws = p.workspace.clone();
+        let paste_ws = p.workspace.clone();
+        let (code_only, has_fence, height_tier) = {
+            let state = p.field.read(cx);
+            let value = state.value();
+            let empty = value.is_empty();
+            let code_only = !empty && composer::rich::solo(state).is_some();
+            let has_fence = !empty
+                && state
+                    .tokens()
+                    .iter()
+                    .any(|t| t.token().id().as_ref() == "md:fence");
+            let height_tier = if value.lines().nth(8).is_some()
+                || (!empty && state.content_height_f64() > f64::from(size * 1.625 * 8.))
+            {
+                2
+            } else if value.lines().nth(2).is_some() {
+                1
+            } else {
+                0
+            };
+            (code_only, has_fence, height_tier)
+        };
+        let textarea = Workspace::chat_textarea_for(&p.field, p.workspace.clone(), true, cx)
+            .appearance(false)
+            .bordered(false)
+            .aria_label("Message")
+            .token(move |token, _, cx| {
+                if let Some(chip) = composer::reference::chip(token, root.as_deref(), cx) {
+                    return chip;
+                }
+                if let Some(chip) = Workspace::thread_token(token, &context, cx) {
+                    return chip;
+                }
+                if let Some(chip) = Workspace::image_token(token, &images, cx) {
+                    return chip;
+                }
+                if let Some(chip) = Workspace::quote_token(token, editing_quote.as_ref(), cx) {
+                    return chip;
+                }
+                if token.token().id().starts_with("terminal:") {
+                    return Workspace::terminal_chip(
+                        token.token().label().clone(),
+                        token.is_selected(),
+                        cx,
+                    )
+                    .h(token.line_height())
+                    .max_w(token.available_width());
+                }
+                if token.token().id().starts_with("md:") {
+                    return composer::rich::span(token, composer.clone(), cx);
+                }
+                if token.token().id().starts_with("skill:") {
+                    return composer::skill::chip(token, hovered_skill, cx);
+                }
+                if token.token().id().starts_with("review:") {
+                    return Workspace::review_chip(
+                        token.token().label().clone(),
+                        token.is_selected(),
+                        cx,
+                    )
+                    .h(token.line_height())
+                    .max_w(token.available_width());
+                }
+                row()
+                    .h(token.line_height())
+                    .max_w(token.available_width())
+                    .cursor_pointer()
+                    .gap(px(3.))
+                    .when(token.is_selected(), |s| s.bg(rgba(0x346bf14a)))
+                    .child(
+                        icon("message-square-dashed")
+                            .size(px(14.))
+                            .text_color(rgb(0x999999)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(if Theme::global(cx).is_dark() {
+                                0x00bbba
+                            } else {
+                                0x007979
+                            }))
+                            .child(token.token().label().clone()),
+                    )
+            })
+            .on_token_hover(move |event, _, cx| {
+                let _ = hover_ws.update(cx, |this, cx| this.hover_skill(owner, event, cx));
+            })
+            .on_token_click(
+                move |token: &kit::component::input::InlineTokenClickEvent, window, cx| {
+                    let _ = click_ws.update(cx, |this, cx| {
+                        if this.open_reference(owner, token, window, cx)
+                            || this.open_image_token(owner, token.token().id(), window, cx)
+                            || this.open_quote_token(owner, token, window, cx)
+                        {
+                            return;
+                        }
+                        if let Some(name) = token.token().id().strip_prefix("skill:") {
+                            this.skill_preview = Some((owner, name.to_owned(), token.bounds()));
+                            cx.notify();
+                        } else if let Some(data) = TerminalExcerpt::parse(token.token().text()) {
+                            this.show_terminal_excerpt(data, token.bounds(), cx);
+                        } else if let Some((_, note)) = api::reviews(token.token().text()).next() {
+                            this.review_preview = Some((note, token.bounds()));
+                            cx.notify();
+                        } else if let Ok(id) = token.token().id().parse::<Id>() {
+                            this.show_side_chat(id, window, cx);
+                        } else {
+                            composer::rich::edit(this.queue_input(), token, window, cx);
+                        }
+                    });
+                },
+            )
+            .on_paste(move |item, window, cx| {
+                if !Workspace::paste_files(&paste_ws, owner, item, window, cx) {
+                    let weak = weak.clone();
+                    window.on_next_frame(move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this
+                                .selected
+                                .is_some_and(|id| this.queue_owner(id) == owner)
+                            {
+                                this.queue_input().update(cx, |editor, cx| {
+                                    if editor.focus_handle(cx).is_focused(window)
+                                        && editor.cursor() == editor.value().len()
+                                    {
+                                        editor.set_scroll_y_f64(-editor.content_height_f64(), cx);
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    return false;
+                }
+                true
+            })
+            .text_size(px(size))
+            .line_height(px(size * 1.625))
+            .when(code_only, |s| {
+                s.font_family(if cfg!(target_os = "linux") {
+                    "Liberation Mono"
+                } else {
+                    "monospace"
+                })
+                .text_size(px(size * 0.93))
+                .line_height(px(size * 1.3))
+                .px(px(13.))
+                .pt(px(10.))
+            })
+            // The growing editor includes bottom padding that the
+            // composer already supplies around the toolbar.
+            .map(|s| match height_tier {
+                2 => s.mt(px(-4.)).mb(px(-7.)),
+                1 => s.mb(px(-5.)),
+                _ => s,
+            })
+            .w_full();
+        div()
+            .w_full()
+            .when(has_fence, |s| {
+                s.child(composer::rich::fence_background(&p.field))
+            })
+            .child(textarea)
+    }
+}
+
 impl Workspace {
     fn has_live_work(&self, thread: &api::Thread) -> bool {
         thread.running
@@ -47,13 +266,21 @@ impl Workspace {
         attachments: bool,
         cx: &Context<Self>,
     ) -> Textarea {
+        Self::chat_textarea_for(field, cx.weak_entity(), attachments, cx)
+    }
+
+    fn chat_textarea_for(
+        field: &Entity<TextareaState>,
+        workspace: WeakEntity<Workspace>,
+        attachments: bool,
+        cx: &App,
+    ) -> Textarea {
         let input = Textarea::new(field);
         if !cfg!(target_os = "linux") {
             return input;
         }
         let previous = field.read(cx).selected_range();
         let field = field.downgrade();
-        let workspace = cx.weak_entity();
         input.context_menu(move |empty, window, cx| {
             let Some(field) = field.upgrade() else {
                 return empty;
@@ -261,14 +488,23 @@ impl Workspace {
         thread: &api::Thread,
         fresh: bool,
         width: f32,
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
         let phone = window.viewport_size().width < px(640.);
         let selection = self.composer_selection();
         let editing = self.queue.editing(thread.id).is_some();
         let owner = self.queue_owner(thread.id);
-        let value = self.queue_input().read(cx).value();
+        let size = self
+            .preference("prompt-size", "14")
+            .parse::<f32>()
+            .unwrap_or(14.)
+            .clamp(10., 28.);
+        let summary = if editing {
+            ComposerTextSummary::from_state(self.queue_input().read(cx), size)
+        } else {
+            self.composer_text_state.clone()
+        };
         let files = self
             .attachments
             .get(&owner)
@@ -277,7 +513,7 @@ impl Workspace {
         let visible = self.visible_attachments(owner, files, cx);
         let files = visible.as_ref();
         let root = (!self.client.remote).then(|| thread.cwd.clone());
-        let empty = value.trim().is_empty() && files.is_empty();
+        let empty = summary.is_blank && files.is_empty();
         let stop = !editing && empty && self.has_live_work(thread);
         let send_size = px(if phone && !stop { 36. } else { 32. });
         let provider_ready = self.has_composer_model(thread, selection);
@@ -300,11 +536,6 @@ impl Workspace {
         if !self.completing(thread.id) && self.stash_drawer.open == Some(thread.id) {
             host = host.child(self.stashed_prompts(thread.id, window, cx));
         }
-        let size = self
-            .preference("prompt-size", "14")
-            .parse::<f32>()
-            .unwrap_or(14.)
-            .clamp(10., 28.);
         let prompt_font = self.preference("prompt-font", "");
         // Tab can move focus out of the editor without leaving the composer.
         // The selectors are shared with the collapsed toolbar. Keep the
@@ -318,6 +549,11 @@ impl Workspace {
             || (expanded
                 && (self.area_focus.rest_model.is_focused(window)
                     || self.area_focus.rest_permission.is_focused(window)));
+        let editor_focused = if editing {
+            self.queue_input().read(cx).focus_handle(cx).is_focused(window)
+        } else {
+            self.composer_focus.is_focused(window)
+        };
         // Opening a popup transfers focus to it. Keep the trigger in place
         // until the popup closes, including when the editor was expanded.
         let inactive = match self.menu {
@@ -331,14 +567,7 @@ impl Workspace {
             {
                 !expanded
             }
-            _ => {
-                !toolbar_focused
-                    && !self
-                        .queue_input()
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
-            }
+            _ => !toolbar_focused && !editor_focused,
         };
         let editing_quote = self.citations.edited_token_span(owner);
         // Blurring the editor while wide leaves it expanded on a subsequent
@@ -355,7 +584,7 @@ impl Workspace {
             && !fresh
             && editing_quote.is_none()
             && !self.questions.contains_key(&thread.id)
-            && !value.contains('\n')
+            && !summary.has_newline
             && self.completion.is_none()
             && files.iter().all(|p| self.image_attachment(p))
             // A folded prompt truncates when the window gets narrower.
@@ -403,13 +632,47 @@ impl Workspace {
         if !resting {
             surface = surface.children(self.attachment_row(owner, files, phone, cx));
         }
-        let weak = cx.weak_entity();
-        let composer = self.queue_input().downgrade();
         let hovered_skill = self.hovered_skill(owner);
-        let context = cx.weak_entity();
         let images = self.image_paths(files);
-        let code_only = composer::rich::solo(self.queue_input().read(cx)).is_some();
-        let input = composer::rich::editor(self.queue_input())
+        let textarea_props = ComposerTextareaProps {
+            workspace: cx.weak_entity(),
+            field: self.queue_input().clone(),
+            owner,
+            root,
+            images,
+            editing_quote,
+            hovered_skill,
+            size,
+        };
+        let mut pending_props = Some(textarea_props);
+        let slot = window.use_keyed_state("composer-textarea-slot", cx, |_, cx| {
+            let token = cx.new(|_| 0u64);
+            let props = std::rc::Rc::new(std::cell::RefCell::new(pending_props.take().unwrap()));
+            let view_token = token.clone();
+            let view_props = props.clone();
+            let view = cx.new(move |_| ComposerTextareaView {
+                token: view_token,
+                props: view_props,
+            });
+            ComposerTextareaSlot { token, props, view }
+        });
+        if let Some(next_props) = pending_props {
+            let token = {
+                let slot_ref = slot.read(cx);
+                let changed = !slot_ref.props.borrow().same(&next_props);
+                if changed {
+                    *slot_ref.props.borrow_mut() = next_props;
+                    Some(slot_ref.token.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(token) = token {
+                token.update(cx, |rev, _| *rev = rev.wrapping_add(1));
+            }
+        }
+        let textarea_view = slot.read(cx).view.clone();
+        let input = composer::rich::editor_actions(self.queue_input())
             .relative()
             .min_h(px((size * 3.25).ceil() + 12.))
             // A single line does not fill the editor's minimum height. Keep
@@ -430,7 +693,7 @@ impl Workspace {
                 s.font_family(prompt_font.to_owned())
             })
             .when(
-                value.is_empty() && files.is_empty() && offer.is_none(),
+                summary.is_empty && files.is_empty() && offer.is_none(),
                 |s| {
                     s.child(
                         div()
@@ -443,161 +706,7 @@ impl Workspace {
                     )
                 },
             )
-            .child(
-                Self::chat_textarea(self.queue_input(), true, cx)
-                    .appearance(false)
-                    .bordered(false)
-                    .aria_label("Message")
-                    .token(move |token, _, cx| {
-                        if let Some(chip) = composer::reference::chip(token, root.as_deref(), cx) {
-                            return chip;
-                        }
-                        if let Some(chip) = Self::thread_token(token, &context, cx) {
-                            return chip;
-                        }
-                        if let Some(chip) = Self::image_token(token, &images, cx) {
-                            return chip;
-                        }
-                        if let Some(chip) = Self::quote_token(token, editing_quote.as_ref(), cx) {
-                            return chip;
-                        }
-                        if token.token().id().starts_with("terminal:") {
-                            return Self::terminal_chip(
-                                token.token().label().clone(),
-                                token.is_selected(),
-                                cx,
-                            )
-                            .h(token.line_height())
-                            .max_w(token.available_width());
-                        }
-                        if token.token().id().starts_with("md:") {
-                            return composer::rich::span(token, composer.clone(), cx);
-                        }
-                        if token.token().id().starts_with("skill:") {
-                            return composer::skill::chip(token, hovered_skill, cx);
-                        }
-                        if token.token().id().starts_with("review:") {
-                            return Self::review_chip(
-                                token.token().label().clone(),
-                                token.is_selected(),
-                                cx,
-                            )
-                            .h(token.line_height())
-                            .max_w(token.available_width());
-                        }
-                        row()
-                            .h(token.line_height())
-                            .max_w(token.available_width())
-                            .cursor_pointer()
-                            .gap(px(3.))
-                            .when(token.is_selected(), |s| s.bg(rgba(0x346bf14a)))
-                            .child(
-                                icon("message-square-dashed")
-                                    .size(px(14.))
-                                    .text_color(rgb(0x999999)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(rgb(if Theme::global(cx).is_dark() {
-                                        0x00bbba
-                                    } else {
-                                        0x007979
-                                    }))
-                                    .child(token.token().label().clone()),
-                            )
-                    })
-                    .on_token_hover(
-                        cx.listener(move |this, event, _, cx| this.hover_skill(owner, event, cx)),
-                    )
-                    .on_token_click(cx.listener(
-                        move |this,
-                              token: &kit::component::input::InlineTokenClickEvent,
-                              window,
-                              cx| {
-                            if this.open_reference(owner, token, window, cx)
-                                || this.open_image_token(owner, token.token().id(), window, cx)
-                                || this.open_quote_token(owner, token, window, cx)
-                            {
-                                return;
-                            }
-                            if let Some(name) = token.token().id().strip_prefix("skill:") {
-                                this.skill_preview = Some((owner, name.to_owned(), token.bounds()));
-                                cx.notify();
-                            } else if let Some(data) = TerminalExcerpt::parse(token.token().text())
-                            {
-                                this.show_terminal_excerpt(data, token.bounds(), cx);
-                            } else if let Some((_, note)) =
-                                api::reviews(token.token().text()).next()
-                            {
-                                this.review_preview = Some((note, token.bounds()));
-                                cx.notify();
-                            } else if let Ok(id) = token.token().id().parse::<Id>() {
-                                this.show_side_chat(id, window, cx);
-                            } else {
-                                composer::rich::edit(this.queue_input(), token, window, cx);
-                            }
-                        },
-                    ))
-                    .on_paste(move |item, window, cx| {
-                        if !Self::paste_files(&weak, owner, item, window, cx) {
-                            // Pasting into a newly grown editor can move the caret below
-                            // the old viewport. Use the new layout after the default paste.
-                            let weak = weak.clone();
-                            window.on_next_frame(move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    if this
-                                        .selected
-                                        .is_some_and(|id| this.queue_owner(id) == owner)
-                                    {
-                                        this.queue_input().update(cx, |editor, cx| {
-                                            if editor.focus_handle(cx).is_focused(window)
-                                                && editor.cursor() == editor.value().len()
-                                            {
-                                                editor.set_scroll_y_f64(
-                                                    -editor.content_height_f64(),
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-                            });
-                            return false;
-                        }
-                        true
-                    })
-                    .text_size(px(size))
-                    .line_height(px(size * 1.625))
-                    .when(code_only, |s| {
-                        s.font_family(if cfg!(target_os = "linux") {
-                            "Liberation Mono"
-                        } else {
-                            "monospace"
-                        })
-                        .text_size(px(size * 0.93))
-                        .line_height(px(size * 1.3))
-                        .px(px(13.))
-                        .pt(px(10.))
-                    })
-                    // The growing editor includes bottom padding that the
-                    // composer already supplies around the toolbar.
-                    .map(|s| {
-                        if value.lines().nth(8).is_some()
-                            || (!value.is_empty()
-                                && self.queue_input().read(cx).content_height_f64()
-                                    > f64::from(size * 1.625 * 8.))
-                        {
-                            s.mt(px(-4.)).mb(px(-7.))
-                        } else if value.lines().nth(2).is_some() {
-                            s.mb(px(-5.))
-                        } else {
-                            s
-                        }
-                    })
-                    .w_full(),
-            )
+            .child(textarea_view)
             .when_some(offer, |s, offer| s.child(self.prediction_hint(offer, cx)));
         let narrow = width < 340.;
         let compact_settings = !show_model && (234.0..264.).contains(&width);
@@ -831,6 +940,7 @@ impl Workspace {
             );
         }
         if resting {
+            let value = self.queue_input().read(cx).value();
             let text = if !value.trim().is_empty() {
                 value.to_string()
             } else if !show_model {
@@ -847,7 +957,12 @@ impl Workspace {
                 .resting_prompt(thread.id, &text, value.trim().is_empty(), files, cx)
                 .id("compact-composer-preview")
                 .when(self.panel.is_some() && self.panel_sheet(window), |s| {
-                    s.track_focus(&self.queue_input().read(cx).focus_handle(cx))
+                    let handle = if editing {
+                        self.queue_input().read(cx).focus_handle(cx)
+                    } else {
+                        self.composer_focus.clone()
+                    };
+                    s.track_focus(&handle)
                 });
             let action = if empty
                 && !self.has_live_work(thread)
@@ -1065,13 +1180,12 @@ impl Workspace {
                     }));
             return action_hint(button, "Resume thread").into_any_element();
         }
-        let text = self.composer.read(cx).value();
         let no_files = self.attachments.get(&thread.id).is_none_or(Vec::is_empty)
-            && api::side_links(&text).next().is_none()
-            && api::reviews(&text).next().is_none();
-        let command = no_files
+            && !self.composer_text_state.has_inline_refs;
+        let command = (no_files && self.composer_text_state.starts_slash)
             .then(|| {
-                ProviderCommand::for_driver(self.driver_for(&self.selection.provider), &text, &[])
+                let text = self.composer_text_state.slash_text.as_deref().unwrap_or("");
+                ProviderCommand::for_driver(self.driver_for(&self.selection.provider), text, &[])
             })
             .flatten();
         let can_steer = thread.running

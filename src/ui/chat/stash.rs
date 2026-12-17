@@ -140,6 +140,9 @@ impl Workspace {
                 input.set_selected_range(end..end, cx);
                 input.focus(window, cx);
             });
+            if input == self.composer {
+                self.sync_composer_text_state(cx);
+            }
             self.draft_generation += 1;
             cx.notify();
             return;
@@ -163,6 +166,9 @@ impl Workspace {
                     input.set_selected_range(end..end, cx);
                     input.focus(window, cx);
                 });
+                if input == self.composer {
+                    self.sync_composer_text_state(cx);
+                }
                 self.completion = None;
                 self.draft_generation += 1;
                 self.drafts.insert(

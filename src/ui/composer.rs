@@ -122,6 +122,7 @@ impl Workspace {
             input.set_selected_range(end..end, cx);
             input.focus(window, cx);
         });
+        self.sync_composer_text_state(cx);
         self.completion = None;
         self.edited_draft(cx);
         self.save_draft();
@@ -511,6 +512,9 @@ impl Workspace {
             let _ = s.set_tokens(self.draft_content_for(Some(list.owner), text, None), cx);
             s.focus(window, cx);
         });
+        if editor == self.composer {
+            self.sync_composer_text_state(cx);
+        }
         if let Choice::Command(action) = choice
             && !matches!(action, Act::Insert(_))
         {

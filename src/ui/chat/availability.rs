@@ -66,10 +66,7 @@ impl Workspace {
                     && matches!(p.driver_name(), "Codex" | "OpenCode")
                     && (Self::setup_needed(p)
                         || (!p.models.contains(&selection.model)
-                            && !self
-                                .catalog(p)
-                                .iter()
-                                .any(|model| model.slug == selection.model)))
+                            && !self.has_catalog_model(p, &selection.model)))
             })
     }
 

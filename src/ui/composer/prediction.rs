@@ -3,7 +3,7 @@ use super::*;
 impl Workspace {
     // Re-read every guard on both pointer and keyboard activation. A late hint
     // click must not update a different thread or overwrite a new draft.
-    pub(in crate::ui) fn offered_prompt(&self, cx: &App) -> Option<&PromptSuggestion> {
+    pub(in crate::ui) fn offered_prompt(&self, _cx: &App) -> Option<&PromptSuggestion> {
         let thread = self.current()?;
         let id = thread.id;
         if !self.state.options.suggest_next_prompt(thread.project)
@@ -17,7 +17,7 @@ impl Workspace {
             || self.rewinding.values().any(|t| *t == id)
             || self.submissions.values().any(|(t, ..)| *t == id)
             || self.attachments.get(&id).is_some_and(|a| !a.is_empty())
-            || !self.composer.read(cx).value().is_empty()
+            || !self.composer_text_state.is_empty
             || !self.provider_enabled(&self.selection.provider)
             || !self
                 .state

@@ -145,6 +145,7 @@ pub(super) struct DiffPanelState {
     pairs: HashMap<DiffLinePosition, DiffLinePosition>,
     changes: Vec<DiffLineRange>,
     syntax: Vec<DiffSpanHighlight>,
+    syntax_theme: String,
     words: words::Changes,
     tabs: tabs::Tabs,
     single_column_files: Rc<HashMap<SharedString, DiffFile>>,
@@ -234,8 +235,16 @@ impl DiffPanelState {
         }
     }
 
-    pub(super) fn refresh_syntax(&mut self, cx: &App) {
+    pub(super) fn refresh_syntax(&mut self, cx: &mut App) {
         self.syntax.clear();
+        let theme_name = Theme::global(cx).highlight_theme.name.clone();
+        if self.syntax_theme != theme_name {
+            self.syntax_theme = theme_name;
+            if let Some(diff) = self.state.as_ref() {
+                let highlighter = syntax::diff_highlighter(cx);
+                diff.update(cx, |d, cx| d.set_syntax_highlighter(highlighter, cx));
+            }
+        }
         let Some(diff) = self.state.as_ref().filter(|_| !self.markers.is_empty()) else {
             return;
         };
@@ -265,7 +274,7 @@ impl DiffPanelState {
                 continue;
             }
             let path = Path::new(pos.path().as_str());
-            let mut tokens = syntax::supplement(path, line, cx);
+            let mut tokens = syntax::diff_supplement(path, line, cx);
             if matches!(
                 path.extension().and_then(|ext| ext.to_str()),
                 Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts")
@@ -848,6 +857,21 @@ impl Workspace {
                 state.widths = gutter::Widths::new(&files, &state.pairs);
                 state.context = Some(context);
             }
+            let files: Vec<_> = files
+                .into_iter()
+                .map(|file| {
+                    if file.language().as_str() == "text"
+                        && let Some(lang) =
+                            source::lang_token_for_path(Path::new(file.path().as_str()))
+                    {
+                        file.with_language(lang)
+                    } else {
+                        file
+                    }
+                })
+                .collect();
+            let highlighter = syntax::diff_highlighter(cx);
+            state.syntax_theme = Theme::global(cx).highlight_theme.name.clone();
             let diff = cx.new(|cx| {
                 let folded: Vec<_> = files
                     .iter()
@@ -856,6 +880,7 @@ impl Workspace {
                     .cloned()
                     .collect();
                 let mut d = DiffState::new(files, cx)
+                    .with_syntax_highlighter(highlighter)
                     .with_context_lines(state.context.is_none().then_some(3))
                     .with_min_collapsed_lines(1)
                     .with_expansion_lines(20)

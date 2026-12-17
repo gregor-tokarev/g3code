@@ -156,6 +156,12 @@ impl Workspace {
             mini.drag = None;
         }
     }
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn has_floating_preview(&self) -> bool {
+        self.panel_state.browser.floating.is_some()
+            && self.panel != Some(Panel::Browser)
+            && self.panel_state.owner.as_ref().map(|v| v.0) == self.selected
+    }
     pub(in crate::ui) fn floating_preview(
         &self,
         window: &Window,

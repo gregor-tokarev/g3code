@@ -19,7 +19,7 @@ license = "MIT"
 
 [dependencies]
 g3-server = { path = "server" }
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "syntect"] }
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 anyhow.workspace = true
 chrono.workspace = true
 serde.workspace = true
@@ -42,8 +42,6 @@ markdown = "1"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 neo_frizbee = { version = "0.13.3", features = ["match_end_col"] }
-syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
-two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 open = "5"
 percent-encoding = "2"
 vt100 = "0.16"

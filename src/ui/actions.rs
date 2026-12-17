@@ -1412,6 +1412,83 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Read-only fast-path check for unmodified character typing in the focused
+    /// main composer so `intercept_keystrokes` does not call `Entity::update`
+    /// (`note_update`) on `Workspace` for every typed character.
+    pub(in crate::ui) fn can_skip_key_intercept(
+        &self,
+        e: &KeystrokeEvent,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let k = &e.keystroke;
+        let mods = &k.modifiers;
+        if mods.platform || mods.control || mods.alt || mods.function {
+            return false;
+        }
+        let key = k.key.as_str();
+        let plain_char = k.key_char.is_some()
+            && !matches!(
+                key,
+                "enter" | "escape" | "tab" | "up" | "down" | "left" | "right" | "backspace"
+            );
+        let non_empty_backspace = key == "backspace"
+            && !self.composer_text_state.is_empty
+            && self
+                .selected
+                .is_some_and(|id| !self.replies.contains_key(&id));
+        if !(plain_char || non_empty_backspace) {
+            return false;
+        }
+        if !self.composer_focus.is_focused(window) {
+            return false;
+        }
+        if self.client.chooser
+            || self.welcome
+            || self.menu.is_some()
+            || self.settings.is_some()
+            || self.inbox.is_some()
+            || self.workflows.is_some()
+            || self.recording.is_some()
+            || self.renaming.is_some()
+            || self.completion.is_some()
+            || self.removing_image.is_some()
+            || self.review_preview.is_some()
+            || self.skill_preview.is_some()
+            || self.model_preview.is_some()
+            || self.html_expanded.is_some()
+            || self.media.is_some()
+            || self.quit_key.is_some()
+            || self.closing.is_some()
+            || self.edit_menu.is_some()
+            || self.branch_copy.is_some()
+            || self.pull_preview.is_some()
+            || self.pr_checkout.is_some()
+            || self.push_review.is_some()
+            || self.stash_drawer.held.is_some()
+            || self.stash_drawer.open.is_some()
+            || self.thread_undo.claimed
+            || self.recall != 0
+            || self.resources.popup_open()
+            || self.github_prompt.visible()
+            || self.preferences.dialog_visible()
+            || self.settings_action_open()
+            || self.default_ref_warning().is_some()
+            || self.selected.is_some_and(|id| {
+                self.questions.contains_key(&id) || self.queue.editing(id).is_some()
+            })
+        {
+            return false;
+        }
+        if self.state.options.shortcut_rules.is_empty()
+            && self.state.options.keybindings.is_empty()
+        {
+            return true;
+        }
+        self.bound_command(&shortcuts::chord(k), window, cx)
+            .is_none()
+    }
+
     pub(super) fn key(&mut self, e: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         self.github_prompt.activity();

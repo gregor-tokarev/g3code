@@ -64,6 +64,19 @@ impl Selection {
         self.marked.is_empty()
     }
 
+    pub(in crate::ui) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.marked.len().hash(&mut h);
+        self.anchor.hash(&mut h);
+        self.pointer_row.hash(&mut h);
+        self.pointer_focus.hash(&mut h);
+        self.keyboard_row.hash(&mut h);
+        self.menu_row.hash(&mut h);
+        self.targets.len().hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn contains(&self, id: Id) -> bool {
         self.marked.contains_key(&id)
     }

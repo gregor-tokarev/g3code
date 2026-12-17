@@ -185,7 +185,21 @@ impl Workspace {
         )
     }
 
-    pub(super) fn general(&self, cx: &Context<Self>) -> Vec<Div> {
+    pub(super) fn general_sections_deferred(&self, viewport_height: f32) -> bool {
+        viewport_height < 760.
+            && self.preferences.scroll.offset().y > px(-20.)
+            && self.preferences.target.is_none()
+            && self.preferences.selected_labels.is_none()
+            && self.preferences.picker.is_none()
+            && self
+                .preferences
+                .nav_focus
+                .as_ref()
+                .is_none_or(|f| f == &self.focus)
+            && !self.preferences.stacked
+    }
+
+    pub(super) fn general(&self, viewport_height: f32, cx: &Context<Self>) -> Vec<Div> {
         let opt = &self.state.options;
         let notifications = self.preference(
             "notifications",
@@ -201,14 +215,12 @@ impl Workspace {
             .filter(|(name, _)| self.nav_enabled(name))
             .count();
         let order = self.project_order();
-        let quit = self.quit_shortcut_mode();
-        let time = self.preference("time-format", "System default");
-        let language = locale::name(self.preference("language", "en"));
         let nav_label = self
             .localized("{1} of {2} on")
             .replace("{1}", &active.to_string())
             .replace("{2}", &nav.len().to_string());
-        vec![
+        let deferred = self.general_sections_deferred(viewport_height);
+        let mut sections = vec![
             self.preference_section("Notifications",vec![
                 self.settings_row("Thread notifications", "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
                     self.choice("notifications",notifications,&["Off","Notifications only","Sound only","Notifications with sound"],224.,cx)),
@@ -222,20 +234,33 @@ impl Workspace {
                     self.choice("project-order",order,&["Last user message","Created at","Manual"],176.,cx), self.reset_general("project-order",order!="Last user message","project order",cx)),
                 self.general_switch("working","Working section","Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar in Labs has no Working section.",true,cx),
             ], &["navigation","project-grouping","project-order","working"],cx),
-            self.preference_section("Confirmations",vec![
-                self.general_switch("confirm-unpin","Unpin confirmation","Ask before unpinning a thread from the pinned section.",false,cx),
-                self.general_switch("confirm-archive","Archive confirmation","Require a second click on the inline archive action before a thread is archived.",false,cx),
-                self.general_switch("confirm-delete","Delete confirmation","Ask before deleting a thread and its chat history.",true,cx),
-                self.general_switch("confirm-terminal","Terminal close confirmation","Ask before closing terminals and stopping their running processes.",true,cx),
-                self.settings_row_with_reset("Quit shortcut","Hold mode also quits on two quick presses.",self.choice("quit-shortcut",quit,&["Direct","Hold","Double press"],160.,cx),self.reset_general("quit-shortcut",quit!=DEFAULT_QUIT_SHORTCUT,"quit shortcut behavior",cx)),
-            ], &["confirm-unpin","confirm-archive","confirm-delete","confirm-terminal","quit-shortcut"],cx),
-            self.preference_section("Display",vec![
-                self.settings_row_with_reset("Language","System default follows your browser or OS language.",
-                    self.choice("language",language,&locale::names().collect::<Vec<_>>(),160.,cx),
-                    self.reset_general("language",language!="English","language",cx)),
-                self.settings_row_with_reset("Time format","System default follows your browser or OS clock preference.",self.choice("time-format",time,&["System default","12-hour","24-hour"],160.,cx),self.reset_general("time-format",time!="System default","time format",cx))
-            ], &["language","time-format"],cx)
-        ]
+        ];
+        if deferred && viewport_height < 640. {
+            sections.push(div().flex_none().w_full().h(px(410.)));
+            sections.push(div().flex_none().w_full().h(px(185.)));
+            return sections;
+        }
+        let quit = self.quit_shortcut_mode();
+        sections.push(self.preference_section("Confirmations",vec![
+            self.general_switch("confirm-unpin","Unpin confirmation","Ask before unpinning a thread from the pinned section.",false,cx),
+            self.general_switch("confirm-archive","Archive confirmation","Require a second click on the inline archive action before a thread is archived.",false,cx),
+            self.general_switch("confirm-delete","Delete confirmation","Ask before deleting a thread and its chat history.",true,cx),
+            self.general_switch("confirm-terminal","Terminal close confirmation","Ask before closing terminals and stopping their running processes.",true,cx),
+            self.settings_row_with_reset("Quit shortcut","Hold mode also quits on two quick presses.",self.choice("quit-shortcut",quit,&["Direct","Hold","Double press"],160.,cx),self.reset_general("quit-shortcut",quit!=DEFAULT_QUIT_SHORTCUT,"quit shortcut behavior",cx)),
+        ], &["confirm-unpin","confirm-archive","confirm-delete","confirm-terminal","quit-shortcut"],cx));
+        if deferred {
+            sections.push(div().flex_none().w_full().h(px(185.)));
+            return sections;
+        }
+        let time = self.preference("time-format", "System default");
+        let language = locale::name(self.preference("language", "en"));
+        sections.push(self.preference_section("Display",vec![
+            self.settings_row_with_reset("Language","System default follows your browser or OS language.",
+                self.choice("language",language,&locale::names().collect::<Vec<_>>(),160.,cx),
+                self.reset_general("language",language!="English","language",cx)),
+            self.settings_row_with_reset("Time format","System default follows your browser or OS clock preference.",self.choice("time-format",time,&["System default","12-hour","24-hour"],160.,cx),self.reset_general("time-format",time!="System default","time format",cx))
+        ], &["language","time-format"],cx));
+        sections
     }
 
     pub(in crate::ui) fn send_requires_modifier(&self, window: &Window, cx: &App) -> bool {

@@ -7,9 +7,18 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
+
+static WAKE: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+fn has_cleanup_policy(e: &Engine) -> bool {
+    e.state.options.preferences.iter().any(|(key, value)| {
+        key.starts_with("cleanup-") && (value == "true" || value.parse::<u32>().is_ok())
+    })
+}
 
 pub(super) fn configure(
     engine: &mut Engine,
@@ -64,30 +73,50 @@ pub(super) fn configure(
     engine.db.options(&options)?;
     engine.state.options = options;
     engine.emit(Event::Snapshot(engine.state.clone()));
+    WAKE.send_modify(|n| *n = n.wrapping_add(1));
     Ok(())
 }
 
 pub(super) fn watch(engine: Weak<Mutex<Engine>>, resources: crate::resources::Sampler) {
     tokio::spawn(async move {
+        let mut delay = {
+            let Some(inner) = engine.upgrade() else { return };
+            let e = inner.lock().unwrap();
+            if has_cleanup_policy(&e) {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(60)
+            }
+        };
+        let mut rx = WAKE.subscribe();
         loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            let Some(inner) = engine.upgrade() else { break };
-            let records = {
-                let e = inner.lock().unwrap();
-                if !e.scheduling
-                    || !e.state.options.preferences.iter().any(|(key, value)| {
-                        key.starts_with("cleanup-")
-                            && (value == "true" || value.parse::<u32>().is_ok())
-                    })
-                {
-                    continue;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                res = rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
                 }
-                e.db.worktrees()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| r.policy(&e).is_some())
-                    .collect::<Vec<_>>()
+            }
+            let Some(inner) = engine.upgrade() else { break };
+            let (records, next_delay) = {
+                let e = inner.lock().unwrap();
+                if !has_cleanup_policy(&e) {
+                    (Vec::new(), Duration::from_secs(60))
+                } else if !e.scheduling {
+                    (Vec::new(), Duration::from_secs(20))
+                } else {
+                    let records = e
+                        .db
+                        .worktrees()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| r.policy(&e).is_some())
+                        .collect::<Vec<_>>();
+                    (records, Duration::from_secs(20))
+                }
             };
+            delay = next_delay;
             if !records.is_empty()
                 && let Ok(report) = tokio::task::spawn_blocking(move || {
                     let mut removed = 0;

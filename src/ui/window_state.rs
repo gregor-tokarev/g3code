@@ -94,13 +94,7 @@ impl Placement {
             .and_then(|path| fs::read(path).ok())
             .and_then(|data| serde_json::from_slice::<Frame>(&data).ok())
             .and_then(|saved| saved.visible(cx))
-            .unwrap_or_else(|| {
-                let mut size = size(px(1100.), px(780.));
-                if let Some(display) = cx.primary_display() {
-                    size = size.min(&display.visible_bounds().size);
-                }
-                WindowBounds::centered(None, size, cx)
-            });
+            .unwrap_or_else(|| WindowBounds::centered(None, size(px(1100.), px(780.)), cx));
         Self { bounds, path }
     }
 

@@ -20,6 +20,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 portable-pty = "0.9"
 ignore = "0.4"
+notify = "9"
 fff-query-parser = "=0.11.0"
 globset = "0.4"
 markdown = "1"

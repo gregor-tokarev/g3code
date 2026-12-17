@@ -9,7 +9,7 @@ pub(in crate::ui::settings) struct Maintenance {
     show_cleanup: bool,
     last_check: Option<Instant>,
     power_check: Option<Instant>,
-    power: std::sync::Arc<std::sync::Mutex<Power>>,
+    power: std::sync::Arc<std::sync::Mutex<Option<(Instant, Power)>>>,
     inhibitor: Option<oneshot::Sender<()>>,
 }
 
@@ -112,40 +112,61 @@ impl Workspace {
             return;
         }
         let active = window.is_visible() && window.is_window_active();
-        let seconds = self.power_seconds(if active { 1 } else { 2 });
-        let maintenance = &mut self.preferences.maintenance;
-        if maintenance
-            .power_check
-            .is_none_or(|at| at.elapsed().as_secs() >= seconds)
-        {
-            maintenance.power_check = Some(Instant::now());
-            let state = maintenance.power.clone();
-            tokio::spawn(async move {
-                let power = read_power().await;
-                if let Ok(mut slot) = state.lock() {
-                    *slot = power;
-                }
-            });
-        }
-        let power = maintenance.power.lock().map(|p| *p).unwrap_or_default();
-        let seconds = self.power_seconds(0);
-        if seconds == 0
+        let interval = self.power_seconds(0);
+        if interval == 0
             || (!active && self.preference("background-activity", "Balanced") != "Performance")
-            || (power.locked && self.power_pause(0))
-            || (power.low && (self.power_pause(1) || self.power_pause(2)))
-            || (power.battery && self.power_pause(3))
         {
             return;
         }
-        let last = self
+        let elapsed = self
             .preferences
             .maintenance
             .last_check
-            .get_or_insert_with(Instant::now);
-        if last.elapsed().as_secs() >= seconds
-            && !self.state.providers.iter().any(|p| p.health.checking)
-        {
-            *last = Instant::now();
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_secs();
+        if self.state.providers.iter().any(|p| p.health.checking) {
+            return;
+        }
+        let check_lock = self.power_pause(0);
+        let check_low = self.power_pause(1) || self.power_pause(2);
+        let check_battery = self.power_pause(3);
+        if check_lock || check_low || check_battery {
+            // Only probe host power when a provider refresh is actually due (or imminent).
+            if elapsed < interval.saturating_sub(2) {
+                return;
+            }
+            let monitor_seconds = self.power_seconds(if active { 1 } else { 2 });
+            let maintenance = &mut self.preferences.maintenance;
+            let current = maintenance.power.lock().ok().and_then(|p| *p);
+            let fresh = current.is_some_and(|(at, _)| at.elapsed().as_secs() < monitor_seconds);
+            if !fresh
+                && maintenance
+                    .power_check
+                    .is_none_or(|at| at.elapsed().as_secs() >= monitor_seconds)
+            {
+                maintenance.power_check = Some(Instant::now());
+                let state = maintenance.power.clone();
+                tokio::spawn(async move {
+                    let power = read_power().await;
+                    if let Ok(mut slot) = state.lock() {
+                        *slot = Some((Instant::now(), power));
+                    }
+                });
+            }
+            let Some((_, power)) = current.filter(|(at, _)| at.elapsed().as_secs() < monitor_seconds)
+            else {
+                return;
+            };
+            if (power.locked && check_lock)
+                || (power.low && check_low)
+                || (power.battery && check_battery)
+            {
+                return;
+            }
+        }
+        if elapsed >= interval {
+            self.preferences.maintenance.last_check = Some(Instant::now());
             self.request(Request::RefreshProviders);
         }
     }

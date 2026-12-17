@@ -2,25 +2,64 @@ use crate::protocol::*;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+};
+
+fn take_setting<T: DeserializeOwned>(
+    settings: &mut HashMap<String, String>,
+    key: &str,
+) -> Result<Option<T>> {
+    settings
+        .remove(key)
+        .map(|raw| serde_json::from_str(&raw).context("Reading workspace data"))
+        .transpose()
+}
+
+// Fast-path check for whether `root` sits inside a Git work tree without
+// spawning a synchronous `git` subprocess on startup. Only fall back to
+// `scratch::workspace_root` (which handles GIT_CEILING_DIRECTORIES, bare
+// repos and worktree `.git` files) when an ancestor actually has a `.git`.
+fn fast_scratch_workspace_root(root: &Path) -> Option<PathBuf> {
+    if root
+        .ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+    {
+        super::scratch::workspace_root(root)
+    } else {
+        Some(root.join("scratch"))
+    }
+}
 
 pub struct Store(Connection);
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
         let db = Connection::open(root.join("workspace.sqlite3"))?;
-        db.execute_batch("PRAGMA journal_mode=WAL;
-            PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS managed_worktrees(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS timeline ON messages(thread);
-            CREATE TABLE IF NOT EXISTS turn_diffs(
-                turn TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-                patch TEXT NOT NULL, ignore_space TEXT
-            );
-            CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA mmap_size=67108864;
+             PRAGMA temp_store=MEMORY;",
+        )?;
+        let version: i64 = db.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if version < 1 {
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS managed_worktrees(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS timeline ON messages(thread);
+                 CREATE TABLE IF NOT EXISTS turn_diffs(
+                     turn TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                     patch TEXT NOT NULL, ignore_space TEXT
+                 );
+                 CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 PRAGMA user_version=1;",
+            )?;
+        }
         Ok(Self(db))
     }
 
@@ -36,20 +75,39 @@ impl Store {
     }
 
     pub fn load(&self, root: &Path) -> Result<Snapshot> {
+        let mut settings = HashMap::<String, String>::with_capacity(5);
+        {
+            let mut stmt = self.0.prepare(
+                "SELECT id, data FROM settings WHERE id IN ('global','stash','text-generators','quota-sources','agents')",
+            )?;
+            for row in stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (id, data) = row?;
+                settings.insert(id, data);
+            }
+        }
+        let quota_sources = take_setting::<Vec<crate::quota::Config>>(&mut settings, "quota-sources")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|q| q.public)
+            .collect();
+        let generators = take_setting(&mut settings, "text-generators")?.unwrap_or_default();
+        let options = take_setting(&mut settings, "global")?.unwrap_or_else(|| Options {
+            // Settings can be edited before setup finishes.
+            ignore_whitespace: true,
+            ..Default::default()
+        });
+        let stash = take_setting(&mut settings, "stash")?.unwrap_or_default();
+        let custom_agents = take_setting(&mut settings, "agents")?.unwrap_or_default();
+        let providers = crate::provider::discover(custom_agents, self)?;
         let mut state = Snapshot {
             live_turn_diff: true,
             pull_actions: true,
             suggestions: Default::default(),
             links: vec![],
-            quota_sources: self
-                .quota_sources()?
-                .into_iter()
-                .map(|q| q.public)
-                .collect(),
-            generators: self
-                .list("SELECT data FROM settings WHERE id='text-generators'", [])?
-                .pop()
-                .unwrap_or_default(),
+            quota_sources,
+            generators,
             client_scopes: None,
             exhausted_until: Default::default(),
             machine: String::new(),
@@ -61,25 +119,15 @@ impl Store {
                 .unwrap_or_default(),
             server_arch: std::env::consts::ARCH.into(),
             server_version: env!("CARGO_PKG_VERSION").into(),
-            scratch_workspace_root: super::scratch::workspace_root(root),
+            scratch_workspace_root: fast_scratch_workspace_root(root),
             projects: self.list("SELECT data FROM projects ORDER BY rowid", [])?,
             threads: self.list(
                 "SELECT data FROM threads ORDER BY json_extract(data,'$.updated') DESC, rowid DESC",
                 [],
             )?,
-            options: self
-                .list("SELECT data FROM settings WHERE id='global'", [])?
-                .pop()
-                .unwrap_or_else(|| Options {
-                    // Settings can be edited before setup finishes.
-                    ignore_whitespace: true,
-                    ..Default::default()
-                }),
-            providers: self.providers()?,
-            stash: self
-                .list("SELECT data FROM settings WHERE id='stash'", [])?
-                .pop()
-                .unwrap_or_default(),
+            options,
+            providers,
+            stash,
         };
         for t in &mut state.threads {
             if !t.unsent && t.latest_user_at.is_none() {

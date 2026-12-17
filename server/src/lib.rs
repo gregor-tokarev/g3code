@@ -51,6 +51,31 @@ pub fn data_dir() -> Result<PathBuf> {
         .join(".g3code"))
 }
 
+#[cfg(unix)]
+fn short_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into buf.
+    let rc = unsafe { nix::libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    let short = name.split('.').next().unwrap_or(name).trim();
+    (!short.is_empty()).then(|| short.to_owned())
+}
+
+#[cfg(not(unix))]
+fn short_hostname() -> Option<String> {
+    std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[derive(Clone)]
 pub struct Server {
     resources: resources::Sampler,
@@ -66,6 +91,7 @@ struct Engine {
     peers: transport::pairing::peers::Outgoing,
     scheduling: bool,
     next_wake: Option<i64>,
+    loop_wake: Arc<tokio::sync::Notify>,
     root: PathBuf,
     db: store::Store,
     state: Snapshot,
@@ -104,11 +130,12 @@ impl Server {
         let mut state = db.load(&root)?;
         delegation::recover(&mut state, &db)?;
         let (repository_probes, probes) = mpsc::unbounded_channel();
+        let managed_projects = root.join("projects");
         for project in &mut state.projects {
             let _ = repository_probes.send((project.id, project.path.clone()));
             project.file_defaults = workspace::project_defaults(&project.path);
             if project.badge.is_none()
-                && project.path.starts_with(root.join("projects"))
+                && project.path.starts_with(&managed_projects)
                 && project.path.join("assets/icon.svg").is_file()
             {
                 project.badge = Some(workspace::project_badge(&project.name));
@@ -116,18 +143,12 @@ impl Server {
         }
         state.machine = std::env::var("HOSTNAME")
             .ok()
-            .or_else(|| {
-                std::process::Command::new("hostname")
-                    .arg("-s")
-                    .output()
-                    .ok()
-                    .filter(|out| out.status.success())
-                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            })
+            .or_else(short_hostname)
             .unwrap_or_else(|| "Local".into());
-        let (events, _) = broadcast::channel(1024);
-        let (output, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(128);
+        let (output, _) = broadcast::channel(128);
         let (updates, mut signals) = mpsc::channel(256);
+        let loop_wake = Arc::new(tokio::sync::Notify::new());
         let resources = resources::Sampler::new(root.clone());
         let inner = Arc::new(Mutex::new(Engine {
             gateway: gateway::Registry::load(&root),
@@ -136,6 +157,7 @@ impl Server {
             peers: Default::default(),
             scheduling: false,
             next_wake: state.threads.iter().filter_map(|thread| thread.wake).min(),
+            loop_wake: loop_wake.clone(),
             root,
             db,
             state,
@@ -153,46 +175,88 @@ impl Server {
             updates,
             repository_probes,
         }));
-        repositories::start(&inner, probes);
         let weak = Arc::downgrade(&inner);
         let mut terminal_events = events.subscribe();
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
-            let mut activity = tokio::time::interval(std::time::Duration::from_millis(800));
-            activity.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut next_maintenance =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut next_activity: Option<tokio::time::Instant> = None;
             loop {
-                tokio::select! {
-                    Some((id,update))=signals.recv()=>{
-                        let Some(inner)=weak.upgrade() else {break;};
-                        let mut engine=inner.lock().unwrap();
-                        if let Err(e)=engine.update(&inner,id,update){engine.emit(Event::Error(format!("{e:#}")));}
+                let sleep_until = {
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let engine = inner.lock().unwrap();
+                    let has_terminals = engine
+                        .state
+                        .threads
+                        .iter()
+                        .any(|t| !engine.terminals.list(t.id).is_empty());
+                    let now_instant = tokio::time::Instant::now();
+                    let mut deadline = next_maintenance;
+                    if has_terminals {
+                        let activity_at = *next_activity.get_or_insert_with(|| {
+                            now_instant + std::time::Duration::from_millis(800)
+                        });
+                        deadline = deadline.min(activity_at);
+                    } else {
+                        next_activity = None;
                     }
-                    r=terminal_events.recv()=>match r{
-                        Ok(Event::Closed(t,id))=>{
-                            let Some(inner)=weak.upgrade() else {break;};
-                            let mut engine=inner.lock().unwrap();
-                            engine.terminals.close(t,id);
+                    if engine.scheduling
+                        && let Some(wake_ts) = engine.next_wake
+                    {
+                        let secs = wake_ts.saturating_sub(now()).max(0) as u64;
+                        deadline = deadline.min(now_instant + std::time::Duration::from_secs(secs));
+                    }
+                    deadline
+                };
+                tokio::select! {
+                    Some((id, update)) = signals.recv() => {
+                        let Some(inner) = weak.upgrade() else { break; };
+                        let mut engine = inner.lock().unwrap();
+                        if let Err(e) = engine.update(&inner, id, update) {
+                            engine.emit(Event::Error(format!("{e:#}")));
                         }
-                        Err(broadcast::error::RecvError::Closed)=>break,
-                        _=>{}
+                    }
+                    r = terminal_events.recv() => match r {
+                        Ok(Event::Closed(t, id)) => {
+                            let Some(inner) = weak.upgrade() else { break; };
+                            let mut engine = inner.lock().unwrap();
+                            engine.terminals.close(t, id);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        _ => {}
                     },
-                    _=activity.tick()=>{
-                        let Some(inner)=weak.upgrade() else {break;};
-                        let mut engine=inner.lock().unwrap();
-                        let Engine{terminals,events,..}=&mut *engine;
-                        terminals.update_activity(events);
-                        if engine.scheduling && engine.next_wake.is_some_and(|deadline| deadline <= now()) {
+                    _ = loop_wake.notified() => {}
+                    _ = tokio::time::sleep_until(sleep_until) => {
+                        let Some(inner) = weak.upgrade() else { break; };
+                        let mut engine = inner.lock().unwrap();
+                        let now_instant = tokio::time::Instant::now();
+                        if next_activity.is_some_and(|at| now_instant >= at) {
+                            next_activity = None;
+                            let Engine { terminals, events, .. } = &mut *engine;
+                            terminals.update_activity(events);
+                        }
+                        if engine.scheduling
+                            && engine.next_wake.is_some_and(|deadline| deadline <= now())
+                        {
                             engine.wake_snoozed();
                         }
-                    }
-                    _=timer.tick()=>{
-                        let Some(inner)=weak.upgrade() else {break;};
-                        let mut e=inner.lock().unwrap();
-                        if !e.scheduling{continue;}
-                        if let Err(err)=e.check_recovery(){e.emit(Event::Error(err.to_string()));}
-                        if let Err(err)=e.settle_inactive(){e.emit(Event::Error(err.to_string()));}
-                        if let Err(err)=e.run_due(){e.emit(Event::Error(err.to_string()));}
-                        e.compact_idle();
+                        if now_instant >= next_maintenance {
+                            next_maintenance = now_instant + std::time::Duration::from_secs(15);
+                            if engine.scheduling {
+                                if let Err(err) = engine.check_recovery() {
+                                    engine.emit(Event::Error(err.to_string()));
+                                }
+                                if let Err(err) = engine.settle_inactive() {
+                                    engine.emit(Event::Error(err.to_string()));
+                                }
+                                if let Err(err) = engine.run_due() {
+                                    engine.emit(Event::Error(err.to_string()));
+                                }
+                                engine.compact_idle();
+                            }
+                        }
                     }
                 }
             }
@@ -201,7 +265,15 @@ impl Server {
         auto_pull::watch(Arc::downgrade(&inner));
         worktree_cleanup::watch(Arc::downgrade(&inner), resources.clone());
         workflows::watch(Arc::downgrade(&inner));
-        Self::probe_sign_in(&inner, false);
+        let deferred = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let Some(inner) = deferred.upgrade() else {
+                return;
+            };
+            repositories::start(&inner, probes);
+            Self::probe_sign_in(&inner, false);
+        });
         Ok(Self {
             resources,
             inner,
@@ -209,6 +281,7 @@ impl Server {
             output,
         })
     }
+
     fn probe_sign_in(inner: &Arc<Mutex<Engine>>, refresh: bool) {
         quota::refresh(inner);
         let (installed, releases) = {
@@ -220,24 +293,33 @@ impl Server {
                     .get("provider-checks")
                     .is_none_or(|v| v != "false");
             let mut installed = Vec::new();
+            let mut changed = false;
             let Engine { state, db, .. } = &mut *e;
             for entry in &mut state.providers {
                 if matches!(entry.driver_name(), "Claude" | "Codex")
                     && let Ok(runtime) = provider::Runtime::load(db, entry)
                 {
+                    let prev_installed = entry.installed;
+                    let prev_checked = entry.health.checked_at;
                     entry.installed = which::which(&runtime.executable).is_ok();
                     if !entry.installed {
                         entry.ready = false;
                         entry.health = Default::default();
                         entry.health.checked_at = now();
+                        if prev_installed || prev_checked == 0 {
+                            changed = true;
+                        }
                         continue;
+                    }
+                    if !prev_installed {
+                        changed = true;
                     }
                     entry.health.checking = true;
                     entry.health.generation = Id::new_v4();
                     installed.push((entry.clone(), runtime));
                 }
             }
-            if refresh {
+            if refresh || changed {
                 e.emit(Event::Snapshot(e.state.clone()));
             }
             (installed, releases)
@@ -265,7 +347,26 @@ impl Server {
         }
     }
     pub fn enable_scheduling(&self) {
-        self.inner.lock().unwrap().scheduling = true;
+        let mut engine = self.inner.lock().unwrap();
+        engine.scheduling = true;
+        engine.loop_wake.notify_one();
+    }
+    /// Direct synchronous snapshot plus optional thread history for
+    /// zero-round-trip initial hydration in an embedded desktop window.
+    pub fn initial_snapshot_and_history(
+        &self,
+        target_thread: Option<Id>,
+    ) -> (Snapshot, Option<(Id, Vec<Message>)>) {
+        let engine = self.inner.lock().unwrap();
+        let snapshot = engine.state.clone();
+        let history = target_thread
+            .filter(|id| engine.state.threads.iter().any(|t| t.id == *id && !t.unsent))
+            .and_then(|id| engine.history_sync(id).ok().map(|messages| (id, messages)));
+        (snapshot, history)
+    }
+    /// Direct synchronous history read for an embedded desktop window.
+    pub fn history_sync(&self, id: Id) -> Result<Vec<Message>> {
+        self.inner.lock().unwrap().history_sync(id)
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
@@ -751,6 +852,7 @@ impl Engine {
     fn publish(&mut self, mut thread: Thread, message: Option<Message>) {
         if let Some(wake) = thread.wake {
             self.next_wake = Some(self.next_wake.map_or(wake, |previous| previous.min(wake)));
+            self.loop_wake.notify_one();
         }
         if thread.running || thread.sessions.is_empty() || thread.section == Section::Archived {
             self.cancel_suggestion(thread.id);
@@ -910,6 +1012,18 @@ impl Engine {
         Ok(())
     }
 
+    fn history_sync(&self, id: Id) -> Result<Vec<Message>> {
+        self.thread(id)?;
+        let mut history = self.db.history(id)?;
+        for ((thread, _), m) in &self.partial {
+            if *thread == id
+                && let Some(row) = history.iter_mut().find(|r| r.id == m.id)
+            {
+                *row = m.clone();
+            }
+        }
+        Ok(history)
+    }
     fn handle(&mut self, req: Request) -> Result<Event> {
         match req {
             Request::Workflow(action) => return self.workflow(action),
@@ -1178,15 +1292,7 @@ impl Engine {
             }
             Request::Edit(id, action) => self.edit(id, action)?,
             Request::History(id) => {
-                self.thread(id)?;
-                let mut history = self.db.history(id)?;
-                for ((thread, _), m) in &self.partial {
-                    if *thread == id
-                        && let Some(row) = history.iter_mut().find(|r| r.id == m.id)
-                    {
-                        *row = m.clone();
-                    }
-                }
+                let history = self.history_sync(id)?;
                 if let Some(q) = self.runs.get(&id).and_then(|r| r.pending.clone()) {
                     self.emit(Event::Question(q));
                 }
@@ -1355,11 +1461,12 @@ impl Engine {
                     t.cwd = self.scratch_folder(t.id, &t.draft)?;
                     self.save(t, None)?;
                 }
+                let opening = matches!(action, TerminalAction::Open { .. });
                 let current = self.thread(thread)?;
                 let cwd = current.cwd.clone();
                 let project = current
                     .project
-                    .filter(|_| matches!(action, TerminalAction::Open { .. }))
+                    .filter(|_| opening)
                     .and_then(|id| self.state.projects.iter().find(|p| p.id == id))
                     .map(|p| p.path.as_path());
                 self.terminals.handle(
@@ -1369,6 +1476,9 @@ impl Engine {
                     action,
                     (self.events.clone(), self.output.clone()),
                 )?;
+                if opening {
+                    self.loop_wake.notify_one();
+                }
             }
             Request::Task(id, action) => {
                 self.change_schedule(id, action)?;

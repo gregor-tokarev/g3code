@@ -450,6 +450,9 @@ impl Workspace {
         files: &'a [PathBuf],
         cx: &App,
     ) -> std::borrow::Cow<'a, [PathBuf]> {
+        if files.is_empty() {
+            return files.into();
+        }
         let Some((_, _, input)) = self.reply_context(id) else {
             return files.into();
         };

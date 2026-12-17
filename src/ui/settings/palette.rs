@@ -1,13 +1,28 @@
 use super::*;
+use std::{cell::RefCell, ops::Bound};
 
 // sRGB equivalents of the built-in colors from upstream packages/shared/src/themePalettes.ts.
 // The default theme comes from the platform shell; custom colors use these same roles.
 pub(in crate::ui) const THEMES: &[&str] =
     &["T3 Code", "T3 Chat", "Grove", "Ocean", "Ember", "Iris"];
 
+#[inline]
 fn mode_key(light: bool) -> &'static str {
     if light { "theme-light" } else { "theme-dark" }
 }
+
+#[derive(Clone, Copy)]
+struct OklabEntry {
+    valid: bool,
+    key: [u32; 7],
+    rgb: [f32; 3],
+}
+
+const EMPTY_OKLAB: OklabEntry = OklabEntry {
+    valid: false,
+    key: [0; 7],
+    rgb: [0.; 3],
+};
 
 // CSS color-mix(in oklab, ...). Oklab's final transform is linear, so
 // interpolating the cube roots of LMS directly cancels that matrix pair.
@@ -15,6 +30,40 @@ pub(super) fn mix_oklab(color: Rgba, target: Rgba, ratio: f32) -> Rgba {
     if ratio == 1. {
         return target;
     }
+    if ratio == 0. {
+        return color;
+    }
+    let key = [
+        color.r.to_bits(),
+        color.g.to_bits(),
+        color.b.to_bits(),
+        target.r.to_bits(),
+        target.g.to_bits(),
+        target.b.to_bits(),
+        ratio.to_bits(),
+    ];
+    let mut hash = 0u64;
+    for &word in &key {
+        hash = (hash ^ u64::from(word)).wrapping_mul(0x517cc1b727220a95);
+    }
+    let slot = ((hash ^ (hash >> 32)) as usize) & 127;
+
+    thread_local! {
+        static CACHE: RefCell<Box<[OklabEntry; 128]>> =
+            RefCell::new(Box::new([EMPTY_OKLAB; 128]));
+    }
+    if let Some([r, g, b]) = CACHE.with(|cache| {
+        let entry = cache.borrow()[slot];
+        (entry.valid && entry.key == key).then_some(entry.rgb)
+    }) {
+        return Rgba {
+            r,
+            g,
+            b,
+            a: color.a,
+        };
+    }
+
     let linear = |v: f32| {
         if v <= 0.04045 {
             v / 12.92
@@ -34,7 +83,15 @@ pub(super) fn mix_oklab(color: Rgba, target: Rgba, ratio: f32) -> Rgba {
     let from = lms(color);
     let to = lms(target);
     let [l, m, s] = [0, 1, 2].map(|i| (from[i] + (to[i] - from[i]) * ratio).powi(3));
-    lms_to_rgb(l, m, s, color.a)
+    let out = lms_to_rgb(l, m, s, color.a);
+    CACHE.with(|cache| {
+        cache.borrow_mut()[slot] = OklabEntry {
+            valid: true,
+            key,
+            rgb: [out.r, out.g, out.b],
+        };
+    });
+    out
 }
 
 pub(super) fn oklch(lightness: f32, chroma: f32, hue: f32) -> Rgba {
@@ -66,8 +123,40 @@ fn lms_to_rgb(l: f32, m: f32, s: f32, alpha: f32) -> Rgba {
 }
 
 impl Workspace {
+    #[inline]
+    fn contrast_value(&self) -> u16 {
+        let prefs = &self.state.options.preferences;
+        if prefs.is_empty() {
+            return 100;
+        }
+        match prefs.get("appearance-contrast") {
+            None => 100,
+            Some(value) => value
+                .parse::<u16>()
+                .ok()
+                .filter(|v| (50..=200).contains(v) && v % 5 == 0)
+                .unwrap_or(100),
+        }
+    }
+
+    #[inline]
+    fn glass_value(&self) -> u16 {
+        let prefs = &self.state.options.preferences;
+        if prefs.is_empty() {
+            return 80;
+        }
+        match prefs.get("glass-opacity") {
+            None => 80,
+            Some(value) => value
+                .parse::<u16>()
+                .ok()
+                .filter(|v| (40..=100).contains(v) && v % 5 == 0)
+                .unwrap_or(80),
+        }
+    }
+
     pub(in crate::ui) fn glass(&self, color: Rgba) -> Rgba {
-        let opacity = f32::from(appearance::GLASS.value(self)) / 100.;
+        let opacity = f32::from(self.glass_value()) / 100.;
         // GPUI doesn't blur what is behind the surface. Leave a backing tint
         // underneath glass so the text beneath a dialog doesn't compete with it.
         color.opacity(0.8 + 0.2 * opacity)
@@ -79,7 +168,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn picker_tint(&self, color: Rgba) -> Rgba {
-        let strength = f32::from(appearance::GLASS.value(self)) / 100.;
+        let strength = f32::from(self.glass_value()) / 100.;
         color.alpha(0.18 + 0.82 * strength)
     }
 
@@ -91,16 +180,28 @@ impl Workspace {
         } else {
             self.scheme_color("surface", rgb(0x121212))
         };
-        tint.opacity(f32::from(appearance::GLASS.value(self)) / 100.)
+        tint.opacity(f32::from(self.glass_value()) / 100.)
     }
 
     pub(super) fn theme_for_mode(&self, light: bool) -> &str {
         let prefs = &self.state.options.preferences;
+        if prefs.is_empty() {
+            return "T3 Code";
+        }
         // A profile with one saved theme uses it for both appearances.
-        prefs
-            .get(mode_key(light))
-            .or_else(|| prefs.get("theme-name"))
-            .map_or("T3 Code", String::as_str)
+        // Both mode_key(light) and "theme-name" are ordered with mode_key < "theme-name",
+        // so a single lower-bound search resolves both in one B-tree lookup.
+        let key = mode_key(light);
+        for (k, v) in prefs.range::<str, _>((Bound::Included(key), Bound::Unbounded)) {
+            let k = k.as_str();
+            if k == key || k == "theme-name" {
+                return v.as_str();
+            }
+            if k > "theme-name" {
+                break;
+            }
+        }
+        "T3 Code"
     }
 
     pub(super) fn apply_theme_mode(&mut self, name: &str, light: bool) {
@@ -133,7 +234,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn text_contrast(&self, color: Rgba) -> Rgba {
-        let contrast = appearance::CONTRAST.value(self);
+        let contrast = self.contrast_value();
         if contrast == 100 {
             return color;
         }
@@ -148,7 +249,7 @@ impl Workspace {
     }
 
     pub(super) fn edge_contrast(&self, color: Rgba) -> Rgba {
-        match appearance::CONTRAST.value(self) {
+        match self.contrast_value() {
             100 => color,
             v if v < 100 => color.opacity(f32::from(v) / 100.),
             v => color.blend(self.base_fg().opacity(f32::from(v - 100) / 400.)),
@@ -161,14 +262,53 @@ impl Workspace {
     }
 
     pub(super) fn mode_color(&self, light: bool, role: &str, fallback: Rgba) -> Rgba {
-        if let Some(c) = self.theme_color(light, role) {
-            return c;
-        }
         let name = self.theme_for_mode(light);
-        if name == "Custom" {
-            return appearance::parse_color(self.preference(&format!("custom.{role}"), ""))
-                .unwrap_or(fallback);
+        if name == "T3 Code" {
+            return fallback;
         }
+        if name.starts_with("user:") {
+            return self.theme_color(light, role).unwrap_or(fallback);
+        }
+        if name == "Custom" {
+            let static_key = match role {
+                "bg" => Some("custom.bg"),
+                "fg" => Some("custom.fg"),
+                "dim" => Some("custom.dim"),
+                "edge" => Some("custom.edge"),
+                "surface" => Some("custom.surface"),
+                "over" => Some("custom.over"),
+                "accent" => Some("custom.accent"),
+                "sidebar" => Some("custom.sidebar"),
+                "sidebar-selected" => Some("custom.sidebar-selected"),
+                "outline-fill" => Some("custom.outline-fill"),
+                "muted" => Some("custom.muted"),
+                _ => None,
+            };
+            let value = match static_key {
+                Some(key) => self
+                    .state
+                    .options
+                    .preferences
+                    .get(key)
+                    .map_or("", String::as_str),
+                None => self.preference(&format!("custom.{role}"), ""),
+            };
+            return appearance::parse_color(value).unwrap_or(fallback);
+        }
+        let idx = match role {
+            "bg" => 0,
+            "fg" => 1,
+            "dim" => 2,
+            "edge" => 3,
+            "surface" => 4,
+            "over" => 5,
+            "accent" => 6,
+            "sidebar" => 7,
+            "sidebar-selected" => 8,
+            "outline-fill" => 9,
+            "muted" => 10,
+            _ => return fallback,
+        };
         let colors = match (name, light) {
             ("T3 Chat", true) => [
                 0xfdf7fd, 0x501854, 0xac1668, 0xeee1ed, 0xfaf3fb, 0xf3e6f5, 0xdb2777, 0xf2e1f4,
@@ -212,19 +352,6 @@ impl Workspace {
             ],
             _ => return fallback,
         };
-        rgb(colors[match role {
-            "bg" => 0,
-            "fg" => 1,
-            "dim" => 2,
-            "edge" => 3,
-            "surface" => 4,
-            "over" => 5,
-            "accent" => 6,
-            "sidebar" => 7,
-            "sidebar-selected" => 8,
-            "outline-fill" => 9,
-            "muted" => 10,
-            _ => return fallback,
-        }])
+        rgb(colors[idx])
     }
 }

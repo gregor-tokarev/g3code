@@ -18,18 +18,96 @@ pub(in crate::ui) fn search_spans(path: &Path, text: &str) -> source::Spans {
     spans
 }
 
+const MAX_SYNC_BASE_BYTES: usize = 256 * 1024;
+const MAX_SUPPLEMENT_BYTES: usize = 64 * 1024;
+
+pub(super) fn needs_async_highlight(path: &Path, text: &str) -> bool {
+    text.len() > MAX_SYNC_BASE_BYTES
+        && !files::diagram_supported(path)
+        && !files::table_supported(path)
+}
+
 impl Document {
     pub(super) fn refresh_syntax(&self, cx: &mut App) {
-        let marks = supplement(&self.path, &self.editor.read(cx).value(), cx);
-        self.syntax.set(marks, cx);
+        let text = self.editor.read(cx).value().to_string();
+        if needs_async_highlight(&self.path, &text) {
+            let path = self.path.clone();
+            let colors = Theme::global(cx).highlight_theme.clone();
+            let syntax = self.syntax.clone();
+            let editor = self.editor.downgrade();
+            let expected_len = text.len();
+            let task = cx.spawn(async move |cx| {
+                let marks = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let style = &colors.style.syntax;
+                        source::spans(&path, &text)
+                            .into_iter()
+                            .filter_map(|(range, scope)| {
+                                style
+                                    .style(scope)
+                                    .map(|hl| TextDecoration::new(range, hl))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = cx.update(|cx| {
+                    let unchanged = editor
+                        .upgrade()
+                        .is_some_and(|e| e.read(cx).value().len() == expected_len);
+                    if unchanged {
+                        syntax.set(marks, cx);
+                    }
+                });
+            });
+            *self.syntax_task.borrow_mut() = Some(task);
+        } else {
+            *self.syntax_task.borrow_mut() = None;
+            let marks = supplement(&self.path, &text, cx);
+            self.syntax.set(marks, cx);
+        }
     }
 }
 
-// Supplement the scopes that Syntect leaves plain or classifies as
-// punctuation. The built-in highlighter still owns all other spans and
-// handles large files in the background.
+/// Pure-Rust syntax highlighter callback for `DiffState` hunks.
+pub(in crate::ui) fn diff_highlighter(
+    cx: &App,
+) -> impl Fn(&str, &str) -> Vec<(std::ops::Range<usize>, HighlightStyle)> + Send + Sync + 'static {
+    let colors = Theme::global(cx).highlight_theme.clone();
+    move |lang, text| {
+        let syntax = &colors.style.syntax;
+        source::spans_for_token(lang, text)
+            .into_iter()
+            .filter_map(|(range, scope)| syntax.style(scope).map(|style| (range, style)))
+            .collect()
+    }
+}
+
+/// Full syntax decorations for open documents: base language spans from
+/// `source::spans` plus language-specific supplements (Mermaid, tables,
+/// CSS properties/colors, TOML keys, Markdown headings/links/frontmatter).
 pub(super) fn supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDecoration> {
-    if text.len() > 64 * 1024 {
+    build_decorations(path, text, true, cx)
+}
+
+/// Extra per-line decorations layered over `DiffState`'s hunk-level syntax
+/// highlighter (Mermaid, tables, CSS, TOML, Markdown).
+pub(super) fn diff_supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDecoration> {
+    build_decorations(path, text, false, cx)
+}
+
+fn build_decorations(
+    path: &Path,
+    text: &str,
+    include_base: bool,
+    cx: &App,
+) -> Vec<TextDecoration> {
+    let diagram = files::diagram_supported(path);
+    let table = files::table_supported(path);
+    if (!include_base || diagram || table) && text.len() > MAX_SUPPLEMENT_BYTES {
+        return Vec::new();
+    }
+    if text.len() > MAX_SYNC_BASE_BYTES {
         return Vec::new();
     }
     let theme = &Theme::global(cx).highlight_theme.style;
@@ -47,12 +125,25 @@ pub(super) fn supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDecoratio
             marks.push(TextDecoration::new(span, style));
         }
     };
+    if diagram {
+        mermaid::colorize(text, &mut add);
+        return marks;
+    }
+    if table {
+        files::source_fields(path, text, &mut add);
+        return marks;
+    }
+    if include_base {
+        for (range, scope) in source::spans(path, text) {
+            add(range, scope);
+        }
+    }
+    if text.len() > MAX_SUPPLEMENT_BYTES {
+        return marks;
+    }
     match path.extension().and_then(|ext| ext.to_str()) {
-        _ if files::diagram_supported(path) => mermaid::colorize(text, add),
-        _ if files::table_supported(path) => files::source_fields(path, text, add),
         Some("css") => {
-            // The reference colors property names as variables and literal
-            // colors as strings. Leave selectors and comments to Syntect.
+            // Color property names as variables and literal hex colors distinctly.
             static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"(?m)(?s:/\*.*?\*/)|(?:^|[;{])[ \t]*([\w-]+)[ \t]*:[ \t]*(#[a-fA-F0-9]{3,8}\b)?[^;{}\n]*[ \t]*(?:$|[;}])").unwrap()
             });
@@ -63,11 +154,6 @@ pub(super) fn supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDecoratio
                 if let Some(color) = cap.get(2) {
                     add(color.range(), "string.special");
                 }
-            }
-        }
-        Some("rs") => {
-            for (range, scope) in source::rust_macros(text) {
-                add(range, scope);
             }
         }
         Some("toml") => {
@@ -255,9 +341,13 @@ impl Workspace {
         };
         let size = px(self.code_size());
         let family = self.code_font();
+        let has_code_highlighter = cx
+            .try_global::<kit::base::TextViewDefaults>()
+            .is_some_and(|defaults| defaults.has_code_block_highlighter());
         if theme.highlight_theme.name == name
             && theme.mono_font_size == size
             && theme.mono_font_family.as_str() == family
+            && has_code_highlighter
         {
             return;
         }
@@ -269,6 +359,10 @@ impl Workspace {
         theme.mono_font_family = family.to_owned().into();
         theme.mono_font_size = size;
         if theme.highlight_theme.name == name {
+            if !has_code_highlighter {
+                let highlight_theme = theme.highlight_theme.clone();
+                install_code_block_highlighter(highlight_theme, cx);
+            }
             return;
         }
         let highlight = std::sync::Arc::make_mut(&mut theme.highlight_theme);
@@ -338,9 +432,30 @@ impl Workspace {
         s.punctuation_bracket = s.punctuation;
         s.punctuation_delimiter = s.punctuation;
         s.punctuation_list_marker = s.punctuation;
+        let highlight_theme = theme.highlight_theme.clone();
+        install_code_block_highlighter(highlight_theme, cx);
         for doc in self.docs.values() {
             doc.refresh_syntax(cx);
         }
         self.panel_state.diff.refresh_syntax(cx);
     }
+}
+
+fn install_code_block_highlighter(
+    highlight_theme: std::sync::Arc<kit::component::highlighter::HighlightTheme>,
+    cx: &mut App,
+) {
+    kit::base::TextViewDefaults::global(cx)
+        .with_code_block_highlighter(move |block| {
+            let Some(lang) = block.lang() else {
+                return Vec::new();
+            };
+            let text = block.code();
+            let syntax = &highlight_theme.style.syntax;
+            source::spans_for_token(lang.as_ref(), text.as_ref())
+                .into_iter()
+                .filter_map(|(range, scope)| syntax.style(scope).map(|style| (range, style)))
+                .collect()
+        })
+        .install(cx);
 }

@@ -20,6 +20,19 @@ pub(super) struct SendNotices {
     timer: Option<Task<()>>,
 }
 
+impl SendNotices {
+    pub(super) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.visible.len().hash(&mut h);
+        for notice in &self.visible {
+            notice.id.hash(&mut h);
+        }
+        self.paused.is_some().hash(&mut h);
+        h.finish()
+    }
+}
+
 impl Workspace {
     pub(in crate::ui) fn still_sending(&mut self, cx: &mut Context<Self>) {
         self.push_chat_notice(ChatNotice::StillSending, cx);

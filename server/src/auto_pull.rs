@@ -5,11 +5,14 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Mutex, Weak},
+    sync::{LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 const KEY: &str = "auto-pull";
+const IDLE_SLEEP: Duration = Duration::from_secs(30);
+static WAKE: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
 
 pub(super) fn configure(e: &mut Engine, project: Option<Id>, value: Option<bool>) -> Result<()> {
     ensure!(
@@ -26,6 +29,7 @@ pub(super) fn configure(e: &mut Engine, project: Option<Id>, value: Option<bool>
     e.db.options(&options)?;
     e.state.options = options;
     e.emit(Event::Snapshot(e.state.clone()));
+    WAKE.send_modify(|n| *n = n.wrapping_add(1));
     Ok(())
 }
 
@@ -67,40 +71,102 @@ pub(super) fn watch(weak: Weak<Mutex<Engine>>) {
     tokio::spawn(async move {
         let mut last = HashMap::<Id, Instant>::new();
         let mut startup = true;
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut delay = {
             let Some(inner) = weak.upgrade() else { return };
-            let (initial, projects) = {
+            let e = inner.lock().unwrap();
+            let any_enabled = e
+                .state
+                .projects
+                .iter()
+                .any(|p| e.state.options.project_setting(Some(p.id), KEY) == Some("true"));
+            if any_enabled {
+                Duration::from_secs(2)
+            } else {
+                IDLE_SLEEP
+            }
+        };
+        let mut rx = WAKE.subscribe();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+            let Some(inner) = weak.upgrade() else { return };
+            let (initial, projects, next_delay) = {
                 let e = inner.lock().unwrap();
                 if !e.scheduling {
-                    continue;
+                    let any_enabled = e
+                        .state
+                        .projects
+                        .iter()
+                        .any(|p| e.state.options.project_setting(Some(p.id), KEY) == Some("true"));
+                    (
+                        false,
+                        Vec::new(),
+                        if any_enabled {
+                            Duration::from_secs(2)
+                        } else {
+                            IDLE_SLEEP
+                        },
+                    )
+                } else {
+                    let interval = e.state.options.auto_pull_seconds();
+                    let initial = std::mem::take(&mut startup);
+                    last.retain(|&id, _| {
+                        enabled(&e, id) && e.state.projects.iter().any(|p| p.id == id)
+                    });
+                    if !initial && interval == 0 {
+                        (false, Vec::new(), IDLE_SLEEP)
+                    } else {
+                        let interval_dur = Duration::from_secs(interval);
+                        let mut due = Vec::new();
+                        let mut min_wait: Option<Duration> = None;
+                        for p in &e.state.projects {
+                            if !enabled(&e, p.id) {
+                                continue;
+                            }
+                            match last.get(&p.id) {
+                                None => due.push(p.clone()),
+                                Some(at) => {
+                                    let elapsed = at.elapsed();
+                                    if elapsed >= interval_dur {
+                                        due.push(p.clone());
+                                    } else {
+                                        let rem = interval_dur - elapsed;
+                                        min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+                                    }
+                                }
+                            }
+                        }
+                        let wait = if !due.is_empty() {
+                            let after_due = if interval == 0 {
+                                IDLE_SLEEP
+                            } else {
+                                interval_dur.min(IDLE_SLEEP)
+                            };
+                            min_wait
+                                .map(|d| d.min(after_due))
+                                .unwrap_or(after_due)
+                                .max(Duration::from_millis(250))
+                        } else {
+                            min_wait
+                                .map(|d| d.max(Duration::from_millis(250)).min(IDLE_SLEEP))
+                                .unwrap_or(IDLE_SLEEP)
+                        };
+                        (initial, due, wait)
+                    }
                 }
-                let interval = e.state.options.auto_pull_seconds();
-                let initial = std::mem::take(&mut startup);
-                last.retain(|&id, _| {
-                    enabled(&e, id) && e.state.projects.iter().any(|p| p.id == id)
-                });
-                if !initial && interval == 0 {
-                    continue;
-                }
-                let due = e
-                    .state
-                    .projects
-                    .iter()
-                    .filter(|p| {
-                        enabled(&e, p.id)
-                            && last
-                                .get(&p.id)
-                                .is_none_or(|at| at.elapsed().as_secs() >= interval)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (initial, due)
             };
             drop(inner);
+            delay = next_delay;
             if projects.is_empty() {
                 continue;
             }
+            let started_refresh = Instant::now();
             let state = power::read_power().await;
             // A single bounded worker limits simultaneous remote connections. Never
             // queue a second sweep while a slow remote is still being checked.
@@ -112,6 +178,9 @@ pub(super) fn watch(weak: Weak<Mutex<Engine>>) {
                 })
                 .await;
             }
+            delay = delay
+                .saturating_sub(started_refresh.elapsed())
+                .max(Duration::from_millis(250));
         }
     });
 }

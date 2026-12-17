@@ -168,6 +168,49 @@ impl Workspace {
         self.save_settings();
     }
 
+    pub(super) fn has_changed_settings(&self) -> bool {
+        let opt = &self.state.options;
+        let prefs = &opt.preferences;
+        for &(key, default, _) in DEVICE_SETTINGS {
+            if key == snooze::KEY && !self.snooze_changed() {
+                continue;
+            }
+            let modified = match key {
+                "nav." => opt.hide_navigation,
+                "scheme" => opt.light && !prefs.contains_key("scheme"),
+                "notifications" => opt.system_notifications,
+                "toasts" => opt.in_app_notifications,
+                "skills" => opt.hide_skills,
+                "activity" => opt.hide_activity,
+                "send" => opt.send_with_modifier,
+                "working" => opt.hide_working,
+                "project-order" => opt.sort_projects_by_name,
+                "space" => !opt.ignore_whitespace,
+                "diff-colors" => opt.accessible_diff,
+                "chat-font" => opt.font_size != 0 && opt.font_size != 14,
+                _ => false,
+            };
+            let changed = modified
+                || if key == "quit-shortcut" {
+                    self.quit_shortcut_mode() != default
+                } else if key.ends_with('.') {
+                    prefs
+                        .range::<str, _>((
+                            std::ops::Bound::Included(key),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .take_while(|(name, _)| name.starts_with(key))
+                        .any(|(_, v)| v != default)
+                } else {
+                    prefs.get(key).is_some_and(|v| v != default)
+                };
+            if changed {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn changed_settings(&self) -> Vec<&'static str> {
         let opt = &self.state.options;
         let prefs = &opt.preferences;

@@ -17,6 +17,18 @@ mod ssh;
 pub use endpoint::{Endpoint, pairing_fields};
 pub(crate) mod ssh_hosts;
 
+pub struct PendingDesktopClient {
+    rx: std::sync::mpsc::Receiver<Result<Client>>,
+}
+
+impl PendingDesktopClient {
+    pub fn wait(self) -> Result<Client> {
+        self.rx
+            .recv()
+            .context("Server startup task terminated unexpectedly.")?
+    }
+}
+
 pub struct Client {
     // Short, explicitly requested text operations stay in this process.
     pub local: Option<Server>,
@@ -125,6 +137,16 @@ impl Client {
         Self::initialize(base_dir, None, scheduling)
     }
 
+    /// Start the embedded desktop server on a background Tokio thread so AppKit
+    /// / Metal / UI initialization can run concurrently with opening SQLite.
+    pub fn start_desktop_async(base_dir: PathBuf) -> PendingDesktopClient {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(Self::initialize(base_dir, None, true));
+        });
+        PendingDesktopClient { rx }
+    }
+
     /// Confirm that the endpoint speaks G3 before opening a new workspace.
     /// Neither the process environment nor the saved route contains the token.
     pub async fn open_environment(
@@ -174,18 +196,18 @@ impl Client {
             });
         } else {
             let server = Server::open(base_dir.clone())?;
-            #[cfg(unix)]
-            let local = scheduling
-                .then(|| g3_server::transport::local::listen(server.clone(), &base_dir).ok());
             if scheduling {
                 server.enable_scheduling();
                 sharing = g3_server::transport::pairing::DesktopAccess::start(server.clone()).ok();
             }
             embedded = Some(server.clone());
+            #[cfg(unix)]
+            let local = scheduling.then(|| (server.clone(), base_dir));
             let mut connection = Connection::new(server);
             tokio::spawn(async move {
                 #[cfg(unix)]
-                let _local = local;
+                let _local =
+                    local.and_then(|(s, dir)| g3_server::transport::local::listen(s, &dir).ok());
                 loop {
                     let reply = tokio::select! {
                         req=requests.recv()=>{
