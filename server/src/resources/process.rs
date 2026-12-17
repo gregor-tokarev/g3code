@@ -161,15 +161,22 @@ mod platform {
 
     pub(super) struct Reader<'a> {
         pub sample: &'a mut ProcessSnapshot,
-        timebase: libc::mach_timebase_info,
+        timebase: (u32, u32),
     }
 
     impl<'a> Reader<'a> {
+        #[allow(
+            deprecated,
+            reason = "Use the Mach timebase ABI already provided by libc"
+        )]
         pub fn open(sample: &'a mut ProcessSnapshot) -> Option<Self> {
             let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
             // SAFETY: the output pointer points to a writable timebase struct.
             let result = unsafe { libc::mach_timebase_info(&mut timebase) };
-            (result == 0 && timebase.denom > 0).then_some(Self { sample, timebase })
+            (result == 0 && timebase.denom > 0).then_some(Self {
+                sample,
+                timebase: (timebase.numer, timebase.denom),
+            })
         }
 
         pub fn read(&mut self, pid: u32, parent: Option<u32>) -> Option<ProcessCounters> {
@@ -212,7 +219,7 @@ mod platform {
                 .map(|c| c as u8)
                 .collect();
             let ticks = u128::from(usage.ri_user_time) + u128::from(usage.ri_system_time);
-            let nanos = ticks * u128::from(self.timebase.numer) / u128::from(self.timebase.denom);
+            let nanos = ticks * u128::from(self.timebase.0) / u128::from(self.timebase.1);
             Some(ProcessCounters {
                 pid,
                 parent,

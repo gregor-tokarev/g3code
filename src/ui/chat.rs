@@ -913,6 +913,8 @@ impl Workspace {
                         .child("Unarchive"),
                     ),
             );
+        } else if let Some(remote) = thread.delegation.as_ref().and_then(|d| d.remote.as_ref()) {
+            dock = dock.child(self.linked_task_notice(thread, remote, cx));
         } else {
             dock = dock
                 .children(

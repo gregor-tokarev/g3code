@@ -17,10 +17,11 @@ pub(crate) struct Grant {
     pub(crate) permission: Option<Permission>,
     created: Arc<Mutex<HashSet<Id>>>,
     used: Instant,
+    revoked: watch::Receiver<()>,
 }
 impl Grant {
-    pub(super) fn active(&self) -> bool {
-        self.used.elapsed() < LIFETIME
+    pub(crate) fn active(&self) -> bool {
+        self.used.elapsed() < LIFETIME && self.revoked.has_changed().is_ok()
     }
     pub(crate) fn remember(&self, id: Id) {
         self.created.lock().unwrap().insert(id);
@@ -37,7 +38,7 @@ pub(crate) struct Outgoing {
     targets: HashMap<Id, Target>,
 }
 #[derive(Clone)]
-struct Target {
+pub(crate) struct Target {
     http: Client,
     url: Url,
     key: String,
@@ -55,7 +56,7 @@ fn identity(e: &mut Engine) -> (Id, String, bool) {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action")]
-pub(in crate::transport) enum Action {
+pub(crate) enum Action {
     Establish {
         source: Id,
         name: String,
@@ -65,6 +66,16 @@ pub(in crate::transport) enum Action {
         tool: String,
         args: Value,
         read_only: bool,
+    },
+    Delegate {
+        input: Box<crate::delegation::Launch>,
+        limit: Box<crate::Selection>,
+        parent_turn: Id,
+    },
+    Task {
+        id: Id,
+        cancel: bool,
+        question: Option<Id>,
     },
     Check,
     Forget,
@@ -108,7 +119,9 @@ pub(in crate::transport) async fn incoming(
         }
         let invite = keys.invite.take().ok_or(deny)?;
         let key = Id::new_v4().simple().to_string();
+        let (revoke, revoked) = watch::channel(());
         let peer = Grant {
+            revoked,
             key: key.clone(),
             permission,
             created: Default::default(),
@@ -126,7 +139,7 @@ pub(in crate::transport) async fn incoming(
             connected: Instant::now(),
             // Peer grants authorize a separate set of link operations.
             scopes: None,
-            revoke: watch::channel(()).0,
+            revoke,
             peer: Some(peer),
         });
         return Ok(Json(json!({"environmentId":node,"name":name,"key":key})));
@@ -157,30 +170,94 @@ pub(in crate::transport) async fn incoming(
         grant.used = Instant::now();
         grant.clone()
     };
-    let Action::Call {
-        tool,
-        args,
-        read_only,
-    } = action
-    else {
-        return Err(deny);
+    let result = match action {
+        Action::Call {
+            tool,
+            args,
+            read_only,
+        } => {
+            crate::mcp::local(
+                &host.server,
+                &tool,
+                args,
+                read_only || grant.permission.is_none(),
+                Some(&grant),
+            )
+            .await
+        }
+        Action::Delegate {
+            input,
+            limit,
+            parent_turn,
+        } => {
+            host.server
+                .accept_delegation(&grant, *input, *limit, parent_turn)
+                .await
+        }
+        Action::Task {
+            id,
+            cancel,
+            question,
+        } => {
+            if grant.permission.is_none() || !grant.created.lock().unwrap().contains(&id) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let mut revoked = grant.revoked.clone();
+            tokio::select! {
+                biased;
+                _ = revoked.changed() => return Err(deny),
+                state = host.server.peer_task(id, cancel, question) => state,
+            }
+        }
+        _ => return Err(deny),
     };
-    let data = match crate::mcp::local(
-        &host.server,
-        &tool,
-        args,
-        read_only || grant.permission.is_none(),
-        Some(&grant),
-    )
-    .await
-    {
+    let data = match result {
         Ok(data) => json!({"result":data}),
         Err(error) => json!({"error":error.to_string()}),
     };
     Ok(Json(data))
 }
 
+impl Engine {
+    pub(crate) fn require_links(&self) -> Result<()> {
+        ensure!(
+            self.state
+                .options
+                .preferences
+                .get(ENABLED)
+                .is_some_and(|v| v == "true"),
+            "Linked environments is off."
+        );
+        Ok(())
+    }
+    pub(crate) fn delegation_target(&self, id: Id) -> Result<Target> {
+        self.require_links()?;
+        self.peers
+            .targets
+            .get(&id)
+            .context("Unknown environment link.")
+            .cloned()
+    }
+}
+
 impl Target {
+    pub(crate) fn still_linked(&self, engine: &Engine, id: Id) -> bool {
+        engine
+            .delegation_target(id)
+            .is_ok_and(|t| t.key == self.key)
+    }
+
+    pub(crate) async fn delegate<T: serde::de::DeserializeOwned>(
+        &self,
+        action: Action,
+    ) -> Result<T> {
+        let mut reply = self.send(action).await?;
+        if let Some(error) = reply["error"].as_str() {
+            anyhow::bail!("{error}");
+        }
+        Ok(serde_json::from_value(reply["result"].take())?)
+    }
+
     fn open(address: &str, token: &str) -> Result<Self> {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let mut url = Url::parse(address).context("Enter the machine address.")?;

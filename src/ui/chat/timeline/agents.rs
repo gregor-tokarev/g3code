@@ -86,6 +86,37 @@ enum Place {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn linked_task_notice(
+        &self,
+        thread: &api::Thread,
+        remote: &api::RemoteTask,
+        cx: &Context<Self>,
+    ) -> Div {
+        let host = &remote.name;
+        let text = if remote.question.is_some() {
+            format!("Open this thread on {host} to respond.")
+        } else {
+            format!("Open this thread on {host} for the full conversation.")
+        };
+        row()
+            .w_full()
+            .p(px(12.))
+            .gap(px(8.))
+            .text_size(px(12.))
+            .text_color(self.dim())
+            .child(div().min_w_0().flex_1().child(text))
+            .when(thread.running, |r| {
+                r.child(
+                    self.border_button(
+                        "stop-remote",
+                        Act::Request(Request::Interrupt(thread.id)),
+                        cx,
+                    )
+                    .child("Stop"),
+                )
+            })
+    }
+
     fn delegates(&self, parent: Id) -> impl Iterator<Item = Agent<'_>> {
         self.state
             .threads
@@ -118,7 +149,11 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn subagent_state(&self, t: &api::Thread) -> (&'static str, Rgba) {
-        if let Some(q) = self.questions.get(&t.id) {
+        if let Some(q) = self
+            .questions
+            .get(&t.id)
+            .or_else(|| t.delegation.as_ref()?.remote.as_ref()?.question.as_ref())
+        {
             return if inline_approval(q) {
                 (
                     "Needs approval",
@@ -225,7 +260,11 @@ impl Workspace {
             &task.selection
         };
         let model = self.model_title(selection);
-        let question = self.questions.get(&id).filter(|_| live);
+        let question = self
+            .questions
+            .get(&id)
+            .or_else(|| task.remote.as_ref()?.question.as_ref())
+            .filter(|_| live);
         let detail = if let Some(question) = question {
             question
                 .prompt
@@ -241,8 +280,32 @@ impl Workspace {
                 .map(citation::reply_summary)
                 .unwrap_or_default()
         };
-        let hint = format!("{title}\n{} · {model} · {label}", selection.provider);
-        let aria = format!("Open {title} · {model} · {label}");
+        let mut location = Vec::new();
+        if let Some(remote) = &task.remote {
+            let name = if remote.name.is_empty() {
+                remote.environment_id.to_string()
+            } else {
+                remote.name.clone()
+            };
+            location.push(if question.is_some() {
+                format!("Respond on {name}")
+            } else {
+                format!("Remote · {name}")
+            });
+        }
+        if let Some(branch) = &task.branch {
+            location.push(format!("Worktree · {branch}"));
+        }
+        let location = location.join("  ·  ");
+        let mut hint = format!("{title}\n{} · {model} · {label}", selection.provider);
+        let mut aria = format!("Open {title} · {model} · {label}");
+        if !location.is_empty() {
+            hint.push_str(&format!("\n{location}"));
+            aria.push_str(&format!(" · {location}"));
+        }
+        if let Some(path) = &task.worktree_path {
+            hint.push_str(&format!("\n{}", path.display()));
+        }
         let trailing = !panel && !detail.is_empty() && label != "Completed";
         let detail_color = if label == "Failed" { color } else { self.dim() };
         let mut heading = row().min_w_0().gap(px(6.)).child(
@@ -326,7 +389,23 @@ impl Workspace {
             .hover(|s| s.bg(self.over().opacity(0.6)))
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
             .child(self.subagent_avatar(selection, Some(color)))
-            .child(col().flex_1().min_w_0().child(heading).child(meta))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(heading)
+                    .when(!location.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(self.dim())
+                                .child(location),
+                        )
+                    })
+                    .child(meta),
+            )
             .when(trailing, |s| {
                 s.child(
                     div()
@@ -414,10 +493,11 @@ impl Workspace {
                 )
             });
         let label = format!("{} subagents", agents.len());
-        let status = if agents
-            .iter()
-            .any(|a| a.active() && self.questions.contains_key(&a.child.id))
-        {
+        let status = if agents.iter().any(|a| {
+            a.active()
+                && (self.questions.contains_key(&a.child.id)
+                    || a.task.remote.as_ref().is_some_and(|r| r.question.is_some()))
+        }) {
             "Input needed".to_owned()
         } else {
             counts(agents.iter().map(|a| a.task.status))

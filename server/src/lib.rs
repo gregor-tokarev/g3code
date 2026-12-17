@@ -99,6 +99,8 @@ struct Engine {
     output: broadcast::Sender<Event>,
     runs: HashMap<Id, provider::Run>,
     delegation_waiters: HashMap<Id, delegation::Reply>,
+    preparing_delegations: std::collections::HashSet<(Id, String)>,
+    remote_delegations: HashMap<Id, delegation::Control>,
     predicting: HashMap<Id, provider::Pending>,
     titles: HashMap<Id, titles::Pending>,
     partial: HashMap<(Id, String), Message>,
@@ -165,6 +167,8 @@ impl Server {
             output: output.clone(),
             runs: HashMap::new(),
             delegation_waiters: HashMap::new(),
+            preparing_delegations: Default::default(),
+            remote_delegations: HashMap::new(),
             predicting: HashMap::new(),
             titles: HashMap::new(),
             partial: HashMap::new(),
@@ -1347,6 +1351,10 @@ impl Engine {
                 if self.stop_delegations(id)? && !self.runs.contains_key(&id) {
                     return Ok(Event::Ok);
                 }
+                if let Some(control) = self.remote_delegations.get(&id) {
+                    control.cancel(None)?;
+                    return Ok(Event::Ok);
+                }
                 let run = self.end_run(id).context("No active turn")?;
                 run.task.abort();
                 // Stop cancels the automatic title job for this turn only.
@@ -2385,10 +2393,14 @@ impl Engine {
     }
     fn validate(&self, t: &Thread, prompt: &Prompt) -> Result<()> {
         if let Some(task) = &t.delegation {
+            ensure!(
+                task.remote.is_none(),
+                "Open the child on its linked machine to continue this conversation."
+            );
             delegation::validate_access(&task.selection, &prompt.selection)?;
             if let Some(parent) = t.parent.and_then(|id| self.thread(id).ok()) {
                 delegation::validate_access(&parent.selection, &prompt.selection)?;
-            } else {
+            } else if t.parent.is_some() {
                 ensure!(
                     task.status != DelegationStatus::Running,
                     "Missing subagent parent"
