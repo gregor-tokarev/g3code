@@ -1246,6 +1246,7 @@ impl Workspace {
                 Act::ProjectSettings(_) => {
                     "project settings name icon scripts model workspace grouping checkout remove g3.json"
                 }
+                Act::UiScale(_) => "scale scaling interface scale zoom ui scale",
                 _ => "",
             };
             if matches!(menu, M::Palette | M::AddProject) && !query.trim().is_empty() {

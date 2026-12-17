@@ -86,10 +86,11 @@ impl MediaPreview {
         let (w, h) = (unscale_px(size.width), unscale_px(size.height) - 52.);
         let editing = self.ink.is_some();
         let reserve = if editing && w < 768. { 128. } else { 0. };
-        let available = h - 160. - reserve;
+        let margin = 160_f32.min((h - 60.).max(40.));
+        let available = (h - margin - reserve).max(h * 0.45);
         let toolbar_offset = (100. - available).clamp(0., reserve);
         let max_h = (h * 0.86).min(available + toolbar_offset).max(1.);
-        let max_w = w * 0.92 - if w >= 640. { 96. } else { 0. };
+        let max_w = (w * 0.92 - if w >= 640. { 96. } else { 0. }).max(1.);
         let scale = (max_w / self.width).min(max_h / self.height).min(1.);
         let zoom = if editing { 1. } else { self.viewer.zoom };
         let image = point(self.width * scale * zoom, self.height * scale * zoom);

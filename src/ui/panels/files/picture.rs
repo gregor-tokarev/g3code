@@ -177,15 +177,26 @@ impl Workspace {
         let size = frame.size(0);
         let (w, h) = (size.width.0 as f32, size.height.0 as f32);
         let label = format!("{} × {}", size.width.0, size.height.0);
-        let stacked = width < 204. + 7. * label.chars().count() as f32;
-        let toolbar = if stacked { 61. } else { 40. };
+        let tight = panel_height < 160.;
+        let stacked = !tight && width < 204. + 7. * label.chars().count() as f32;
+        let show_label = !tight || width >= 204. + 7. * label.chars().count() as f32;
+        let toolbar = if stacked {
+            61.
+        } else if tight {
+            32.
+        } else {
+            40.
+        };
         let height = (panel_height - 40. - toolbar).max(0.);
-        let fit = ((width - 32.) / w).min((height - 32.) / h).clamp(0.001, 1.);
+        let pad = if height < 96. { 8. } else { 32. };
+        let fit = ((width - pad).max(48.) / w)
+            .min((height - pad).max(48.) / h)
+            .clamp(0.001, 1.);
         let scale = picture.zoom.unwrap_or(fit);
         let fitted = picture.zoom.is_none();
         let scroll = picture.scroll.clone();
         // The horizontal scrollbar occupies a separate lane in the Files view.
-        let lane = if w * scale + 32. > width + 0.5 {
+        let lane = if w * scale + pad > width + 0.5 {
             15.
         } else {
             0.
@@ -285,7 +296,7 @@ impl Workspace {
                 .px(px(12.))
                 .border_b_1()
                 .border_color(self.edge().opacity(0.6))
-                .child(label)
+                .when(show_label, |s| s.child(label))
                 .child(controls),
         )
         .child(
@@ -304,8 +315,8 @@ impl Workspace {
                             row()
                                 .min_w_full()
                                 .min_h_full()
-                                .w(px(w * scale + 32.))
-                                .h(px(h * scale + 32. + lane))
+                                .w(px(w * scale + pad))
+                                .h(px(h * scale + pad + lane))
                                 .pb(px(lane))
                                 .justify_center()
                                 .child(img(frame).w(px(w * scale)).h(px(h * scale)).flex_none()),
