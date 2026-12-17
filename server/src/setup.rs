@@ -135,7 +135,7 @@ impl Setup {
             Some("Semantic prefix") => Naming::Semantic,
             _ => Naming::Static(
                 pref("worktree-prefix")
-                    .unwrap_or("t3")
+                    .unwrap_or("g3")
                     .split('/')
                     .map(|part| clean_segment(part, true))
                     .filter(|s| !s.is_empty())
@@ -160,7 +160,7 @@ impl Setup {
         *branch = match &self.naming {
             Naming::Static(prefix) if prefix.is_empty() => token.to_owned(),
             Naming::Static(prefix) => format!("{prefix}/{token}"),
-            _ => format!("t3/{token}"),
+            _ => format!("g3/{token}"),
         };
         Ok(())
     }

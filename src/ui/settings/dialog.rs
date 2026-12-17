@@ -5,7 +5,7 @@ use super::*;
 // per-project, provider and navigation data in this map.
 const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     ("nav.", "true", "Navigation entries"),
-    ("theme-name", "T3 Code", "Theme"),
+    ("theme-name", "G3 Code", "Theme"),
     ("scheme", "System", "Follow system"),
     ("theme-light", "", "Theme mix"),
     ("theme-dark", "", "Theme mix"),
@@ -122,7 +122,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     (
         "pull-request-links",
         "true",
-        "Open pull requests in T3 Code",
+        "Open pull requests in G3 Code",
     ),
 ];
 
@@ -400,7 +400,7 @@ impl Workspace {
                 "Confirm",
             )
         } else {
-            ("T3 Connect","T3 Connect sign-in requires the original T3 Code app. To connect another G3 Code server, open Environments and choose Add environment.".to_owned(),"Learn more")
+            ("G3 Connect","G3 Connect is unavailable in this build. To connect another G3 Code server, open Environments and choose Add environment.".to_owned(),"Learn more")
         };
         let body = col()
             .id("settings-confirmation")

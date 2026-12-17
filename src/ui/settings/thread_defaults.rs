@@ -1742,7 +1742,7 @@ impl Workspace {
             (
                 "Workspace",
                 if project.is_none() {
-                    "Where new threads start. Projects and their t3.json can override it."
+                    "Where new threads start. Projects and their g3.json can override it."
                 } else {
                     "Where new threads in this project start."
                 },
@@ -1844,7 +1844,7 @@ impl Workspace {
             WORKSPACE => "Current checkout",
             "worktree-submodules" => "Recursive",
             "worktree-from-remote" => "On",
-            "worktree-prefix" => "t3",
+            "worktree-prefix" => "g3",
             "branch-naming" => "Static prefix",
             "cleanup-mode" => "Inherit",
             "idle-compaction" => "When you return",
@@ -1929,10 +1929,19 @@ impl Workspace {
         let from_file = self
             .project_file_setting(project, key)
             .filter(|_| !overridden && environment.is_none());
+        let legacy_config = file_backed
+            && project.is_some_and(|id| {
+                self.state
+                    .projects
+                    .iter()
+                    .any(|p| p.id == id && p.file_defaults.legacy_config)
+            });
+        let config = if legacy_config { "t3.json" } else { "g3.json" };
         let mut summary: String = if overridden {
             "Overridden for this project".into()
         } else if from_file.is_some() {
-            "Inherited from the repository's t3.json".into()
+            self.tr("Inherited from the repository's g3.json")
+                .replace("g3.json", config)
         } else if project.is_some() {
             format!("Inherited from {}", self.machine())
         } else if environment.is_some() {
@@ -2058,7 +2067,7 @@ impl Workspace {
             }
             layers.push(("Environment", environment));
             if file_backed && project.is_some() {
-                layers.push(("t3.json", from_file.map(str::to_owned)));
+                layers.push((config, from_file.map(str::to_owned)));
             }
             layers.push(("Default", Some(base.to_string())));
             let mut found = false;

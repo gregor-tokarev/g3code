@@ -494,6 +494,7 @@ async fn execute(
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
         "CODEX_TOOL_CALL_ID",
+        "G3CODE_THREAD_ID",
         "T3CODE_THREAD_ID",
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",

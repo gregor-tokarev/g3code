@@ -225,7 +225,7 @@ impl Workspace {
         if f.http {
             let mut oauth=col().gap(px(12.)).flex_none().child(row().font_weight(weight()).justify_between().child("Client registration").child(self.server_segment(true,f.manual,cx)))
                 .child(small().text_color(self.dim()).line_height(px(16.)).child(if f.manual{
-                    "Use a client you registered with the server, for servers such as Google's that don't let T3 Code register one."
+                    "Use a client you registered with the server, for servers such as Google's that don't let G3 Code register one."
                 }else{
                     "Use the server's own authentication headers. You can also enter your OAuth client details."
                 }));
@@ -270,13 +270,13 @@ impl Workspace {
                 "Save",
             ),
             Mode::Import => (
-                format!("Add {name} to T3 Code"),
-                "Every agent gets it from T3 Code. The agent's own config stays as it is.",
+                format!("Add {name} to G3 Code"),
+                "Every agent gets it from G3 Code. The agent's own config stays as it is.",
                 "Add server",
             ),
             Mode::Remove => (
                 format!("Remove {name}?"),
-                "Agents stop getting it from T3 Code.",
+                "Agents stop getting it from G3 Code.",
                 "Remove",
             ),
         };

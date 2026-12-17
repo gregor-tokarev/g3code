@@ -38,6 +38,11 @@ retained = {
 }
 
 
+def branded(text):
+    # The account confirmation domain belongs to the upstream service.
+    return re.sub(r"t3(?!\.chat)", "g3", text.replace("T3", "G3"))
+
+
 def plain(message):
     if isinstance(message, str):
         return message
@@ -89,7 +94,7 @@ for path in sorted(source.glob("*.json")):
             continue
         text = plain(messages.get(key))
         if label and text and label != text:
-            labels[label] = text
+            labels[branded(label)] = branded(text)
     for label, key in settings_ids.items():
         if english.get(key) == label:
             labels[label] = plain(messages.get(key)) or label

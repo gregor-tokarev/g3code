@@ -949,8 +949,8 @@ impl Workspace {
             let (heading,message,action)=match form {
                 Some(Form::Rename(endpoint,_))=>("Rename environment",endpoint.label(),"Save"),
                 Some(Form::Forget(endpoint))=>("Forget environment?",format!("Disconnect from {} and remove it from this device? Projects and history stay on that machine.",endpoint.label()),"Forget"),
-                Some(Form::Local(true))=>("Turn off local environment?","T3 Code will stop running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and remote environments are unaffected.".to_owned(),"Turn off"),
-                _=>("Turn on local environment?","T3 Code will start a server on this computer. Your projects, history, and remote environments are unaffected.".to_owned(),"Turn on")
+                Some(Form::Local(true))=>("Turn off local environment?","G3 Code will stop running a server on this computer. Any agents and terminals running here will stop, and other devices will no longer be able to connect to this computer. Your projects, history, and remote environments are unaffected.".to_owned(),"Turn off"),
+                _=>("Turn on local environment?","G3 Code will start a server on this computer. Your projects, history, and remote environments are unaffected.".to_owned(),"Turn on")
             };
             col()
                 .child(

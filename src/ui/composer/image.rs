@@ -15,7 +15,7 @@ fn image_id(path: &Path) -> Option<Id> {
 fn link(path: &Path) -> Option<String> {
     let id = image_id(path)?;
     let name = format!("image.{}", path.extension()?.to_str()?);
-    Some(format!("![{name}](t3-context://v1/image/image_{id})"))
+    Some(format!("![{name}](g3-context://v1/image/image_{id})"))
 }
 
 fn token_id(token: &str) -> Option<Id> {

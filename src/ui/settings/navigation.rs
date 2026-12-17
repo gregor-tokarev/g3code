@@ -1542,7 +1542,7 @@ impl Workspace {
             .when(!compact && !expanded, |s| {
                 let offline = self.preferences.environment.offline();
                 let label = if !offline {
-                    "Sign in to T3 Connect"
+                    "Sign in to G3 Connect"
                 } else if self.preferences.environment.retry_feedback.is_some() {
                     "You appear to be offline."
                 } else {

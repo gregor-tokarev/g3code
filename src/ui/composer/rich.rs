@@ -251,9 +251,9 @@ pub(in crate::ui) fn observe(
                 });
                 let has_links = text.contains("model:")
                     || text.contains("](/")
-                    || text.contains("t3-context://v1/image/")
-                    || text.contains("t3-context://v1/thread/")
-                    || text.contains("t3-citation://v1/")
+                    || text.contains("-context://v1/image/")
+                    || text.contains("-context://v1/thread/")
+                    || text.contains("-citation://v1/")
                     || text.contains("[[terminal:");
                 let needs_format = has_links
                     || rich

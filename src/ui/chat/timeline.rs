@@ -1424,8 +1424,8 @@ impl Workspace {
                             .text_color(self.fg().opacity(0.8))
                             .child(
                                 svg()
-                                    .path("t3-wordmark.svg")
-                                    .w(px(16.))
+                                    .path("g3-wordmark.svg")
+                                    .w(px(18.))
                                     .h(px(10.))
                                     .text_color(self.dim().opacity(0.7)),
                             )

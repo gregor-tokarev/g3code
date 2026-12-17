@@ -22,7 +22,7 @@ impl Workspace {
         });
         let mut rows=col().flex_none().w_full().child(self.settings_row(
             "Workflows",
-            "Run multi-step workflows from files in the workflows folder of this server's T3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again.",
+            "Run multi-step workflows from files in the workflows folder of this server's G3 home. Open them from the command palette. While off, nothing in that folder runs; runs wait until it is on again.",
             self.lab_switch("workflows", enabled, allowed, cx, move |this, _| {
                 this.configure_workflows(!enabled, keep);
             }).aria_label("Workflows")

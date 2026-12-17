@@ -1121,8 +1121,8 @@ impl Workspace {
         let face = text.resolve_font(&font(family.to_owned()));
         let mut used = 0.;
         let short;
-        let value = if value.contains("t3-citation://v1/")
-            || value.contains("t3-context://v1/image/")
+        let value = if value.contains("-citation://v1/")
+            || value.contains("-context://v1/image/")
             || value.contains("[[terminal:")
         {
             used = api::message_links(value).len() as f32 * 34.;

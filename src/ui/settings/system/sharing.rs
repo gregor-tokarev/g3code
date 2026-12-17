@@ -200,13 +200,13 @@ impl Workspace {
         if self.preferences.environment.offline() {
             for (label, detail, first) in [
                 (
-                    "T3 Connect",
-                    "Make this environment available to your other devices through T3 Connect.",
+                    "G3 Connect",
+                    "Make this environment available to your other devices through G3 Connect.",
                     true,
                 ),
                 (
                     "Publish agent activity",
-                    "Send activity to mobile notifications and Live Activities without T3 Connect.",
+                    "Send activity to mobile notifications and Live Activities without G3 Connect.",
                     false,
                 ),
             ] {
@@ -218,8 +218,8 @@ impl Workspace {
         } else {
             items.push(
                 self.settings_row(
-                    "T3 Connect",
-                    "T3 Connect accounts require the original T3 Code client.",
+                    "G3 Connect",
+                    "G3 Connect is unavailable in this build.",
                     self.settings_button("connect-info", cx, |this, _, _| {
                         this.preferences.dialog = Some(Dialog::Connect)
                     })

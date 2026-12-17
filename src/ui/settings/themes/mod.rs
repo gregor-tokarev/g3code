@@ -262,7 +262,7 @@ impl Workspace {
                     .strip_prefix("user:")
                     .is_some_and(|id| ids.contains(id))
             {
-                *selected = "T3 Code".into();
+                *selected = "G3 Code".into();
             }
         }
         self.save_device_theme();

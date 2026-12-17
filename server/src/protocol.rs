@@ -103,6 +103,8 @@ pub struct HistoryProject {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectFileDefaults {
+    #[serde(default)]
+    pub legacy_config: bool,
     pub worktree: Option<bool>,
     pub submodules: Option<Submodules>,
 }

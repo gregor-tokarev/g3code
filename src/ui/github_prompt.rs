@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REPOSITORY: &str = "https://github.com/pingdotgg/t3code";
+const REPOSITORY: &str = "https://github.com/gregor-tokarev/g3code";
 const THRESHOLD: u8 = 6;
 const IDLE: Duration = Duration::from_secs(30);
 
@@ -228,7 +228,7 @@ impl Workspace {
                         } else {
                             0xffbf00
                         })))
-                        .child("Enjoying T3 Code?"),
+                        .child("Enjoying G3 Code?"),
                 )
                 .child(
                     div()

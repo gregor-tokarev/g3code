@@ -101,13 +101,15 @@ impl Refs {
             .map(|s| s.trim_end_matches('\n').to_owned())
             .filter(|s| !s.is_empty())
         };
-        if let Some(full) = config("t3-merge-base-ref")
+        if let Some(full) = config("g3-merge-base-ref").or_else(|| config("t3-merge-base-ref"))
             && (full.starts_with("refs/heads/") || full.starts_with("refs/remotes/"))
             && self.resolve(&full).is_some()
         {
             return Some(full);
         }
-        let configured = config("t3-merge-base").or_else(|| config("gh-merge-base"));
+        let configured = config("g3-merge-base")
+            .or_else(|| config("t3-merge-base"))
+            .or_else(|| config("gh-merge-base"));
         let tracked = |name: &str| {
             self.tracked
                 .get(name)

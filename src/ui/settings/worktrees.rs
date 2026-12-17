@@ -155,16 +155,16 @@ impl Workspace {
         let (label, detail, placeholder, default) = if key == LOCATION {
             (
                 "Worktree location",
-                r"Folder where new worktrees are created, on any drive, such as D:\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the T3 home folder.",
+                r"Folder where new worktrees are created, on any drive, such as D:\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the G3 home folder.",
                 "Default",
                 "",
             )
         } else {
             (
                 "Branch prefix",
-                "For example, t3 or t3/ produces t3/add-search. Leave empty for no prefix.",
+                "For example, g3 or g3/ produces g3/add-search. Leave empty for no prefix.",
                 "No prefix",
-                "t3",
+                "g3",
             )
         };
         let current = self.thread_preference(key, default).to_owned();
@@ -272,7 +272,7 @@ impl Workspace {
         if self.preferences.expanded.contains("more-worktree") {
             creation.push(self.thread_row(
                 (SUBMODULES, "Submodules"),
-                if scoped { "How new worktrees in this project populate git submodules." } else { "How new worktrees populate git submodules. Projects and their t3.json can override it." },
+                if scoped { "How new worktrees in this project populate git submodules." } else { "How new worktrees populate git submodules. Projects and their g3.json can override it." },
                 self.choice(SUBMODULES,self.thread_preference(SUBMODULES,"Recursive"), &["Recursive","Top level only","Skip"],160.,cx),
                 self.reset_worktree(SUBMODULES,cx),
                 window,
@@ -393,7 +393,7 @@ impl Workspace {
         let mut branch = self.start_worktree(cx);
         if self.checkout_setting(NAMING) == Some(CUSTOM) {
             // The server will supply the exact generated name before checkout.
-            branch = format!("t3/worktree-{}", Id::new_v4().simple());
+            branch = format!("g3/worktree-{}", Id::new_v4().simple());
         }
         if let Some(problem) = self.worktree_problem(&branch) {
             return Err(problem.into());
@@ -449,7 +449,7 @@ impl Workspace {
                 .unwrap_or("feat")
         } else {
             self.checkout_setting(PREFIX)
-                .unwrap_or("t3")
+                .unwrap_or("g3")
                 .trim()
                 .trim_end_matches('/')
         };

@@ -186,7 +186,7 @@ impl Workspace {
                             .any(|t| t.id == id && t.in_collection(&collection))
                         && !items.iter().any(|t| t.id == id)
                     {
-                        prefs.insert(key.into(), "T3 Code".into());
+                        prefs.insert(key.into(), "G3 Code".into());
                     }
                 }
                 s.write_theme_library(&next);

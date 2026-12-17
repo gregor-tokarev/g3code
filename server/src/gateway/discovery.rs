@@ -35,7 +35,10 @@ fn file(path: PathBuf, codex: bool) -> Option<Value> {
     }
 }
 fn parse(name: &str, agent: &'static str, def: &Value) -> Option<Found> {
-    if matches!(name, "t3-code" | "t3-code-direct") {
+    if matches!(
+        name,
+        "g3-code" | "g3-code-direct" | "t3-code" | "t3-code-direct"
+    ) {
         return None;
     }
     let codex = agent == "Codex";

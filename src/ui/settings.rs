@@ -484,7 +484,10 @@ impl Workspace {
                     .unwrap_or(fallback);
             }
         }
-        lookup(key).unwrap_or(fallback)
+        match (key, lookup(key)) {
+            ("link-target", Some("T3 Code")) => "G3 Code",
+            (_, value) => value.unwrap_or(fallback),
+        }
     }
     pub(super) fn quit_shortcut_mode(&self) -> &'static str {
         match self.preference("quit-shortcut", DEFAULT_QUIT_SHORTCUT) {

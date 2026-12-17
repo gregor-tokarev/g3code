@@ -19,7 +19,7 @@ cargo build --locked --profile dist --workspace
 
 Click **Start** on the welcome screen or choose **Start without an agent** to explore. Once an agent is ready, choose **Add project** or **Start without a project**, type a message and press Enter. The app starts in Supervised mode. Agent CLIs control their own permissions and sandboxing. Only use agents and workspaces you trust.
 
-The native window uses the upstream T3 Code label for visual comparison. The executable, installed app and data directory are named G3 Code. The macOS package is for Apple Silicon and is ad-hoc signed. It has no Apple notarization. The Linux package needs an amd64 system with glibc 2.43 or newer. Build from source on older distributions.
+The macOS package is for Apple Silicon and is ad-hoc signed. It has no Apple notarization. The Linux package needs an amd64 system with glibc 2.43 or newer. Build from source on older distributions.
 
 | Action | Shortcut on Linux |
 | --- | --- |
@@ -65,7 +65,7 @@ To try delegation, enable and sign into Codex and Claude on the chosen machine. 
 
 Turning off **Local environment** stops the local desktop engine. With no other host open the desktop shows the environment picker. The choice persists. Enable the switch there to reopen local projects. A CLI command can still launch an independent local engine when the desktop engine is off.
 
-**Settings → Sharing & access** shows the current connection and its permissions. Choose **Create link**, enter an optional name and select permissions. A new link replaces the last unused link. Paste the copied link into **Remote link → Host** within five minutes. Each link works once. Use it locally or through a private tunnel that forwards the same loopback port. Close the host window or revoke the client to end access. MCP configurations copied here are read-only. G3 has its own protocol and cannot pair with T3 Connect.
+**Settings → Sharing & access** shows the current connection and its permissions. Choose **Create link**, enter an optional name and select permissions. A new link replaces the last unused link. Paste the copied link into **Remote link → Host** within five minutes. Each link works once. Use it locally or through a private tunnel that forwards the same loopback port. Close the host window or revoke the client to end access. MCP configurations copied here are read-only. G3 Connect is unavailable in this build. G3 uses its own protocol and cannot pair with the upstream service.
 
 Only grant access to people you trust. Even read-only clients can see conversations and drafts. Agent, provider, Git, terminal and file operations can act with the server account’s privileges. App permissions do not sandbox a shell or a full-access agent.
 
@@ -111,6 +111,10 @@ In a terminal, select text, right-click and choose **Add to chat**. Open the exc
 
 **Ctrl+U** opens Usage. Choose a period, metric or provider. You can set custom model prices or return to automatic pricing. The estimates depend on the usage reported by agents.
 
+Place project defaults, actions and repository exclusions in `g3.json` at the checkout root. G3 reads `t3.json` only when `g3.json` is absent. It does not merge the files.
+
+Set `G3CODE_TERMINAL_SHELL` to choose a shell for new terminals. G3 also accepts `G3_TERMINAL_SHELL` and `T3CODE_TERMINAL_SHELL`, in that order. Project terminals export `G3CODE_PROJECT_ROOT` and, in a separate worktree, `G3CODE_WORKTREE_PATH`. Existing scripts can keep using the corresponding `T3CODE_` variables.
+
 In **Settings → Worktrees**, choose a destination and branch prefix. Under **Advanced**, choose whether to initialize Git submodules. G3 defaults to Skip. Initialization can download other repositories. **Create worktree** previews the branch and folder before moving the current conversation. **Start from remote** uses the tracked branch or a branch with the same name on origin. It uses the local commit if that branch is absent. A connection error stops creation.
 
 **Settings → Scheduled tasks → New task** opens an editor with its own prompt. Choose a single date, selected weekdays at a fixed time, or an interval. One-time dates use the desktop’s time zone. Repeating clock times use the server’s time zone. **Enabled** controls automatic runs. The three-dot menu lets you edit, run now or delete a task. Running a paused task manually leaves it paused.
@@ -133,7 +137,7 @@ Type `@` for files, projects, threads or models, `/` for actions and `$` for ski
 
 ## Persistent server
 
-By default, the desktop owns the engine and stops it on exit. To share a workspace with other clients or run scheduled prompts when the desktop closes, start the standalone server. The server and embedded mode each require exclusive ownership of their data directory. The default is `~/.g3code`. Set `G3_HOME` to choose another. Use a private directory, separate from your source code and T3 data. Conversation history, paths and drafts are stored on disk in plain text.
+By default, the desktop owns the engine and stops it on exit. To share a workspace with other clients or run scheduled prompts when the desktop closes, start the standalone server. The server and embedded mode each require exclusive ownership of their data directory. The default is `~/.g3code`. Set `G3_HOME` to choose another. Use a private directory, separate from your source code and any upstream app data. Conversation history, paths and drafts are stored on disk in plain text.
 
 G3 creates its data directory with mode `0700`. If you supply an existing directory, your user must own it and neither the group nor other users may have write access. Otherwise the desktop cannot open `desktop.sock` and a local CLI may report that the workspace is already in use.
 
@@ -154,7 +158,7 @@ The same port accepts MCP JSON-RPC POSTs at `/mcp` with bearer authorization. Op
 
 ## CLI and data
 
-**Settings → About → t3 command** can install an optional `t3` link to the current G3 desktop executable in `~/.local/bin` or `~/bin`. It runs the G3 commands below. G3 leaves an existing T3 Code command in place. If the directory is missing from your shell's PATH, **Add to PATH** can append a line to the startup file for Bash on Linux, Zsh or Fish. **Remove** deletes the link to this executable and leaves your PATH unchanged. The command uses G3's own data and protocol.
+**Settings → About → g3 command** can install an optional `g3` link to the current G3 desktop executable in `~/.local/bin` or `~/bin`. It runs the G3 commands below. Existing `t3` links stay in place. If the directory is missing from your shell's PATH, **Add to PATH** can append a line to the startup file for Bash on Linux, Zsh or Fish. **Remove** deletes the link to this executable and leaves your PATH unchanged. The command uses G3's own data and protocol.
 
 ```sh
 g3code --help
@@ -167,7 +171,7 @@ g3code import /path/to/session.jsonl --project PROJECT_UUID
 g3code stop THREAD_UUID
 ```
 
-These examples assume the distribution binaries are on PATH. The local CLI first checks for a desktop using the same data directory and user account. If the desktop owns the workspace, the CLI sends commands to its local socket. With a desktop or standalone server, omit `--wait` to return after acceptance. A CLI that starts its own engine waits for the turn. If another turn needs an answer, the CLI reports the queued message ID and exits. Answer the earlier question in its own thread. The queued message stays in place. Import reads visible text from Codex, Claude or Pi JSONL into a new conversation. It keeps the first prompt and up to 199 recent messages. The first new turn starts a fresh agent session using a shortened transcript. Review the imported context before sending. Folder discovery reads agent session files on the current server. G3 does not migrate an upstream T3 database.
+These examples assume the distribution binaries are on PATH. The local CLI first checks for a desktop using the same data directory and user account. If the desktop owns the workspace, the CLI sends commands to its local socket. With a desktop or standalone server, omit `--wait` to return after acceptance. A CLI that starts its own engine waits for the turn. If another turn needs an answer, the CLI reports the queued message ID and exits. Answer the earlier question in its own thread. The queued message stays in place. Import reads visible text from Codex, Claude or Pi JSONL into a new conversation. It keeps the first prompt and up to 199 recent messages. The first new turn starts a fresh agent session using a shortened transcript. Review the imported context before sending. Folder discovery reads agent session files on the current server. G3 does not migrate an upstream database.
 
 ## Layout
 

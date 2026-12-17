@@ -681,8 +681,17 @@ impl Server {
                 {
                     job.finish_naming(path, branch);
                 }
-                let defaults = matches!(&value, Ok(WorkspaceResult::Saved(path, _)) if path == std::path::Path::new("t3.json") || path == &cwd.join("t3.json"))
-                    .then(|| workspace::project_defaults(&cwd));
+                let defaults = match &value {
+                    Ok(WorkspaceResult::Saved(path, _))
+                        if matches!(
+                            path.strip_prefix(&cwd).unwrap_or(path).to_str(),
+                            Some("g3.json" | "t3.json")
+                        ) =>
+                    {
+                        Some(workspace::project_defaults(&cwd))
+                    }
+                    _ => None,
+                };
                 let mut e = inner.lock().unwrap();
                 if let Some(defaults) = defaults {
                     e.apply_file_defaults(&cwd, defaults);

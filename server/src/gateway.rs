@@ -171,7 +171,10 @@ impl Entry {
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-            || matches!(name.as_str(), "t3-code" | "t3-code-direct")
+            || matches!(
+                name.as_str(),
+                "g3-code" | "g3-code-direct" | "t3-code" | "t3-code-direct"
+            )
         {
             return Err(Problem(
                 Name,
@@ -181,7 +184,7 @@ impl Entry {
         if taken {
             return Err(Problem(
                 Name,
-                "T3 Code already has a server with this name.",
+                "G3 Code already has a server with this name.",
             ));
         }
         if self.http {

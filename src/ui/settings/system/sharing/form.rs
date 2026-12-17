@@ -99,12 +99,12 @@ const PERMISSIONS: [(Option<Scope>, &str, &str); 17] = [
     (
         None,
         "Manage relay",
-        "Update relay preferences or unlink T3 Connect.",
+        "Update relay preferences or unlink G3 Connect.",
     ),
     (
         None,
         "Configure relay (admin)",
-        "Set up or replace T3 Connect, including its trusted pairing credential issuer.",
+        "Set up or replace G3 Connect, including its trusted pairing credential issuer.",
     ),
 ];
 
@@ -225,7 +225,7 @@ impl Workspace {
                 .child(text)
         };
         if self.client.sharing.is_none() {
-            return panel.child(label("T3 Connect is not available in this build."));
+            return panel.child(label("G3 Connect is not available in this build."));
         }
         let copy = self.preferences.discovery.control(&"mcp-copy".into(), cx);
         panel.child(
@@ -233,7 +233,7 @@ impl Workspace {
                 .child(label("Use a local MCP client"))
                 .child(col().w_full().text_size(px(14.)).line_height(px(20.))
                     .whitespace_normal().gap(px(4.)).text_color(self.dim())
-                    .child("Copy a read-only configuration for an app running on this machine. Cloud access through T3 Connect is unavailable.")
+                    .child("Copy a read-only configuration for an app running on this machine. Cloud access through G3 Connect is unavailable.")
                     .child("Revoke others invalidates the credential for every app using this configuration."))
                 .child(self.settings_control("confirm-access", cx, Self::copy_mcp_config)
                     .track_focus(&copy)
@@ -490,7 +490,7 @@ impl Workspace {
         let heading = if pairing {
             "Create pairing link".to_owned()
         } else {
-            format!("Use T3 Code in another app (MCP) · {}", self.machine())
+            format!("Use G3 Code in another app (MCP) · {}", self.machine())
         };
         let mut card = col()
             .id("access-card")

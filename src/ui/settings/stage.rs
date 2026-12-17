@@ -64,7 +64,7 @@ impl Workspace {
             "Nightly artwork" => true,
             _ => return None,
         };
-        let current = self.preference("theme-name", "T3 Code");
+        let current = self.preference("theme-name", "G3 Code");
         let theme = THEMES.iter().position(|name| *name == current)?;
         let image = stage_image(
             nightly,
@@ -94,7 +94,7 @@ impl Workspace {
             .size(px(20.))
             .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
         });
-        let description = if reset.is_some() && self.preference("theme-name", "T3 Code") == "Custom"
+        let description = if reset.is_some() && self.preference("theme-name", "G3 Code") == "Custom"
         {
             "Only built-in themes show artwork."
         } else {
@@ -116,7 +116,7 @@ impl Workspace {
 }
 
 const NIGHTLY: [[&str; 10]; 12] = [
-    // t3-code
+    // g3-code
     [
         "#4ea4ff", "#696fea", "#a85bea", "#e4eaff", "#5165d8", "#283075", "#c8d7ff", "#32155b",
         "#151443", "#07152f",
@@ -125,7 +125,7 @@ const NIGHTLY: [[&str; 10]; 12] = [
         "#4ea4ff", "#696fea", "#a85bea", "#e4eaff", "#5165d8", "#283075", "#c8d7ff", "#32155b",
         "#151443", "#07152f",
     ],
-    // t3-chat
+    // g3-chat
     [
         "#ffe6f6", "#ac56a2", "#a562c5", "#ffebf9", "#ffe6f6", "#ac56a2", "#ffebf9", "#753f88",
         "#4f2671", "#2a1b4b",
@@ -173,7 +173,7 @@ const NIGHTLY: [[&str; 10]; 12] = [
 ];
 
 const BLUEPRINT: [[&str; 11]; 12] = [
-    // t3-code
+    // g3-code
     [
         "#67c2ff", "#347ff8", "#1538d0", "#d4f6ff", "#65c8ff", "#7c8bff", "#ddf7ff", "#d2ffff",
         "#48dcf5", "#d9d8ff", "#eaf6ff",
@@ -182,7 +182,7 @@ const BLUEPRINT: [[&str; 11]; 12] = [
         "#3a7ad1", "#2050ae", "#101f6e", "#d4f6ff", "#65c8ff", "#7c8bff", "#ddf7ff", "#d2ffff",
         "#48dcf5", "#d9d8ff", "#eaf6ff",
     ],
-    // t3-chat
+    // g3-chat
     [
         "#f28ac1", "#cb3e86", "#73194f", "#ffe6f6", "#ff82bc", "#c67bf1", "#ffe7f8", "#ffe6f6",
         "#ff82bc", "#ffe6f6", "#ffe7f8",

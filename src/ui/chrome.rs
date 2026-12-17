@@ -63,9 +63,9 @@ impl AssetSource for ChromeAssets {
         use std::sync::{LazyLock, Mutex};
         static CACHE: LazyLock<Mutex<HashMap<String, Option<&'static [u8]>>>> =
             LazyLock::new(|| Mutex::new(HashMap::new()));
-        if path == "t3-wordmark.svg" {
+        if path == "g3-wordmark.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../../assets/t3-wordmark.svg"
+                "../../assets/g3-wordmark.svg"
             ))));
         }
         let cacheable = path.starts_with("icons/")
@@ -964,7 +964,7 @@ impl Workspace {
                             self.button_base("home", Act::Home, cx)
                                 .tab_index(0)
                                 .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
-                                .aria_label("T3 Code home")
+                                .aria_label("G3 Code home")
                                 .when(cfg!(target_os = "linux"), |s| {
                                     s.capture_any_mouse_down(cx.listener(Self::title_edit_menu))
                                 })
@@ -974,8 +974,8 @@ impl Workspace {
                                 .gap(px(3.))
                                 .child(
                                     svg()
-                                        .path("t3-wordmark.svg")
-                                        .w(px(17.))
+                                        .path("g3-wordmark.svg")
+                                        .w(px(18.))
                                         .h(px(10.))
                                         .text_color(if illustrated {
                                             rgb(0xffffff)

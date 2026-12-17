@@ -494,7 +494,7 @@ impl Workspace {
                 self.show_menu(menu, window, cx);
             }
             A::Triage => {
-                self.create_draft(None, None, Some(InitialDraft { pull:None,text: "Help me investigate a T3 Code problem. Ask me what happened and how to reproduce it. Draft an issue for review before posting anything.\n\n".into(), source: None }));
+                self.create_draft(None, None, Some(InitialDraft { pull:None,text: "Help me investigate a G3 Code problem. Ask me what happened and how to reproduce it. Draft an issue for review before posting anything.\n\n".into(), source: None }));
             }
             A::ApplySelection(operation) => self.apply_thread_selection(operation, window, cx),
             A::MarkUnread(id) => {

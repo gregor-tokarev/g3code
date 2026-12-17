@@ -496,7 +496,7 @@ impl Workspace {
                         .child(label("Theme file"))
                         .child(small().truncate().text_color(self.dim()).child(
                             form.file.clone().unwrap_or_else(|| {
-                                "Drop T3 Code or VS Code .json files".to_owned()
+                                "Drop G3 Code or VS Code .json files".to_owned()
                             }),
                         )),
                 )

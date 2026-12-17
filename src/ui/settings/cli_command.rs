@@ -1,5 +1,5 @@
 //! Manage only a user-selected alias for this desktop's CLI. The original
-//! desktop can be installed alongside this one, including a different t3.
+//! desktop and any existing command links can stay installed alongside it.
 use super::*;
 use anyhow::{Context as _, Result, bail, ensure};
 use std::{
@@ -49,9 +49,9 @@ impl Startup {
 
     fn for_link(home: &Path, link: &Path) -> Option<Self> {
         // Only fixed, home-relative directory names enter shell source.
-        let directory = if link == home.join(".local/bin/t3") {
+        let directory = if link == home.join(".local/bin/g3") {
             "$HOME/.local/bin"
-        } else if link == home.join("bin/t3") {
+        } else if link == home.join("bin/g3") {
             "$HOME/bin"
         } else {
             return None;
@@ -136,8 +136,8 @@ fn manage(action: Action, welcome: bool) -> Result<Status> {
         .collect::<Vec<_>>();
     locations.sort_by_key(|p| dirs.iter().position(|dir| dir == p).unwrap_or(usize::MAX));
     let ours = |p: &Path| fs::read_link(p).is_ok_and(|target| target == executable);
-    let installed = locations.iter().map(|p| p.join("t3")).find(|p| ours(p));
-    let first = dirs.iter().map(|p| p.join("t3")).find(|p| {
+    let installed = locations.iter().map(|p| p.join("g3")).find(|p| ours(p));
+    let first = dirs.iter().map(|p| p.join("g3")).find(|p| {
         p.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     });
@@ -151,7 +151,7 @@ fn manage(action: Action, welcome: bool) -> Result<Status> {
         if !welcome {
             return None;
         }
-        locations.iter().map(|dir| dir.join("t3")).find(|link| {
+        locations.iter().map(|dir| dir.join("g3")).find(|link| {
             fs::symlink_metadata(link)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         })
@@ -172,17 +172,17 @@ fn manage(action: Action, welcome: bool) -> Result<Status> {
         Action::Install => {
             ensure!(
                 conflict.is_none(),
-                "A different t3 command is already on PATH."
+                "A different g3 command is already on PATH."
             );
             if installed.is_none() {
                 // symlink fails without replacing an existing file, even a broken link.
                 if !locations.iter().any(|dir| {
                     fs::create_dir_all(dir)
-                        .and_then(|_| symlink(&executable, dir.join("t3")))
+                        .and_then(|_| symlink(&executable, dir.join("g3")))
                         .is_ok()
                 }) {
                     bail!(
-                        "Cannot install t3 in ~/.local/bin or ~/bin. Check for existing files and folder permissions."
+                        "Cannot install g3 in ~/.local/bin or ~/bin. Check for existing files and folder permissions."
                     );
                 }
             }
@@ -201,16 +201,16 @@ fn manage(action: Action, welcome: bool) -> Result<Status> {
                     action == Action::WelcomeSetup,
                     "Install the command before adding it to PATH."
                 );
-                let link = candidate.context("No free location for the t3 command.")?;
+                let link = candidate.context("No free location for the g3 command.")?;
                 fs::create_dir_all(link.parent().context("Missing command folder")?)?;
-                symlink(&executable, &link).context("Cannot install t3 without replacing an existing file. Check the folder permissions.")?;
+                symlink(&executable, &link).context("Cannot install g3 without replacing an existing file. Check the folder permissions.")?;
                 if let Err(error) = setup.append() {
                     // Keep an existing command intact if the shell edit fails.
                     if ours(&link) {
                         fs::remove_file(link)?;
                     }
                     return Err(error.context(
-                        "Could not add t3 to PATH. Check shell configuration permissions.",
+                        "Could not add g3 to PATH. Check shell configuration permissions.",
                     ));
                 }
             }
@@ -270,12 +270,12 @@ impl Workspace {
             let file = setup.display_file();
             if setup.added {
                 format!(
-                    "Added to {}. Open a new terminal to use t3.",
+                    "Added to {}. Open a new terminal to use g3.",
                     file.display()
                 )
             } else {
                 format!(
-                    "Use t3 from any terminal. Adds one line to {}.",
+                    "Use g3 from any terminal. Adds one line to {}.",
                     file.display()
                 )
             }
@@ -292,7 +292,7 @@ impl Workspace {
                 div()
                     .max_w_full()
                     .flex_none()
-                    .when(matches!(word, "t3" | "t3."), |s| {
+                    .when(matches!(word, "g3" | "g3."), |s| {
                         s.font_family(typography::MONO)
                     })
                     .child(word.to_owned())
@@ -330,7 +330,7 @@ impl Workspace {
                                 this.manage_cli_command(Action::WelcomeSetup, cx);
                             },
                         )
-                        .aria_label("Add the G3 Code t3 command to PATH")
+                        .aria_label("Add the G3 Code g3 command to PATH")
                         .text_color(self.fg())
                         .when(narrow, |s| s.h(px(28.)).text_size(px(14.)))
                         .when(busy, |s| s.opacity(0.6).cursor_default()),
@@ -349,7 +349,7 @@ impl Workspace {
             error.clone()
         } else if let Some(other) = conflict {
             format!(
-                "Another t3 at {} runs first in a new terminal. This build leaves it in place.",
+                "Another g3 at {} runs first in a new terminal. This build leaves it in place.",
                 other.display()
             )
         } else if let Some(link) = installed {
@@ -360,7 +360,7 @@ impl Workspace {
             } else if setup.is_some() {
                 "Installed at {path}, which is not on your PATH yet."
             } else {
-                "Installed at {path}, which is not on your PATH yet. Add its folder to your PATH to run `t3`."
+                "Installed at {path}, which is not on your PATH yet. Add its folder to your PATH to run `g3`."
             };
             let mut text = self
                 .localized(template)
@@ -370,7 +370,7 @@ impl Workspace {
             }
             text
         } else {
-            "Run this app’s CLI as `t3` from any terminal.".into()
+            "Run this app’s CLI as `g3` from any terminal.".into()
         };
         let button = |name: &'static str, action, disabled: bool| {
             let hover = self.over();
@@ -420,6 +420,6 @@ impl Workspace {
                     conflict.is_some() || status.is_none(),
                 )
             });
-        self.settings_row("t3 command", description, buttons)
+        self.settings_row("g3 command", description, buttons)
     }
 }

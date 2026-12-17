@@ -498,7 +498,7 @@ fn searchable(m: &Message) -> std::borrow::Cow<'_, str> {
 // Markdown, source previews and image names are not part of thread search.
 fn linked_prompt(m: &Message) -> Option<&str> {
     if !matches!(m.role, api::Role::User)
-        || !(m.text.contains("t3-citation://v1/") || m.text.contains("t3-context://v1/image/"))
+        || !(m.text.contains("-citation://v1/") || m.text.contains("-context://v1/image/"))
     {
         return None;
     }

@@ -169,7 +169,7 @@ impl Workspace {
         let workflows = self.workflow_labs(window, cx);
         vec![self.scope_row(false,cx),self.section("Beta",vec![
             self.toggle("group","Boring sidebar (group by project)","Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",self.state.options.group_by_project,cx),
-            self.settings_row("Guest links","Share a thread with a guest who watches it live in a browser and sends messages you approve. Sign in to T3 Connect to use guest links.",
+            self.settings_row("Guest links","Share a thread with a guest who watches it live in a browser and sends messages you approve. Sign in to G3 Connect to use guest links.",
                 self.settings_button("guest-connect",cx,|this,_,_|this.preferences.dialog=Some(Dialog::Connect))
                     .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
                     .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
