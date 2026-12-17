@@ -183,14 +183,20 @@ impl Workspace {
         let toolbar = if stacked {
             61.
         } else if tight {
-            32.
+            28.
         } else {
             40.
         };
         let height = (panel_height - 40. - toolbar).max(0.);
-        let pad = if height < 96. { 8. } else { 32. };
-        let fit = ((width - pad).max(48.) / w)
-            .min((height - pad).max(48.) / h)
+        let pad = if height < 40. {
+            2.
+        } else if height < 96. {
+            8.
+        } else {
+            32.
+        };
+        let fit = ((width - pad).max(1.) / w)
+            .min((height - pad).max(1.) / h)
             .clamp(0.001, 1.);
         let scale = picture.zoom.unwrap_or(fit);
         let fitted = picture.zoom.is_none();
