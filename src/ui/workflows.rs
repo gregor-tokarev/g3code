@@ -487,16 +487,16 @@ impl Workspace {
     ) -> Div {
         let mut header = row()
             .flex_none()
-            .h(px(52.))
+            .h(scale::titlebar_height())
             .border_b_1()
             .border_color(self.edge())
-            .pl(px(
+            .pl(
                 if self.sidebar_space(w) == 0. && cfg!(target_os = "macos") {
-                    84.
+                    scale::macos_inset(84.)
                 } else {
-                    10.
+                    px(10.)
                 },
-            ))
+            )
             .when(self.sidebar_space(w) == 0., |d| {
                 d.child(
                     self.button("wf-sidebar", Act::Sidebar, cx)

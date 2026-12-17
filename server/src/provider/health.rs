@@ -24,6 +24,8 @@ async fn login_status(runtime: &Runtime, claude: bool) -> Option<AccountStatus> 
             .args(args)
             .env_remove("G3_TOKEN")
             .env_remove("G3_READ_TOKEN")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -258,7 +260,7 @@ async fn codex_available(
             2 if initialized => {
                 // Discard all account details. No token refresh, usage query
                 // or thread creation is needed to decide availability.
-                let account = match result.get("account")? {
+                let account = match result.get("account").unwrap_or(&Value::Null) {
                     Value::Null => Some(if result.get("requiresOpenaiAuth")?.as_bool()? {
                         AccountStatus::SignedOut
                     } else {

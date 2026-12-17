@@ -302,9 +302,9 @@ impl Workspace {
         let viewport = window.viewport_size();
         let phone = viewport.width < px(640.);
         let width = if phone {
-            f32::from(viewport.width)
+            unscale_px(viewport.width)
         } else {
-            (f32::from(viewport.width) - 32.).min(896.)
+            (unscale_px(viewport.width) - 32.).min(896.)
         };
         let available = width - if phone { 48. } else { 50. };
         let changes = edit.changes(self.machine(), cx);

@@ -668,7 +668,7 @@ impl Workspace {
                 );
                 if *key == "compact" {
                     let width = if window.viewport_size().width < px(560.) {
-                        (f32::from(window.viewport_size().width) - 72.).max(0.)
+                        (unscale_px(window.viewport_size().width) - 72.).max(0.)
                     } else {
                         224.
                     };
@@ -1131,8 +1131,10 @@ impl Workspace {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let hint = format!("{}: {targets}", self.machine());
+                let bg = self.over();
+                let fg = self.fg();
                 s.child(
-                    self.settings_click("provider-update-all", cx, |this, _, _| {
+                    self.settings_control("provider-update-all", cx, |this, _, _| {
                         if !this.preferences.updating {
                             this.preferences.dialog = Some(Dialog::ProviderUpdate(true));
                         }
@@ -1143,7 +1145,7 @@ impl Workspace {
                     .px(px(8.))
                     .h(px(24.))
                     .mr(px(12.))
-                    .hover(|s| s.text_color(self.fg()))
+                    .hover(move |s| s.bg(bg).text_color(fg))
                     .tooltip(move |w, cx| {
                         kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                     })
@@ -1456,7 +1458,7 @@ impl Workspace {
                 row.when(i > 0, |r| r.border_t_1().border_color(self.settings_line()))
             }));
             let runtime = &self.preferences.runtime;
-            let height = (f32::from(window.viewport_size().height) - 176.).clamp(512., 704.);
+            let height = (unscale_px(window.viewport_size().height) - 176.).clamp(512., 704.);
             self.settings_card()
                 .flex_row()
                 .h(px(height))

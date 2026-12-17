@@ -169,8 +169,8 @@ impl Workspace {
                 return;
             }
             let bounds = trigger.get();
-            let above = f32::from(bounds.top());
-            let below = f32::from(w.viewport_size().height - bounds.bottom());
+            let above = unscale_px(bounds.top());
+            let below = unscale_px(w.viewport_size().height - bounds.bottom());
             let full_height = if phone { 528. } else { 468. };
             this.preferences.picker_above = below < full_height + 8. && above > below;
             let room = if this.preferences.picker_above {

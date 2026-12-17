@@ -376,7 +376,7 @@ impl Workspace {
             let panel =
                 col()
                     .w(px(
-                        (f32::from(window.viewport_size().width) - 32.).clamp(240., 512.)
+                        (unscale_px(window.viewport_size().width) - 32.).clamp(240., 512.)
                     ))
                     .rounded(px(16.))
                     .overflow_hidden()
@@ -426,7 +426,7 @@ impl Workspace {
                     .top(px(84.))
                     .right(px(32.))
                     .w(px(
-                        (f32::from(window.viewport_size().width) - 64.).clamp(220., 360.)
+                        (unscale_px(window.viewport_size().width) - 64.).clamp(220., 360.)
                     ))
                     .p(px(12.))
                     .gap(px(3.))

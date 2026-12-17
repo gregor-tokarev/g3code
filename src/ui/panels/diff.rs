@@ -41,7 +41,7 @@ struct DiffView {
 
 impl RenderOnce for DiffView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let mono = f32::from(Theme::global(cx).mono_font_size);
+        let mono = unscale_px(Theme::global(cx).mono_font_size);
         let rem = window.rem_size() * (self.line_height / (mono * 1.6));
         let mut diff = window.with_rem_size(Some(rem), |window| {
             RenderOnce::render(self.diff, window, cx).into_any_element()

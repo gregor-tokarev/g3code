@@ -267,7 +267,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let pad = f32::from(window.rem_size()) * 0.75;
+        let pad = unscale_px(window.rem_size()) * 0.75;
         let note = &saved.note;
         let mirror = saved.mirror;
         let id = note.id;
@@ -371,7 +371,7 @@ impl Workspace {
         let Some(position) = annotation.position() else {
             return div();
         };
-        let pad = f32::from(window.rem_size()) * 0.75;
+        let pad = unscale_px(window.rem_size()) * 0.75;
         let active = position == &review.position;
         let focused = review.input.read(cx).focus_handle(cx).is_focused(window);
         // GPUI adds a 1px top border outside the annotation slot. Keep the

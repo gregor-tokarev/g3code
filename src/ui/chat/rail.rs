@@ -185,11 +185,11 @@ impl Workspace {
         } else {
             (inset - 32.).min(40.)
         };
-        let viewport = f32::from(scroll.bounds().size.height)
+        let viewport = unscale_px(scroll.bounds().size.height)
             + if side {
                 140.
             } else {
-                f32::from(self.composer_bounds.get().size.height) + 72.
+                unscale_px(self.composer_bounds.get().size.height) + 72.
             };
         let height = ((count - 1) as f32 * 8.).min((viewport - 236.).max(64.));
         let strips = count.min((height / 5.).floor() as usize + 1).max(2);
@@ -219,7 +219,7 @@ impl Workspace {
         let pointer_index = {
             let bounds = bounds.clone();
             move |y: Pixels| {
-                let pos = (f32::from(y - bounds.get().top()) - 4.) / height;
+                let pos = (unscale_px(y - bounds.get().top()) - 4.) / height;
                 (pos.clamp(0., 1.) * (count - 1) as f32).round() as usize
             }
         };

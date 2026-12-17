@@ -178,7 +178,7 @@ impl Workspace {
         let label = format!("{} × {}", size.width.0, size.height.0);
         let stacked = width < 204. + 7. * label.chars().count() as f32;
         let toolbar = if stacked { 61. } else { 40. };
-        let height = f32::from(window.viewport_size().height) - 92. - toolbar;
+        let height = unscale_px(window.viewport_size().height) - 92. - toolbar;
         let fit = ((width - 32.) / w).min((height - 32.) / h).clamp(0.001, 1.);
         let scale = picture.zoom.unwrap_or(fit);
         let fitted = picture.zoom.is_none();

@@ -299,6 +299,7 @@ fn estimate_row_height(message: &Message, max_width: f32, font: f32) -> Pixels {
 struct TimelineLayoutKey {
     max_width_px: i32,
     font_bits: u32,
+    scale_bits: u32,
     compact: bool,
     show_timestamps: bool,
     word_wrap: bool,
@@ -311,6 +312,7 @@ struct TimelineLayoutKey {
 impl TimelineLayoutKey {
     fn same_except_width(&self, other: &Self) -> bool {
         self.font_bits == other.font_bits
+            && self.scale_bits == other.scale_bits
             && self.compact == other.compact
             && self.show_timestamps == other.show_timestamps
             && self.word_wrap == other.word_wrap
@@ -720,7 +722,7 @@ impl Workspace {
         };
         let padding = if !side && self.console.is_some() && !self.terminal_in_panel() {
             let free =
-                f32::from(window.viewport_size().height - self.composer_bounds.get().size.height)
+                unscale_px(window.viewport_size().height - self.composer_bounds.get().size.height)
                     - self.terminal_height(window)
                     - 52.
                     - if compact { 16. } else { 20. };
@@ -746,6 +748,7 @@ impl Workspace {
         let layout_key = TimelineLayoutKey {
             max_width_px: max_width.round() as i32,
             font_bits: font.to_bits(),
+            scale_bits: scale::current().to_bits(),
             compact,
             show_timestamps: self.state.options.show_timestamps,
             word_wrap,
@@ -789,7 +792,7 @@ impl Workspace {
                     for (idx, msg_id, sig) in live {
                         if let Some(bounds) = scroll.bounds_for_item(idx)
                             && bounds.size.height > px(0.)
-                            && (f32::from(bounds.size.width) - rendered_width).abs() <= 2.0
+                            && (unscale_px(bounds.size.width) - rendered_width).abs() <= 2.0
                         {
                             heights.insert(
                                 msg_id,
@@ -840,7 +843,7 @@ impl Workspace {
             && self.edit_menu.is_none()
             && !thread.running
         {
-            let target_h = (f32::from(window.viewport_size().height).max(600.) * 1.15).max(760.);
+            let target_h = (unscale_px(window.viewport_size().height).max(600.) * 1.15).max(760.);
             let mut acc = 0.0_f32;
             let mut kept_rich = 0usize;
             let mut cutoff = 0usize;
@@ -850,7 +853,7 @@ impl Workspace {
                     msg.role,
                     api::Role::User | api::Role::Assistant | api::Role::Plan
                 ) {
-                    acc += f32::from(estimate_row_height(msg, max_width, font)) * 0.85;
+                    acc += unscale_px(estimate_row_height(msg, max_width, font)) * 0.85;
                     kept_rich += 1;
                     if kept_rich >= 2 && acc >= target_h {
                         cutoff = idx;

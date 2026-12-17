@@ -465,6 +465,7 @@ impl Workspace {
         f32::from(vp.width).to_bits().hash(&mut h);
         f32::from(vp.height).to_bits().hash(&mut h);
         window.scale_factor().to_bits().hash(&mut h);
+        scale::current().to_bits().hash(&mut h);
         self.state.options.light.hash(&mut h);
         self.bg().r.to_bits().hash(&mut h);
         self.bg().g.to_bits().hash(&mut h);

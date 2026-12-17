@@ -19,8 +19,8 @@ impl MediaPreview {
         let delta = p - self.bounds.get().origin;
         let scale = self.scale(window);
         point(
-            (f32::from(delta.x) / scale).clamp(0., self.width),
-            (f32::from(delta.y) / scale).clamp(0., self.height),
+            (unscale_px(delta.x) / scale).clamp(0., self.width),
+            (unscale_px(delta.y) / scale).clamp(0., self.height),
         )
     }
     fn finish(&mut self, window: &Window, cx: &App) {

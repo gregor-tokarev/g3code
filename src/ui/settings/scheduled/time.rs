@@ -52,7 +52,7 @@ impl MonthsMenu {
                 25.
             }
         };
-        self.offset -= f32::from(delta.pixel_delta(px(4. / 3.)).y);
+        self.offset -= unscale_px(delta.pixel_delta(px(4. / 3.)).y);
         while self.offset < 0. && self.top > 1 {
             self.top -= 1;
             self.offset += height(self.top);
@@ -85,7 +85,7 @@ impl MonthsMenu {
 
 // Preserve fractional wheel and touchpad motion between rows.
 fn scroll_steps(delta: ScrollDelta, remainder: &mut f32, row_height: f32) -> i32 {
-    *remainder -= f32::from(delta.pixel_delta(px(40.)).y) / row_height;
+    *remainder -= unscale_px(delta.pixel_delta(px(40.)).y) / row_height;
     let rows = remainder.round();
     *remainder -= rows;
     rows as i32

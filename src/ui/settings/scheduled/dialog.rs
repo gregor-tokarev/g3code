@@ -337,7 +337,7 @@ impl Workspace {
         .unwrap_or_default();
         let phone = self.preferences.phone;
         let height = if phone { 32. } else { 28. };
-        let viewport = f32::from(window.viewport_size().width);
+        let viewport = unscale_px(window.viewport_size().width);
         let full = if phone {
             (viewport - 48.).max(90.)
         } else {

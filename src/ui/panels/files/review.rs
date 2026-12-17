@@ -209,8 +209,8 @@ impl Workspace {
             }
             let rect = doc.editor.read(cx).row_bounds(review.line);
             let top = rect
-                .map_or(0., |b| f32::from(b.bottom() - outer.top()))
-                .clamp(0., (f32::from(outer.size.height) - h).max(0.));
+                .map_or(0., |b| unscale_px(b.bottom() - outer.top()))
+                .clamp(0., (unscale_px(outer.size.height) - h).max(0.));
             let focused = review.input.read(cx).focus_handle(cx).is_focused(window);
             let dark = !self.state.options.light;
             let row_height = rect.map_or(px(0.), |b| b.size.height);

@@ -1072,7 +1072,7 @@ impl Workspace {
             .map(|ch| {
                 text_system
                     .advance(font_id, px(14.), ch)
-                    .map_or(7., |size| f32::from(size.width))
+                    .map_or(7., |size| unscale_px(size.width))
             })
             .sum();
         let permission_text = control_width >= label_width + if phone { 173. } else { 177. };

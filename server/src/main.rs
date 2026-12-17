@@ -28,6 +28,7 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
         return g3_server::run_pty_holder();
     }
+    g3_server::hydrate_process_env();
     run()
 }
 

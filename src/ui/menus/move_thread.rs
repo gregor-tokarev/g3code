@@ -247,7 +247,7 @@ impl Workspace {
         let viewport = window.viewport_size();
         let narrow = viewport.width < px(640.);
         let width = if narrow {
-            f32::from(viewport.width)
+            unscale_px(viewport.width)
         } else {
             512.
         };

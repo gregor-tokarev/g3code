@@ -25,8 +25,8 @@ pub(super) struct Metrics {
 impl Metrics {
     fn pointer_cell(&self, origin: Point<Pixels>, pos: Point<Pixels>) -> CellPosition {
         (
-            ((f32::from(pos.y - origin.y) / self.cell_height).floor() as u16).min(self.rows - 1),
-            ((f32::from(pos.x - origin.x) / self.cell_width).floor() as u16).min(self.cols - 1),
+            ((unscale_px(pos.y - origin.y) / self.cell_height).floor() as u16).min(self.rows - 1),
+            ((unscale_px(pos.x - origin.x) / self.cell_width).floor() as u16).min(self.cols - 1),
         )
     }
 }
@@ -60,7 +60,7 @@ impl Console {
         // the same terminal even when it switches to the alternate screen.
         let pixels = match delta {
             ScrollDelta::Lines(lines) if cfg!(target_os = "linux") => f64::from(lines.y) * 40.,
-            _ => f64::from(f32::from(delta.pixel_delta(px(cell_height)).y)) * 2.,
+            _ => f64::from(unscale_px(delta.pixel_delta(px(cell_height)).y)) * 2.,
         };
         let rows = self.wheel_remainder + pixels / f64::from(cell_height);
         self.wheel_remainder = rows.fract();
@@ -123,7 +123,7 @@ impl Workspace {
             return;
         };
         if let Some(term) = self.consoles.iter_mut().find(|t| t.id == drag.id) {
-            let offset = (drag.offset as f32 - f32::from(y - drag.start) * drag.scale).round();
+            let offset = (drag.offset as f32 - unscale_px(y - drag.start) * drag.scale).round();
             term.parser.screen_mut().set_scrollback(offset as usize);
             cx.notify();
         }

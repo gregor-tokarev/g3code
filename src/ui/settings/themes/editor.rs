@@ -4,7 +4,7 @@ impl Workspace {
     pub(super) fn editor_layers(&self, w: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
         let d = self.preferences.themes.draft.as_ref().unwrap();
         let dimension = w.viewport_size();
-        let (vw, vh) = (f32::from(dimension.width), f32::from(dimension.height));
+        let (vw, vh) = (unscale_px(dimension.width), unscale_px(dimension.height));
         let width = d
             .size
             .map_or(416., |s| s.0)
@@ -366,8 +366,8 @@ impl Workspace {
                             && let Some((resize, start, [x, y, width, height])) = d.drag
                         {
                             if e.dragging() {
-                                let dx = f32::from(e.position.x - start.x);
-                                let dy = f32::from(e.position.y - start.y);
+                                let dx = unscale_px(e.position.x - start.x);
+                                let dy = unscale_px(e.position.y - start.y);
                                 if resize {
                                     d.pos = Some((x, y));
                                     d.size = Some((

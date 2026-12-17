@@ -277,7 +277,7 @@ impl Workspace {
             }
             choices = choices.child(line);
         }
-        let panel=col().w(px((f32::from(w.viewport_size().width)-32.).clamp(240.,512.))).rounded(px(16.)).overflow_hidden().border_1()
+        let panel=col().w(px((unscale_px(w.viewport_size().width)-32.).clamp(240.,512.))).rounded(px(16.)).overflow_hidden().border_1()
             .border_color(self.edge()).bg(self.bg()).shadow_lg()
             .child(col().p(px(24.)).gap(px(8.)).child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD)
                 .child(format!("Remove themes from “{title}”?"))).child(div().text_color(self.dim()).child("Select the variants you want to remove. You can restore them by importing the extension again.")))

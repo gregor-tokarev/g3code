@@ -1,6 +1,7 @@
 //! The main window's normal frame belongs to the local desktop. A second
 //! window opened for a different server must not replace it.
 use super::*;
+use gpui_kit::px;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, fs, path::Path, rc::Rc, time::Duration};
 

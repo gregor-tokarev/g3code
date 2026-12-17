@@ -255,7 +255,7 @@ impl Workspace {
                     self.preview_snooze(i, Some(key));
                 }
                 (Resize, "left" | "right") => {
-                    let limit = (f32::from(win.viewport_size().width) - 118.).clamp(208., 684.);
+                    let limit = (unscale_px(win.viewport_size().width) - 118.).clamp(208., 684.);
                     let step = if key == "right" { 16. } else { -16. };
                     editor.width = (editor.width + step).clamp(208., limit);
                 }

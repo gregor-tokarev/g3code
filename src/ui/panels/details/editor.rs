@@ -894,7 +894,7 @@ impl Workspace {
     ) -> Div {
         let editing = editor.original.is_some();
         let command_height = editor.command_height(cx);
-        let height = (f32::from(window.viewport_size().height) - 32.).min(848.);
+        let height = (unscale_px(window.viewport_size().height) - 32.).min(848.);
         let label = |text: &'static str| {
             div()
                 .font_weight(weight())
@@ -987,7 +987,7 @@ impl Workspace {
                             if event.click_count == 2 {
                                 editor.command_height = None;
                             } else {
-                                editor.resize_command = Some(f32::from(event.position.y) - editor.command_height(cx));
+                                editor.resize_command = Some(unscale_px(event.position.y) - editor.command_height(cx));
                             }
                             cx.stop_propagation();
                             cx.notify();
@@ -1163,7 +1163,7 @@ impl Workspace {
                         {
                             if event.dragging() {
                                 editor.command_height =
-                                    Some((f32::from(event.position.y) - start).clamp(72., 258.));
+                                    Some((unscale_px(event.position.y) - start).clamp(72., 258.));
                                 cx.notify();
                             } else {
                                 editor.resize_command = None;

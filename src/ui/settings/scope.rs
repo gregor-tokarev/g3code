@@ -32,9 +32,9 @@ impl Placement {
         let trigger = trigger.inset(px(-1.));
         let viewport = w.viewport_size();
         Self {
-            room: f32::from(trigger.top().max(viewport.height - trigger.bottom())),
-            left: trigger.right().into(),
-            right: (viewport.width - trigger.left()).into(),
+            room: unscale_px(trigger.top().max(viewport.height - trigger.bottom())),
+            left: unscale_px(trigger.right()),
+            right: unscale_px(viewport.width - trigger.left()),
         }
     }
 }
@@ -99,7 +99,7 @@ impl ProjectMenu {
         let top = ids[..index].iter().map(height).sum::<f32>();
         let room = (self.results_height() - height(row)).max(0.);
         let margin = (room * 0.5).min(20.);
-        let y = f32::from(scroll.offset().y).clamp(margin - top, room - margin - top);
+        let y = unscale_px(scroll.offset().y).clamp(margin - top, room - margin - top);
         scroll.set_offset(point(px(0.), px(y.min(0.))));
     }
 

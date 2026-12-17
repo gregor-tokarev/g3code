@@ -131,10 +131,10 @@ impl Workspace {
         w: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let vw = f32::from(w.viewport_size().width);
-        let vh = f32::from(w.viewport_size().height);
-        let x = (f32::from(p.at.x) - 278.).clamp(8., (vw - 298.).max(8.));
-        let y = f32::from(p.at.y);
+        let vw = unscale_px(w.viewport_size().width);
+        let vh = unscale_px(w.viewport_size().height);
+        let x = (unscale_px(p.at.x) - 278.).clamp(8., (vw - 298.).max(8.));
+        let y = unscale_px(p.at.y);
         let top = if y + 334. < vh { y + 22. } else { y - 334. };
         let picker = |hue: bool| {
             let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));

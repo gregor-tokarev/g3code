@@ -48,24 +48,24 @@ impl DraftProjectPicker {
         // Read the trigger and viewport from the same layout. During a resize
         // the window can be one frame ahead of the painted project button.
         let (anchor, viewport) = self.anchor.get();
-        let w = f32::from(viewport.width);
-        let h = f32::from(viewport.height);
-        let width = f32::from(anchor.size.width)
+        let w = unscale_px(viewport.width);
+        let h = unscale_px(viewport.height);
+        let width = unscale_px(anchor.size.width)
             .max(288.)
             .min((w - 16.).max(0.));
-        let left = (f32::from(anchor.center().x) - width / 2.)
+        let left = (unscale_px(anchor.center().x) - width / 2.)
             .round()
             .clamp(3., (w - width - 3.).max(3.));
         let gap = if scratch { 2. } else { 4. };
-        let upper = f32::from(anchor.top()) - gap - 3.;
-        let lower = h - f32::from(anchor.bottom()) - gap - 3.;
+        let upper = unscale_px(anchor.top()) - gap - 3.;
+        let lower = h - unscale_px(anchor.bottom()) - gap - 3.;
         // The empty message and Add project are four pixels shorter.
         // The list has five pixels of padding above and four below.
         let rows = items.len().max(1) as f32 * if w < 640. { 36. } else { 32. };
         let short = items.is_empty() || items.last().is_some_and(|i| i.icon == "folder-plus");
         let natural = rows + if short { 5. } else { 9. };
-        let visible = f32::from(scroll.bounds().size.height);
-        let content = visible + f32::from(scroll.max_offset().y);
+        let visible = unscale_px(scroll.bounds().size.height);
+        let content = visible + unscale_px(scroll.max_offset().y);
         // Keep the side while the displayed rows fit. When the results grow,
         // use the new height, including the search input and both borders.
         let needed = 44.
@@ -158,7 +158,7 @@ impl Workspace {
         let target = Act::Menu(Menu::FilterProjects);
         // The popup takes the mouse events but leaves the toolbar visible.
         let width = if self.sidebar_drawer {
-            f32::from(window.viewport_size().width) - 12.
+            unscale_px(window.viewport_size().width) - 12.
         } else {
             self.sidebar_space(window)
         };

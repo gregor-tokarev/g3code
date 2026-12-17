@@ -268,7 +268,7 @@ impl FindMessage {
         let text = TextView::new(&view)
             .selectable(true)
             .when_some(examples, |view, examples| {
-                let gap = rems(self.font * 0.75 / f32::from(window.rem_size()));
+                let gap = rems(self.font * 0.75 / unscale_px(window.rem_size()));
                 let theme = Theme::global(cx);
                 let body = window.text_style().color;
                 view.style(kit::base::TextViewStyle::default()

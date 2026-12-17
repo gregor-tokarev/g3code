@@ -6,7 +6,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let width = (f32::from(window.viewport_size().width) - 80.).clamp(320., 780.);
+        let width = (unscale_px(window.viewport_size().width) - 80.).clamp(320., 780.);
         let sections = self.environments_preferences(width, window, cx);
         col()
             .size_full()

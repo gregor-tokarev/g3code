@@ -800,7 +800,7 @@ impl Workspace {
             && let Some((_, hint, _)) = list.rows.get(list.cursor)
             && let Some((_, _, editor)) = self.reply_context(list.owner)
             && editor.read(cx).focus_handle(cx).is_focused(window)
-            && !self.fits_prompt_line(hint, f32::from(description.size.width) + 0.5, 12., "", cx)
+            && !self.fits_prompt_line(hint, unscale_px(description.size.width) + 0.5, 12., "", cx)
         {
             drawer = drawer.child(
                 anchored()

@@ -474,6 +474,7 @@ impl Workspace {
                 Some(window),
                 cx,
             );
+            other.sync_ui_scale(window, cx);
             other.focus_composer(window, cx);
             cx.notify();
         });

@@ -705,7 +705,7 @@ impl Workspace {
         }
         let phone = self.preferences.phone;
         let width = if phone {
-            f32::from(window.viewport_size().width)
+            unscale_px(window.viewport_size().width)
         } else {
             512.
         };

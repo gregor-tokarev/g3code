@@ -313,6 +313,10 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     ("preview.zoomInPlus", "Preview: Zoom In", "Mod++"),
     ("preview.zoomOut", "Preview: Zoom Out", "Mod+-"),
     ("preview.resetZoom", "Preview: Reset Zoom", "Mod+0"),
+    ("view.zoomIn", "Zoom In", "Mod+="),
+    ("view.zoomInPlus", "Zoom In", "Mod++"),
+    ("view.zoomOut", "Zoom Out", "Mod+-"),
+    ("view.resetZoom", "Reset Zoom", "Mod+0"),
     ("preview.find", "Preview: Find on Page", "Mod+F"),
     ("palette.open", "Command palette", "Mod+K"),
     ("files.open", "Go to file", "Mod+P"),
@@ -463,6 +467,7 @@ pub(super) fn external_command(id: &'static str) -> &'static str {
         "workspace.focusNextAlternate" => "workspace.focusNext",
         "workspace.focusPreviousAlternate" => "workspace.focusPrevious",
         "preview.zoomInPlus" => "preview.zoomIn",
+        "view.zoomInPlus" => "view.zoomIn",
         "composer.sendBackgroundAlternate" => "composer.sendBackground",
         "thread.steerQueuedMessageAlternate" => "thread.steerQueuedMessage",
         "terminal.previousMac" => "terminal.previous",
@@ -506,6 +511,9 @@ pub(super) fn binding_label(id: &str, fallback: &'static str) -> &'static str {
         "terminal.new" => "Terminal: New",
         "thread.stop" => "Thread: Stop",
         "thread.settle" => "Thread: Settle",
+        "view.zoomIn" | "view.zoomInPlus" => "View: Zoom In",
+        "view.zoomOut" => "View: Zoom Out",
+        "view.resetZoom" => "View: Reset Zoom",
         _ => fallback,
     }
 }
@@ -1081,6 +1089,9 @@ impl Workspace {
             "composer.branch" => Act::Menu(Menu::Branches),
             "navigation.back" => Act::Back,
             "navigation.forward" => Act::Forward,
+            "view.zoomIn" | "view.zoomInPlus" => Act::UiScale(1),
+            "view.zoomOut" => Act::UiScale(-1),
+            "view.resetZoom" => Act::UiScale(0),
             _ => return None,
         })
     }

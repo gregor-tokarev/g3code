@@ -316,11 +316,11 @@ impl Editor {
 
     fn reveal(&self, row: usize, column: usize) {
         let scroll = &self.horizontal;
-        let width = f32::from(scroll.bounds().size.width);
+        let width = unscale_px(scroll.bounds().size.width);
         if width < 720. {
             let start = [8., 166., 296., 394., 492., 590., 688.][column];
             let end = [150., 280., 378., 476., 574., 672., 712.][column];
-            let left = -f32::from(scroll.offset().x);
+            let left = -unscale_px(scroll.offset().x);
             let offset = if start >= left + width || end <= left {
                 (start + end - width) * 0.5
             } else if start < left {

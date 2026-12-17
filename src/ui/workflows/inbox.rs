@@ -836,7 +836,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let width = f32::from(w.viewport_size().width) - self.sidebar_space(w);
+        let width = unscale_px(w.viewport_size().width) - self.sidebar_space(w);
         let narrow = width < 768.;
         let runs = page.visible(cx);
         let current = page.current(&runs);

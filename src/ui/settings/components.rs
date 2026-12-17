@@ -482,6 +482,7 @@ impl Workspace {
                             | "composer-context"
                             | "panel-sample"
                             | "panel-animations"
+                            | scale::KEY
                             | "appearance-contrast"
                             | "glass-opacity"
                             | "identification"
@@ -1075,8 +1076,8 @@ impl Workspace {
             }
             if !opened {
                 let trigger = bounds.get();
-                let above = f32::from(trigger.top());
-                let below = f32::from(window.viewport_size().height - trigger.bottom());
+                let above = unscale_px(trigger.top());
+                let below = unscale_px(window.viewport_size().height - trigger.bottom());
                 if key == "navigation" {
                     this.preferences.navigation_item_active = window.last_input_was_keyboard();
                 }
@@ -2077,7 +2078,7 @@ impl Workspace {
                 .chars()
                 .map(|ch| {
                     text.advance(face, px(size), ch)
-                        .map_or(size * 0.5, |s| f32::from(s.width))
+                        .map_or(size * 0.5, |s| unscale_px(s.width))
                 })
                 .sum::<f32>()
         }

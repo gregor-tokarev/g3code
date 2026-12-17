@@ -1964,7 +1964,7 @@ impl Workspace {
         } else {
             None
         };
-        let scroll_bucket = (f32::from(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
+        let scroll_bucket = (unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
         let last_scroll_bucket = std::rc::Rc::new(std::cell::Cell::new(scroll_bucket));
         let mut list = col()
             .id("threads")
@@ -1978,7 +1978,7 @@ impl Workspace {
             .on_scroll(cx.listener(move |this, _event, _, cx| {
                 #[cfg(target_os = "linux")]
                 adjust_wheel_step(&this.area_focus.row_scroll, _event);
-                let bucket = (f32::from(-this.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
+                let bucket = (unscale_px(-this.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
                 let bucket_changed = last_scroll_bucket.replace(bucket) != bucket
                     && this.state.threads.len() > 10;
                 if this.thread_hint.clear() || bucket_changed {
@@ -2295,8 +2295,8 @@ impl Workspace {
                 && self.renaming.is_none()
                 && self.area_focus.rows.focused_handle(window).is_none();
             let est_card_h = if layout.fixed { 78.0 } else { 74.0 };
-            let sidebar_scroll_y = f32::from(-self.area_focus.row_scroll.offset().y).max(0.0);
-            let sidebar_vp_h = (f32::from(window.viewport_size().height) - 120.0).max(200.0);
+            let sidebar_scroll_y = unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0);
+            let sidebar_vp_h = (unscale_px(window.viewport_size().height) - 120.0).max(200.0);
             let sidebar_win_top = (sidebar_scroll_y - 150.0).max(0.0);
             let sidebar_win_bot = sidebar_scroll_y + sidebar_vp_h + 150.0;
             let mut active_cursor_y = (draft_count + pinned_count) as f32 * (est_card_h + 3.0);

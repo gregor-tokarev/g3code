@@ -71,8 +71,8 @@ impl Workspace {
             .occlude()
             .on_click(cx.listener(|this, _, w, cx| this.act(Act::Dismiss, w, cx)));
         let size = window.viewport_size();
-        let w = f32::from(size.width);
-        let h = f32::from(size.height);
+        let w = unscale_px(size.width);
+        let h = unscale_px(size.height);
         let backdrop = self.dialog_tint(false, 0x000000ca);
         if let Some(branch) = self.default_ref_warning() {
             return overlay
@@ -240,7 +240,7 @@ impl Workspace {
                 266.
             })
             .min(h - 16.);
-            let left = (f32::from(b.right()) - width).clamp(8., (w - width - 8.).max(8.));
+            let left = (unscale_px(b.right()) - width).clamp(8., (w - width - 8.).max(8.));
             let mut refs = col()
                 .id("worktree-refs")
                 .flex_1()
@@ -361,8 +361,8 @@ impl Workspace {
             let phone = w < 640.;
             let row_height = if phone { 32. } else { 28. };
             let height = 10. + items.len() as f32 * row_height;
-            let left = (f32::from(bounds.left()) + 8.).clamp(5., w - 165.);
-            let bottom = f32::from(bounds.bottom());
+            let left = (unscale_px(bounds.left()) + 8.).clamp(5., w - 165.);
+            let bottom = unscale_px(bounds.bottom());
             let below = bottom - 6.;
             let top = if below + height + 5. <= h {
                 below
@@ -467,10 +467,10 @@ impl Workspace {
                 .border_1()
                 .border_color(self.over())
                 .left(px(
-                    f32::from(self.menu_anchor.x).clamp(6., (w - 172.).max(6.))
+                    unscale_px(self.menu_anchor.x).clamp(6., (w - 172.).max(6.))
                 ))
                 .top(px(
-                    f32::from(self.menu_anchor.y).clamp(6., (h - 102.).max(6.))
+                    unscale_px(self.menu_anchor.y).clamp(6., (h - 102.).max(6.))
                 ))
                 .shadow_lg();
             for (i, item) in items.into_iter().enumerate() {
@@ -577,13 +577,13 @@ impl Workspace {
                 );
                 max_list = limit;
                 (
-                    f32::from(bounds.left()),
-                    f32::from(bounds.top()),
-                    f32::from(bounds.size.width),
+                    unscale_px(bounds.left()),
+                    unscale_px(bounds.top()),
+                    unscale_px(bounds.size.width),
                 )
             } else {
-                let mut left = f32::from(self.menu_anchor.x);
-                let mut top = f32::from(self.menu_anchor.y);
+                let mut left = unscale_px(self.menu_anchor.x);
+                let mut top = unscale_px(self.menu_anchor.y);
                 let mut above = false;
                 let width = if sidebar {
                     let rail_width = if self.sidebar_drawer {
@@ -597,11 +597,11 @@ impl Workspace {
                 } else {
                     let bounds = self.branch_bounds.get();
                     if bounds.size.width > px(0.) {
-                        left = f32::from(bounds.origin.x);
-                        top = f32::from(bounds.bottom()) + 4.;
+                        left = unscale_px(bounds.origin.x);
+                        top = unscale_px(bounds.bottom()) + 4.;
                         above = top > h * 0.52;
                         if above {
-                            top = f32::from(bounds.top()) - 4.;
+                            top = unscale_px(bounds.top()) - 4.;
                         }
                     }
                     288.
@@ -1000,7 +1000,7 @@ impl Workspace {
             };
         }
         let cull_palette = palette_window && items.len() > 20;
-        let scroll_y = f32::from(-self.menu_scroll.offset().y).max(0.0);
+        let scroll_y = unscale_px(-self.menu_scroll.offset().y).max(0.0);
         let win_top = (scroll_y - 240.0).max(0.0);
         let win_bot = scroll_y + max_list + 240.0;
         let mut cursor_y = 8.0_f32;

@@ -241,8 +241,8 @@ impl Workspace {
                 (f32::from(size.width) as u32, f32::from(size.height) as u32)
             } else {
                 (
-                    self.panel_width(window) as u32,
-                    (f32::from(window.viewport_size().height) - 118.) as u32,
+                    f32::from(px(self.panel_width(window))) as u32,
+                    f32::from(window.viewport_size().height - px(118.)).max(1.) as u32,
                 )
             }
         });
@@ -763,7 +763,7 @@ impl Workspace {
                 .chars()
                 .map(|ch| {
                     text.advance(face, size, ch)
-                        .map_or(7., |a| f32::from(a.width))
+                        .map_or(7., |a| unscale_px(a.width))
                 })
                 .sum();
             width = width.max(label.ceil() + 26.);

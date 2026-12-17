@@ -130,7 +130,7 @@ fn manage(action: Action, welcome: bool) -> Result<Status> {
         .context("Home directory unavailable")?;
     let executable = env::current_exe()?;
     let mut locations = [home.join(".local/bin"), home.join("bin")];
-    let path = env::var_os("PATH").unwrap_or_default();
+    let path = g3_server::shell_path();
     let dirs = env::split_paths(&path)
         .filter(|p| p.is_absolute())
         .collect::<Vec<_>>();

@@ -129,7 +129,7 @@ pub(super) fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> Di
                     menu.copy(
                         data,
                         menu.selected.unwrap_or(0),
-                        click_bounds.get().size.width.into(),
+                        unscale_px(click_bounds.get().size.width),
                         cx,
                     );
                     return;
@@ -225,7 +225,7 @@ pub(super) fn actions(data: &TableData, window: &mut Window, cx: &mut App) -> Di
                         .child(title)
                         .on_click(move |_, _, cx| {
                             state.update(cx, |menu, cx| {
-                                menu.copy(&data, index, frame.get().size.width.into(), cx)
+                                menu.copy(&data, index, unscale_px(frame.get().size.width), cx)
                             });
                             cx.stop_propagation();
                         })
@@ -305,7 +305,7 @@ fn png(data: &TableData, align: &[&str], available: f32, cx: &App) -> Option<Ima
                 .chars()
                 .map(|c| {
                     text.advance(id, px(14.), c)
-                        .map_or(14., |s| f32::from(s.width))
+                        .map_or(14., |s| unscale_px(s.width))
                 })
                 .sum();
             *width = f32::max(*width, pixels.ceil() + 24.);

@@ -83,7 +83,7 @@ impl Layout {
 impl MediaPreview {
     pub(super) fn layout(&self, window: &Window) -> Layout {
         let size = window.viewport_size();
-        let (w, h) = (f32::from(size.width), f32::from(size.height) - 52.);
+        let (w, h) = (unscale_px(size.width), unscale_px(size.height) - 52.);
         let editing = self.ink.is_some();
         let reserve = if editing && w < 768. { 128. } else { 0. };
         let available = h - 160. - reserve;
@@ -126,7 +126,7 @@ impl MediaPreview {
         let before = self.layout(window);
         let anchor = at.map_or(before.visible * 0.5, |p| {
             let local = p - self.bounds.get().origin;
-            point(f32::from(local.x), f32::from(local.y))
+            point(unscale_px(local.x), unscale_px(local.y))
         });
         self.viewer.zoom = zoom;
         let after = self.layout(window);
@@ -235,7 +235,7 @@ impl Workspace {
                         return;
                     }
                     let delta = e.position - drag.start;
-                    let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                    let (x, y) = (unscale_px(delta.x), unscale_px(delta.y));
                     m.viewer.moved |= x.hypot(y) > 4.;
                     m.viewer.offset = m
                         .layout(w)
@@ -293,11 +293,11 @@ impl Workspace {
                     if e.modifiers.control {
                         m.zoom_to(
                             w,
-                            m.viewer.zoom * (f32::from(delta.y) * 0.01).exp(),
+                            m.viewer.zoom * (unscale_px(delta.y) * 0.01).exp(),
                             Some(e.position),
                         );
                     } else {
-                        m.pan(w, point(-f32::from(delta.x), -f32::from(delta.y)));
+                        m.pan(w, point(-unscale_px(delta.x), -unscale_px(delta.y)));
                     }
                     cx.notify();
                 }

@@ -193,7 +193,7 @@ impl Records {
                             &[run],
                             None,
                         );
-                        *width = width.max((f32::from(shape.width) + 25.).min(320.));
+                        *width = width.max((unscale_px(shape.width) + 25.).min(320.));
                     }
                 }
             }
@@ -627,7 +627,7 @@ impl Workspace {
         let limit = (total - space).max(0.);
         t.limit = limit;
         let horizontal = t.horizontal.clone();
-        let mut offset = f32::from(horizontal.offset().x).clamp(-limit, 0.);
+        let mut offset = unscale_px(horizontal.offset().x).clamp(-limit, 0.);
         let mut pos = offset;
         let mut columns = Vec::new();
         for (i, &w) in widths.iter().enumerate() {
@@ -720,7 +720,7 @@ impl Workspace {
         let height = t.scroll.viewport_bounds().size.height;
         let more = limit > 0.5;
         let tail = if height > px(0.) {
-            f32::from(height) % 29.
+            unscale_px(height) % 29.
         } else {
             0.
         };

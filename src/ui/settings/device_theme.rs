@@ -13,6 +13,7 @@ pub(super) fn is_theme_key(key: &str) -> bool {
             | themes::LIBRARY
             | "appearance-contrast"
             | "glass-opacity"
+            | scale::KEY
     ) || key.starts_with("custom.")
 }
 
@@ -56,9 +57,15 @@ impl Global for DeviceTheme {}
 impl DeviceTheme {
     pub(in crate::ui) fn load(dir: &Path) -> Self {
         let path = dir.join("appearance.json");
-        let colors = std::fs::read(&path)
+        let colors: Option<Colors> = std::fs::read(&path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok());
+        if let Some(raw) = colors
+            .as_ref()
+            .and_then(|c| c.preferences.get(scale::KEY))
+        {
+            scale::set(scale::parse_percent(raw));
+        }
         Self {
             path,
             current: Rc::new(RefCell::new(colors)),
@@ -89,6 +96,11 @@ impl DeviceTheme {
         {
             options.light = system_light(window);
         }
+        let percent = options
+            .preferences
+            .get(scale::KEY)
+            .map_or(scale::DEFAULT_PERCENT, |v| scale::parse_percent(v));
+        scale::set(percent);
     }
 }
 
@@ -126,7 +138,7 @@ impl Workspace {
         self.device_theme.apply(&mut state.options, window);
     }
 
-    pub(super) fn save_device_theme(&mut self) {
+    pub(in crate::ui) fn save_device_theme(&mut self) {
         if let Err(e) = self.device_theme.save(&self.state.options) {
             self.toast = Some(format!("Could not save appearance. {e}"));
         }

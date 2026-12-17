@@ -475,7 +475,7 @@ impl Workspace {
                 col()
                     .id("html-card")
                     .relative()
-                    .w(px((f32::from(size.width) * 0.92).min(1176.)))
+                    .w(px((unscale_px(size.width) * 0.92).min(1176.)))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         button("x", "Close")
@@ -487,7 +487,7 @@ impl Workspace {
                     .child(
                         col()
                             .id("html-dialog")
-                            .max_h(px(f32::from(size.height) - 160.))
+                            .max_h(px(unscale_px(size.height) - 160.))
                             .overflow_y_scroll()
                             .rounded(px(8.))
                             .p(px(16.))

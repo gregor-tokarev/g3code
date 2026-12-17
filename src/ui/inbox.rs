@@ -678,7 +678,7 @@ impl Workspace {
     }
 
     fn inbox_widths(&self, i: &Inbox, w: &Window) -> (f32, f32, f32) {
-        let total = f32::from(w.viewport_size().width) - self.sidebar_space(w);
+        let total = unscale_px(w.viewport_size().width) - self.sidebar_space(w);
         let preview = i.pulls
             && i.preview
                 .as_ref()
@@ -688,7 +688,7 @@ impl Workspace {
         } else if total < 830. {
             total
         } else {
-            (f32::from(w.viewport_size().width) * 0.5)
+            (unscale_px(w.viewport_size().width) * 0.5)
                 .min(total - 365.)
                 .max(445.)
         };
@@ -707,15 +707,15 @@ impl Workspace {
         let (left, right, margin) = self.inbox_widths(i, w);
         let narrow = left < 500.;
         let header = row()
-            .h(px(52.))
+            .h(scale::titlebar_height())
             .flex_none()
-            .pl(px(
+            .pl(
                 if self.sidebar_space(w) == 0. && cfg!(target_os = "macos") {
-                    84.
+                    scale::macos_inset(84.)
                 } else {
-                    20.
+                    px(20.)
                 },
-            ))
+            )
             .when(self.sidebar_space(w) == 0., |d| {
                 d.child(self.tool("panel-left-open", Act::Sidebar, cx).mr(px(6.)))
             })
@@ -849,15 +849,15 @@ impl Workspace {
                 .map(|(_, n)| n)
                 .unwrap_or_default();
             let head = row()
-                .h(px(52.))
+                .h(scale::titlebar_height())
                 .flex_none()
-                .pl(px(
+                .pl(
                     if left <= 0. && self.sidebar_space(w) == 0. && cfg!(target_os = "macos") {
-                        84.
+                        scale::macos_inset(84.)
                     } else {
-                        8.
+                        px(8.)
                     },
-                ))
+                )
                 .child(
                     row()
                         .h(px(24.))

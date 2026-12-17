@@ -243,7 +243,7 @@ impl Workspace {
                     .chars()
                     .map(|ch| {
                         text.advance(face, px(size), ch)
-                            .map_or(7., |a| f32::from(a.width).round())
+                            .map_or(7., |a| unscale_px(a.width).round())
                     })
                     .sum();
                 width + 40.
@@ -286,7 +286,7 @@ impl Workspace {
                     .chain(item.hint.chars())
                     .map(|ch| {
                         text.advance(face, px(size), ch)
-                            .map_or(size, |a| f32::from(a.width))
+                            .map_or(size, |a| unscale_px(a.width))
                     })
                     .sum::<f32>();
                 labels.ceil() + 46.
@@ -294,8 +294,8 @@ impl Workspace {
             .fold(210., f32::max)
             .min((width - 8.).max(0.));
         let menu_height = 10. + 28. * entries.len() as f32 + 9.;
-        let x = f32::from(self.menu_anchor.x).clamp(4., (width - menu_width - 4.).max(4.));
-        let mut y = f32::from(self.menu_anchor.y);
+        let x = unscale_px(self.menu_anchor.x).clamp(4., (width - menu_width - 4.).max(4.));
+        let mut y = unscale_px(self.menu_anchor.y);
         if y + menu_height + 4. > height {
             y -= menu_height + 28.;
         }

@@ -51,7 +51,7 @@ impl TextareaSize {
                         size.drag.set(None);
                     } else {
                         size.drag
-                            .set(Some(f32::from(event.position.y) - size.height()));
+                            .set(Some(unscale_px(event.position.y) - size.height()));
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -75,7 +75,7 @@ impl TextareaSize {
                                 && let Some(start) = active.get()
                             {
                                 if event.dragging() {
-                                    resize(&(f32::from(event.position.y) - start), window, cx);
+                                    resize(&(unscale_px(event.position.y) - start), window, cx);
                                 } else {
                                     active.set(None);
                                 }

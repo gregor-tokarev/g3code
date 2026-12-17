@@ -793,7 +793,7 @@ impl Workspace {
                         .chars()
                         .map(|ch| {
                             text.advance(face, px(size), ch)
-                                .map_or(size * 0.5, |s| f32::from(s.width))
+                                .map_or(size * 0.5, |s| unscale_px(s.width))
                         })
                         .sum()
                 };
@@ -1134,7 +1134,7 @@ impl Workspace {
         for ch in value.chars() {
             used += text
                 .advance(face, px(size), ch)
-                .map_or(size * 0.5, |advance| f32::from(advance.width));
+                .map_or(size * 0.5, |advance| unscale_px(advance.width));
             if used > width {
                 return false;
             }
@@ -1563,7 +1563,7 @@ impl Workspace {
         let selection = self.composer_selection();
         let ready = self.has_composer_model(t, selection);
         let show_model = ready || self.retained_unavailable_model(t);
-        let width = f32::from(self.composer_bounds.get().size.width);
+        let width = unscale_px(self.composer_bounds.get().size.width);
         if show_model || !(234.0..264.).contains(&width) {
             controls.push((&nav["paperclip"], Act::Menu(Menu::Attachments)));
         }

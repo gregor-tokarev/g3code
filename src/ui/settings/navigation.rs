@@ -532,6 +532,7 @@ impl Workspace {
             }
             "Screen reader window title" => 4,
             "Interface"
+            | "Interface scale"
             | "Contrast"
             | "Glass opacity"
             | "Chat width"
@@ -1586,7 +1587,7 @@ impl Workspace {
         if let Some(labels) = &self.preferences.selected_labels {
             labels.borrow_mut().clear();
         }
-        let narrow = f32::from(window.viewport_size().width) < 768.;
+        let narrow = unscale_px(window.viewport_size().width) < 768.;
         if narrow
             && (self
                 .settings_search
@@ -1607,8 +1608,8 @@ impl Workspace {
         } else if self.preferences.nav_focus != focused {
             self.preferences.nav_focus = None;
         }
-        let width = f32::from(window.viewport_size().width);
-        let height = f32::from(window.viewport_size().height);
+        let width = unscale_px(window.viewport_size().width);
+        let height = unscale_px(window.viewport_size().height);
         let margin = if width >= 1024. {
             40.
         } else if width >= 640. {
@@ -1616,7 +1617,12 @@ impl Workspace {
         } else {
             0.
         };
-        let top = if width >= 1024. { 40. } else { 52. };
+        let min_top = if cfg!(target_os = "macos") {
+            40. / scale::current()
+        } else {
+            0.
+        };
+        let top = (if width >= 1024. { 40_f32 } else { 52_f32 }).max(min_top);
         let panel_width = (width - 2. * margin).min(1280.);
         let panel_height = (height - margin - top).min(960.);
         if page == "Usage" {
@@ -1864,7 +1870,7 @@ impl Workspace {
                         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                             if event.dragging() {
                                 this.preferences.title_height = Some(
-                                    (height + f32::from(event.position.y - y)).clamp(72., 640.),
+                                    (height + unscale_px(event.position.y - y)).clamp(72., 640.),
                                 );
                             } else {
                                 this.preferences.title_resize = None;

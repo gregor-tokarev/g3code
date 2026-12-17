@@ -752,10 +752,13 @@ impl Workspace {
             .parse::<f32>()
             .unwrap_or(16.)
             .clamp(11., 24.);
-        let min = (font * 13.).max(208.);
+        let mut min = (font * 13.).max(208.);
+        if cfg!(target_os = "macos") {
+            min = min.max(82. / scale::current() + 160.);
+        }
         (
             min,
-            (f32::from(window.viewport_size().width) - 640.).max(min),
+            (unscale_px(window.viewport_size().width) - 640.).max(min),
         )
     }
 
@@ -778,6 +781,7 @@ impl Workspace {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let vp = window.viewport_size();
+        scale::current().to_bits().hash(&mut h);
         self.sidebar_width.to_bits().hash(&mut h);
         f32::from(vp.width).to_bits().hash(&mut h);
         f32::from(vp.height).to_bits().hash(&mut h);
@@ -857,7 +861,7 @@ impl Workspace {
         self.consoles.len().hash(&mut h);
         self.console.hash(&mut h);
         if self.state.threads.len() > 10 {
-            ((f32::from(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32)
+            ((unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32)
                 .hash(&mut h);
             self.area_focus.rows.focused_handle(window).is_some().hash(&mut h);
         }
@@ -918,7 +922,7 @@ impl Workspace {
         let (min, max) = self.sidebar_limits(window);
         let compact = window.viewport_size().width < px(768.);
         let width = if compact {
-            f32::from(window.viewport_size().width) - 12.
+            unscale_px(window.viewport_size().width) - 12.
         } else {
             self.sidebar_width.clamp(min, max)
         };
@@ -954,10 +958,14 @@ impl Workspace {
             .children(artwork)
             .child(
                 row()
-                    .h(px(52.))
+                    .h(scale::titlebar_height())
                     .when(illustrated, |s| s.text_color(rgb(0xffffff)))
                     .flex_none()
-                    .pl(px(if cfg!(target_os = "macos") { 82. } else { 10. }))
+                    .pl(if cfg!(target_os = "macos") {
+                        scale::macos_inset(82.)
+                    } else {
+                        px(10.)
+                    })
                     .child(controls("panel-left-close", Act::Sidebar))
                     .when(!compact, |s| {
                         s.child(
@@ -1076,15 +1084,15 @@ impl Workspace {
         let closed = self.sidebar_space(window) == 0.;
         let compact = window.viewport_size().width < px(640.);
         let mut header = row()
-            .h(px(52.))
+            .h(scale::titlebar_height())
             .flex_none()
-            .pl(px(if closed && cfg!(target_os = "macos") {
-                84.
+            .pl(if closed && cfg!(target_os = "macos") {
+                scale::macos_inset(84.)
             } else if closed {
-                10.
+                px(10.)
             } else {
-                15.
-            }))
+                px(15.)
+            })
             .gap(px(4.));
         if closed {
             header = header.child(self.tool("panel-left", Act::Sidebar, cx));
@@ -1361,6 +1369,7 @@ pub(super) fn drag_region(cx: &Context<Workspace>) -> Div {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_ui_scale(window, cx);
         self.sync_language(window, cx);
         if self.menu.is_some()
             || self.settings.is_some()
@@ -1548,7 +1557,7 @@ impl Render for Workspace {
                 this.drag_panels(e, win, cx);
                 if this.resizing {
                     let (min, max) = this.sidebar_limits(win);
-                    this.sidebar_width = f32::from(e.position.x).clamp(min, max);
+                    this.sidebar_width = unscale_px(e.position.x).clamp(min, max);
                     cx.notify();
                 }
             }))
@@ -1938,7 +1947,10 @@ impl Render for Workspace {
                     ),
             );
         } else {
-            root = root.children(self.folder_failure(window.viewport_size().width.into(), cx));
+            root = root.children(self.folder_failure(unscale_px(window.viewport_size().width), cx));
+        }
+        if let Some(badge) = self.ui_scale_badge() {
+            root = root.child(deferred(badge).priority(10));
         }
         if let Some(warning) = self.keybindings_warning(cx) {
             root = root.child(warning);

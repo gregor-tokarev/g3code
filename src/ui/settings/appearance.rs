@@ -279,6 +279,15 @@ pub(super) struct AppearanceRange {
     step: u16,
 }
 
+pub(in crate::ui) const UI_SCALE: AppearanceRange = AppearanceRange {
+    key: scale::KEY,
+    label: "Interface scale",
+    description: "Scale text, controls, and spacing across the entire interface.",
+    min: scale::MIN_PERCENT,
+    max: scale::MAX_PERCENT,
+    default: scale::DEFAULT_PERCENT,
+    step: scale::STEP_PERCENT,
+};
 pub(super) const CONTRAST: AppearanceRange = AppearanceRange {
     key: "appearance-contrast",
     label: "Contrast",
@@ -330,6 +339,11 @@ impl AppearanceRange {
             ws.save_device_theme();
         } else {
             ws.save_settings();
+        }
+        if self.key == scale::KEY {
+            scale::set(value);
+            Theme::global_mut(cx).font_size = px(16.);
+            cx.refresh_windows();
         }
         cx.notify();
     }
@@ -1152,6 +1166,7 @@ impl Workspace {
         let html_width = self.preference("html-preview-width", "Match chat");
         let effort = self.preference("effort-display", "Word");
         let mut layout = vec![
+            self.appearance_slider(UI_SCALE, window, cx),
             self.appearance_slider(CONTRAST, window, cx),
             self.appearance_slider(GLASS, window, cx),
             self.settings_row_with_reset(
@@ -1209,6 +1224,7 @@ impl Workspace {
                 "Interface",
                 layout,
                 &[
+                    UI_SCALE.key,
                     CONTRAST.key,
                     GLASS.key,
                     "chat-width",

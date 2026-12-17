@@ -604,7 +604,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
-        let compact = f32::from(window.viewport_size().width) < 640.;
+        let compact = unscale_px(window.viewport_size().width) < 640.;
         col()
             .gap(px(6.))
             .min_w_0()
@@ -649,7 +649,7 @@ impl Workspace {
 
     fn connect_body(&self, form: &ConnectionForm, window: &Window, cx: &Context<Self>) -> Div {
         let busy = form.pending.is_some();
-        let compact = f32::from(window.viewport_size().width) < 640.;
+        let compact = unscale_px(window.viewport_size().width) < 640.;
         let fields = || if compact { col() } else { row() }.gap(px(12.)).w_full();
         let mut tabs = fields();
         for (ssh, symbol, label, detail) in [
@@ -940,7 +940,7 @@ impl Workspace {
     ) -> Stateful<Div> {
         let form = &self.preferences.environment.dialog;
         let add = matches!(form, Some(Form::Add(_)));
-        let compact = add && f32::from(window.viewport_size().width) < 640.;
+        let compact = add && unscale_px(window.viewport_size().width) < 640.;
         let body = if let Some(Form::Peer(link)) = form {
             self.link_body(link, window, cx)
         } else if let Some(Form::Add(add)) = form {
