@@ -19,13 +19,18 @@ pub(crate) struct Sampler {
 struct Cache {
     host_at: Option<Instant>,
     latest: Option<(Instant, HostResources)>,
+    prev_cpu: Option<platform::CpuSnapshot>,
 }
 
 impl Sampler {
     pub fn new(root: PathBuf) -> Self {
+        let cache = Cache {
+            prev_cpu: platform::snapshot(),
+            ..Default::default()
+        };
         Self {
             root: Arc::new(root),
-            cache: Default::default(),
+            cache: Arc::new(Mutex::new(cache)),
             cleanup: Default::default(),
         }
     }
@@ -50,16 +55,16 @@ impl Sampler {
                 let previous = cache
                     .latest
                     .take()
-                    .filter(|(t, _)| t.elapsed() < Duration::from_secs(30))
+                    .filter(|(t, _)| t.elapsed() < Duration::from_secs(120))
                     .map(|(_, s)| s)
                     .unwrap_or_default();
-                // Pressure probes include a 200 ms CPU measurement and statfs.
-                // Only process counters need the faster Diagnostics cadence.
+                // Pressure probes compute CPU deltas from cached kernel counters
+                // plus statfs. Only process counters need the faster Diagnostics cadence.
                 let mut sample = if cache
                     .host_at
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(4750))
                 {
-                    let mut sample = platform::sample(&previous);
+                    let mut sample = platform::sample(&previous, &mut cache.prev_cpu);
                     sample.disk = storage(&root);
                     if let Some(disk) = sample.disk {
                         let below = |level, gib: f64, share: f64| {
@@ -267,34 +272,66 @@ mod platform {
         (count > 0).then_some((count, total, idle))
     }
 
-    pub fn sample(previous: &HostResources) -> HostResources {
+    pub struct CpuSnapshot {
+        at: Instant,
+        cpu: Option<(usize, u64, u64)>,
+        usage_usec: Option<u64>,
+    }
+
+    fn cpu_quota(group: Option<&Path>) -> Option<f64> {
+        let text = read_to_string(group?.join("cpu.max")).ok()?;
+        let mut values = text.split_whitespace();
+        let cap = values.next()?.parse::<f64>().ok()? / values.next()?.parse::<f64>().ok()?;
+        (cap > 0. && cap.is_finite()).then_some(cap)
+    }
+
+    fn cgroup_usage_usec(group: Option<&Path>, quota: Option<f64>) -> Option<u64> {
+        quota?;
+        field(&read_to_string(group?.join("cpu.stat")).ok()?, "usage_usec ")
+    }
+
+    pub fn snapshot() -> Option<CpuSnapshot> {
         let group = cgroup();
-        let quota = group.as_ref().and_then(|g| {
-            let text = read_to_string(g.join("cpu.max")).ok()?;
-            let mut values = text.split_whitespace();
-            let cap = values.next()?.parse::<f64>().ok()? / values.next()?.parse::<f64>().ok()?;
-            (cap > 0. && cap.is_finite()).then_some(cap)
-        });
-        let usage = || {
-            quota?;
-            field(
-                &read_to_string(group.as_ref()?.join("cpu.stat")).ok()?,
-                "usage_usec ",
-            )
-        };
-        let before = cpu();
-        let start = Instant::now();
-        let first = usage();
-        std::thread::sleep(Duration::from_millis(200));
-        let (count, total, idle) = cpu().unwrap_or_default();
+        let quota = cpu_quota(group.as_deref());
+        let usage_usec = cgroup_usage_usec(group.as_deref(), quota);
+        let cpu = cpu();
+        (cpu.is_some() || usage_usec.is_some()).then(|| CpuSnapshot {
+            at: Instant::now(),
+            cpu,
+            usage_usec,
+        })
+    }
+
+    pub fn sample(previous: &HostResources, prev_cpu: &mut Option<CpuSnapshot>) -> HostResources {
+        let group = cgroup();
+        let quota = cpu_quota(group.as_deref());
+        let now_usage = cgroup_usage_usec(group.as_deref(), quota);
+        let now_cpu = cpu();
+        let now_at = Instant::now();
+        let (count, _, _) = now_cpu.unwrap_or_default();
         let capacity = quota.unwrap_or(count as f64).min(count as f64);
-        let host_idle = before.and_then(|(n, t, i)| {
-            (count == n && total > t && idle >= i)
-                .then(|| count as f64 * (idle - i) as f64 / (total - t) as f64)
+        let host_idle = prev_cpu
+            .as_ref()
+            .and_then(|p| p.cpu)
+            .zip(now_cpu)
+            .and_then(|((n, t, i), (count, total, idle))| {
+                (count == n && total > t && idle >= i)
+                    .then(|| count as f64 * (idle - i) as f64 / (total - t) as f64)
+            });
+        let group_idle = prev_cpu.as_ref().and_then(|p| {
+            let elapsed_us = now_at.saturating_duration_since(p.at).as_micros();
+            if elapsed_us == 0 {
+                return None;
+            }
+            Some(capacity - now_usage?.checked_sub(p.usage_usec?)? as f64 / elapsed_us as f64)
         });
-        let group_idle = first.and_then(|a| {
-            Some(capacity - usage()?.checked_sub(a)? as f64 / start.elapsed().as_micros() as f64)
-        });
+        if now_cpu.is_some() || now_usage.is_some() {
+            *prev_cpu = Some(CpuSnapshot {
+                at: now_at,
+                cpu: now_cpu,
+                usage_usec: now_usage,
+            });
+        }
         let used = host_idle
             .into_iter()
             .chain(group_idle)
@@ -357,7 +394,16 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
-    pub fn sample(_: &super::HostResources) -> super::HostResources {
+    pub struct CpuSnapshot;
+
+    pub fn snapshot() -> Option<CpuSnapshot> {
+        None
+    }
+
+    pub fn sample(
+        _: &super::HostResources,
+        _: &mut Option<CpuSnapshot>,
+    ) -> super::HostResources {
         Default::default()
     }
 }
@@ -437,14 +483,25 @@ mod platform {
             available: available.min(total),
         })
     }
-    pub fn sample(previous: &HostResources) -> HostResources {
-        let before = ticks();
-        std::thread::sleep(Duration::from_millis(200));
-        let used = before.zip(ticks()).and_then(|(start, end)| {
+    pub struct CpuSnapshot {
+        ticks: [u32; 4],
+    }
+
+    pub fn snapshot() -> Option<CpuSnapshot> {
+        ticks().map(|ticks| CpuSnapshot { ticks })
+    }
+
+    pub fn sample(previous: &HostResources, prev_cpu: &mut Option<CpuSnapshot>) -> HostResources {
+        let current = ticks();
+        let before = prev_cpu.as_ref().map(|s| s.ticks);
+        let used = before.zip(current).and_then(|(start, end)| {
             let elapsed = |i: usize| u64::from(end[i].wrapping_sub(start[i]));
             let total: u64 = (0..4).map(elapsed).sum();
             (total > 0).then(|| 1. - elapsed(libc::CPU_STATE_IDLE as usize) as f64 / total as f64)
         });
+        if let Some(now_ticks) = current {
+            *prev_cpu = Some(CpuSnapshot { ticks: now_ticks });
+        }
         let cpu_count = sysctl(c"hw.logicalcpu").unwrap_or(1).max(1) as usize;
         let mut avg = 0.;
         // SAFETY: getloadavg writes one double into avg.

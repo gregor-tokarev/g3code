@@ -18,20 +18,264 @@ use unicode_segmentation::UnicodeSegmentation;
 const INITIAL_SETTLED_ROWS: usize = 10;
 const SETTLED_PAGE_SIZE: usize = 25;
 
-pub(super) fn snooze_remaining(wake: Option<i64>) -> String {
-    let Some(wake) = wake else {
-        return "∞".into();
+static DEFAULT_LAYOUT: std::sync::LazyLock<RowLayout> =
+    std::sync::LazyLock::new(RowLayout::default);
+
+fn read_sidebar_layout(ws: &Workspace) -> std::borrow::Cow<'static, RowLayout> {
+    let Some(raw) = ws.state.options.preferences.get(layout::PREF) else {
+        return std::borrow::Cow::Borrowed(&*DEFAULT_LAYOUT);
     };
-    let now = now();
-    if wake <= now {
-        return "now".into();
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(String, RowLayout)>> =
+            const { std::cell::RefCell::new(None) };
     }
-    let minutes = (wake / 60 - now / 60).max(1) as u64;
+    CACHE.with(|cache| {
+        if let Some((saved, parsed)) = cache.borrow().as_ref()
+            && saved == raw
+        {
+            return std::borrow::Cow::Owned(parsed.clone());
+        }
+        let parsed = RowLayout::read(ws);
+        *cache.borrow_mut() = Some((raw.clone(), parsed.clone()));
+        std::borrow::Cow::Owned(parsed)
+    })
+}
+
+#[inline]
+fn has_pref_prefix(prefs: &std::collections::BTreeMap<String, String>, prefix: &str) -> bool {
+    !prefs.is_empty()
+        && prefs
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(prefix))
+}
+
+#[inline]
+fn pref_uuid_lookup<'a>(
+    prefs: &'a std::collections::BTreeMap<String, String>,
+    prefix: &str,
+    id: Id,
+) -> Option<&'a str> {
+    if prefs.is_empty() {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let p = prefix.as_bytes();
+    debug_assert!(p.len() + 36 <= buf.len());
+    buf[..p.len()].copy_from_slice(p);
+    let mut uuid_buf = [0u8; 36];
+    let uuid = id.hyphenated().encode_lower(&mut uuid_buf);
+    buf[p.len()..p.len() + 36].copy_from_slice(uuid.as_bytes());
+    let key = std::str::from_utf8(&buf[..p.len() + 36]).ok()?;
+    prefs.get(key).map(String::as_str)
+}
+
+#[inline]
+fn has_project_icon(prefs: &std::collections::BTreeMap<String, String>, id: Id) -> bool {
+    pref_uuid_lookup(prefs, "project.icon.", id).is_some()
+}
+
+#[inline]
+fn shelf_expanded_key(label: &str) -> &'static str {
+    match label {
+        "Pinned" => "sidebar-expanded.Pinned",
+        "Active" => "sidebar-expanded.Active",
+        "Working" => "sidebar-expanded.Working",
+        "Snoozed" => "sidebar-expanded.Snoozed",
+        "Settled" => "sidebar-expanded.Settled",
+        _ => "",
+    }
+}
+
+#[derive(Clone)]
+struct CardIds {
+    key: SharedString,
+    group: SharedString,
+    thread: SharedString,
+    settled: SharedString,
+    snooze: SharedString,
+    snooze_hint: SharedString,
+    end: SharedString,
+    settle_hint: SharedString,
+    unsettle: SharedString,
+    restore_hint: SharedString,
+}
+
+fn card_ids(host: Option<EntityId>, id: Id) -> CardIds {
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<(Option<u64>, Id), CardIds>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let cache_key = (host.map(EntityId::as_u64), id);
+    CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&cache_key) {
+            return hit.clone();
+        }
+        let key_str = host.map_or_else(|| id.to_string(), |h| format!("{}-{id}", h.as_u64()));
+        let built = CardIds {
+            group: SharedString::from(format!("card-{key_str}")),
+            thread: SharedString::from(format!("thread-{key_str}")),
+            key: SharedString::from(key_str),
+            settled: SharedString::from(format!("settled-{id}")),
+            snooze: SharedString::from(format!("snooze-{id}")),
+            snooze_hint: SharedString::from(format!("thread-control-snooze-{id}")),
+            end: SharedString::from(format!("end-{id}")),
+            settle_hint: SharedString::from(format!("thread-control-restore-settle-{id}")),
+            unsettle: SharedString::from(format!("unsettle-{id}")),
+            restore_hint: SharedString::from(format!("thread-control-restore-{id}")),
+        };
+        let mut map = cache.borrow_mut();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(cache_key, built.clone());
+        built
+    })
+}
+
+struct SidebarRenderCtx<'a> {
+    now: i64,
+    light: bool,
+    fg: Rgba,
+    dim: Rgba,
+    edge: Rgba,
+    surface: Rgba,
+    warning: Rgba,
+    pen: Rgba,
+    hover: Rgba,
+    secondary: Rgba,
+    wake_color: Rgba,
+    active_bg: Rgba,
+    selected_bg: Rgba,
+    snooze_ring: Vec<BoxShadow>,
+    terminal_tint: Rgba,
+    confirm_unpin: bool,
+    has_any_unread: bool,
+    has_any_project_icon: bool,
+    has_active_consoles: bool,
+    local_machine: SharedString,
+    scratch_label: SharedString,
+    tr_now: SharedString,
+    tr_settle: SharedString,
+    tr_wake_now: SharedString,
+    tr_unsettle: SharedString,
+    tr_unsent_draft: SharedString,
+    tr_unpin_thread: SharedString,
+    tr_discard_draft: SharedString,
+    tr_snooze_thread: SharedString,
+    tr_settle_thread: SharedString,
+    projects_by_id: Option<HashMap<Id, &'a Project>>,
+    project_labels: std::cell::RefCell<HashMap<Id, SharedString>>,
+}
+
+impl<'a> SidebarRenderCtx<'a> {
+    fn new(ws: &'a Workspace, cx: &App) -> Self {
+        let light = ws.state.options.light;
+        let fg = ws.fg();
+        let dim = ws.dim();
+        let edge = ws.edge();
+        let surface = ws.surface();
+        let warning = ws.scheme_color("warning", rgb(0xfe9a00));
+        let pen = ws.scheme_color(
+            "warning-foreground",
+            rgb(if light { 0xbb4d00 } else { 0xffb900 }),
+        );
+        let hover = ws.sidebar_hover();
+        let secondary = if light {
+            dim
+        } else {
+            ws.text_contrast(rgb(0x8f8f8f))
+        };
+        let wake_color = rgb(if light { 0x155dfc } else { 0x51a2ff });
+        let fill = if light {
+            surface
+        } else {
+            rgb(if ws.sidebar_drawer {
+                0x2c2c2c
+            } else {
+                0x1e1e1e
+            })
+        };
+        let active_bg = ws.scheme_color(
+            "sidebarRowActive",
+            ws.scheme_color("sidebar-selected", fill),
+        );
+        let selected_bg = ws.scheme_color(
+            "sidebarRowSelected",
+            if light { surface } else { fg.opacity(0.07) },
+        );
+        let prefs = &ws.state.options.preferences;
+        let projects_by_id = (ws.state.projects.len() > 4)
+            .then(|| ws.state.projects.iter().map(|p| (p.id, p)).collect());
+        Self {
+            now: now(),
+            light,
+            fg,
+            dim,
+            edge,
+            surface,
+            warning,
+            pen,
+            hover,
+            secondary,
+            wake_color,
+            active_bg,
+            selected_bg,
+            snooze_ring: ws.snooze_action_ring(),
+            terminal_tint: ws.terminal_tint(),
+            confirm_unpin: prefs.get("confirm-unpin").is_some_and(|v| v == "true"),
+            has_any_unread: has_pref_prefix(prefs, "unread."),
+            has_any_project_icon: has_pref_prefix(prefs, "project.icon."),
+            has_active_consoles: ws.consoles.iter().any(|c| c.process.is_some()),
+            local_machine: SharedString::from(ws.desktop_host_name(cx)),
+            scratch_label: SharedString::from(ws.scratch_project_name().to_owned()),
+            tr_now: ws.tr("now"),
+            tr_settle: ws.tr("Settle"),
+            tr_wake_now: ws.tr("Wake thread now"),
+            tr_unsettle: ws.tr("Un-settle thread"),
+            tr_unsent_draft: ws.tr("Unsent draft"),
+            tr_unpin_thread: ws.tr("Unpin thread"),
+            tr_discard_draft: ws.tr("Discard draft"),
+            tr_snooze_thread: ws.tr("Snooze thread"),
+            tr_settle_thread: ws.tr("Settle thread"),
+            projects_by_id,
+            project_labels: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn local_project_label(&self, ws: &Workspace, project: Option<Id>) -> SharedString {
+        let Some(id) = project else {
+            return self.scratch_label.clone();
+        };
+        if let Some(label) = self.project_labels.borrow().get(&id) {
+            return label.clone();
+        }
+        let label = SharedString::from(ws.group_label(id).to_owned());
+        self.project_labels.borrow_mut().insert(id, label.clone());
+        label
+    }
+}
+
+fn snooze_remaining_at(wake: Option<i64>, current_time: i64) -> SharedString {
+    let Some(wake) = wake else {
+        return SharedString::new_static("∞");
+    };
+    if wake <= current_time {
+        return SharedString::new_static("now");
+    }
+    let minutes = (wake / 60 - current_time / 60).max(1) as u64;
     match minutes {
-        0..60 => format!("{minutes}m"),
-        60..1440 => format!("{}h", minutes.div_ceil(60)),
-        _ => format!("{}d", minutes.div_ceil(1440)),
+        0..60 => format!("{minutes}m").into(),
+        60..1440 => format!("{}h", minutes.div_ceil(60)).into(),
+        _ => format!("{}d", minutes.div_ceil(1440)).into(),
     }
+}
+
+pub(super) fn snooze_remaining(wake: Option<i64>) -> String {
+    snooze_remaining_at(wake, now()).to_string()
 }
 
 pub(super) fn badge_tint(tint: Rgba, muted: bool) -> Rgba {
@@ -73,7 +317,7 @@ pub(super) fn project_color(index: usize, light: bool) -> Rgba {
     rgb(if light { day } else { night })
 }
 
-pub(super) fn project_mark(name: &str) -> (String, usize) {
+fn compute_project_mark(name: &str) -> (String, usize) {
     let normalized: String = name.nfkc().collect();
     let name = normalized.trim();
     let seed = if name.is_empty() { "project" } else { name };
@@ -107,6 +351,31 @@ pub(super) fn project_mark(name: &str) -> (String, usize) {
         mark.push_str(glyph.to_uppercase().graphemes(true).next().unwrap_or(glyph));
     }
     (mark, index)
+}
+
+fn project_mark_cached(name: &str) -> (SharedString, usize) {
+    thread_local! {
+        static MARKS: std::cell::RefCell<HashMap<String, (SharedString, usize)>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    MARKS.with(|cache| {
+        if let Some(hit) = cache.borrow().get(name) {
+            return hit.clone();
+        }
+        let (mark, index) = compute_project_mark(name);
+        let shared = (SharedString::from(mark), index);
+        let mut map = cache.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(name.to_owned(), shared.clone());
+        shared
+    })
+}
+
+pub(super) fn project_mark(name: &str) -> (String, usize) {
+    let (mark, index) = project_mark_cached(name);
+    (mark.to_string(), index)
 }
 
 // Save the trigger across the menu's own focus changes.
@@ -355,8 +624,11 @@ impl Workspace {
     pub(super) fn badge_variant(&self, project: Option<Id>, size: f32, muted: bool) -> Div {
         let scale = size / 14.;
         let badge = row().size(px(size)).justify_center().flex_none();
+        let prefs = &self.state.options.preferences;
         let Some(id) = project.filter(|id| !id.is_nil()) else {
-            if let Some(custom) = self.project_badge_override(Id::nil(), size, muted) {
+            if has_project_icon(prefs, Id::nil())
+                && let Some(custom) = self.project_badge_override(Id::nil(), size, muted)
+            {
                 return custom;
             }
             return badge.child(
@@ -365,16 +637,13 @@ impl Workspace {
                     .text_color(self.dim()),
             );
         };
-        if let Some(custom) = self.project_badge_override(id, size, muted) {
+        if has_project_icon(prefs, id)
+            && let Some(custom) = self.project_badge_override(id, size, muted)
+        {
             return custom;
         }
-        if let Some(icon) = self
-            .state
-            .projects
-            .iter()
-            .find(|p| p.id == id)
-            .and_then(|p| p.badge.as_ref())
-        {
+        let found = self.state.projects.iter().find(|p| p.id == id);
+        if let Some(icon) = found.and_then(|p| p.badge.as_ref()) {
             return badge
                 .rounded(px(3.))
                 .bg(badge_tint(rgb(icon.background), muted))
@@ -389,10 +658,64 @@ impl Workspace {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(icon.initials.clone());
         }
-        let name = self.project_name(Some(id));
-        let (mark, index) = project_mark(&name);
+        let name = found.map_or("No project", |p| p.name.as_str());
+        let (mark, index) = project_mark_cached(name);
         let tint = badge_tint(project_color(index, self.state.options.light), muted);
-        self.project_monogram(&mark, size, tint)
+        self.project_monogram(mark.as_ref(), size, tint)
+    }
+
+    fn badge_variant_ctx(
+        &self,
+        project: Option<Id>,
+        size: f32,
+        muted: bool,
+        ctx: &SidebarRenderCtx<'_>,
+    ) -> Div {
+        let scale = size / 14.;
+        let badge = row().size(px(size)).justify_center().flex_none();
+        let prefs = &self.state.options.preferences;
+        let Some(id) = project.filter(|id| !id.is_nil()) else {
+            if ctx.has_any_project_icon
+                && has_project_icon(prefs, Id::nil())
+                && let Some(custom) = self.project_badge_override(Id::nil(), size, muted)
+            {
+                return custom;
+            }
+            return badge.child(
+                icon("message-square-dashed")
+                    .size(px(size))
+                    .text_color(ctx.dim),
+            );
+        };
+        if ctx.has_any_project_icon
+            && has_project_icon(prefs, id)
+            && let Some(custom) = self.project_badge_override(id, size, muted)
+        {
+            return custom;
+        }
+        let found = match &ctx.projects_by_id {
+            Some(map) => map.get(&id).copied(),
+            None => self.state.projects.iter().find(|p| p.id == id),
+        };
+        if let Some(icon) = found.and_then(|p| p.badge.as_ref()) {
+            return badge
+                .rounded(px(3.))
+                .bg(badge_tint(rgb(icon.background), muted))
+                .text_color(rgb(0xffffff))
+                .text_size(px(scale
+                    * if icon.initials.chars().count() > 1 {
+                        6.
+                    } else {
+                        7.
+                    }))
+                .line_height(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(icon.initials.clone());
+        }
+        let name = found.map_or("No project", |p| p.name.as_str());
+        let (mark, index) = project_mark_cached(name);
+        let tint = badge_tint(project_color(index, ctx.light), muted);
+        self.project_monogram(mark.as_ref(), size, tint)
     }
 
     fn terminal_tint(&self) -> Rgba {
@@ -406,6 +729,7 @@ impl Workspace {
         &self,
         key: &str,
         count: usize,
+        dim: Rgba,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         if count == 0 {
@@ -413,7 +737,7 @@ impl Workspace {
         }
         let noun = if count == 1 { "subagent" } else { "subagents" };
         let label = format!("{count} {noun} running");
-        let trigger = format!("running-subagents-{key}");
+        let trigger = SharedString::from(format!("running-subagents-{key}"));
         Some(
             self.with_hint(
                 row()
@@ -421,7 +745,7 @@ impl Workspace {
                     .flex_none()
                     .gap(px(4.))
                     .aria_label(label.clone())
-                    .child(icon("bot").size(px(14.)).text_color(self.dim()))
+                    .child(icon("bot").size(px(14.)).text_color(dim))
                     .child(count.to_string()),
                 trigger,
                 label,
@@ -430,7 +754,13 @@ impl Workspace {
             ),
         )
     }
-    fn terminal_status(&self, thread: Id, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    fn terminal_status_at(
+        &self,
+        thread: Id,
+        current_time: i64,
+        tint: Rgba,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let mut active = self
             .consoles
             .iter()
@@ -439,8 +769,8 @@ impl Workspace {
         let count = 1 + active.count();
         let noun = if count == 1 { "process" } else { "processes" };
         let label = format!("{count} terminal {noun} running. Open terminal");
-        let opacity = if now() % 2 == 0 { 1. } else { 0.5 };
-        let trigger = format!("running-terminal-{thread}");
+        let opacity = if current_time % 2 == 0 { 1. } else { 0.5 };
+        let trigger = SharedString::from(format!("running-terminal-{thread}"));
         Some(
             self.with_hint(
                 row()
@@ -455,11 +785,7 @@ impl Workspace {
                         cx.stop_propagation();
                         this.reveal_terminal(thread, id, w, cx)
                     }))
-                    .child(
-                        icon("terminal")
-                            .size(px(14.))
-                            .text_color(self.terminal_tint().opacity(opacity)),
-                    ),
+                    .child(icon("terminal").size(px(14.)).text_color(tint.opacity(opacity))),
                 trigger,
                 label,
                 true,
@@ -528,28 +854,29 @@ impl Workspace {
         )
     }
 
-    fn sidebar_surface(
+    fn sidebar_surface_with(
         &self,
         card: Stateful<Div>,
         id: Id,
         active: bool,
         unsent: bool,
         hovered: bool,
+        ctx: &SidebarRenderCtx<'_>,
     ) -> Stateful<Div> {
-        let light = self.state.options.light;
-        let warning = self.scheme_color("warning", rgb(0xfe9a00));
+        let light = ctx.light;
+        let warning = ctx.warning;
         let hover = if unsent {
             warning.opacity(0.08)
         } else {
-            self.sidebar_hover()
+            ctx.hover
         };
         if let Some(d) = self.dragging_thread() {
             if d.swept(id) {
-                return card.bg(self.sidebar_hover());
+                return card.bg(ctx.hover);
             }
             if d.moving() && d.id == id {
                 return card.bg(if light {
-                    self.surface()
+                    ctx.surface
                 } else if active {
                     rgb(0x1d1d1d)
                 } else if unsent {
@@ -561,34 +888,15 @@ impl Workspace {
         }
         if active || self.thread_selection.contains(id) {
             // The selected surface stays in place while its actions are hovered.
-            let fill = if light {
-                self.surface()
-            } else {
-                rgb(if self.sidebar_drawer {
-                    0x2c2c2c
-                } else {
-                    0x1e1e1e
-                })
-            };
             let background = if active {
-                self.scheme_color(
-                    "sidebarRowActive",
-                    self.scheme_color("sidebar-selected", fill),
-                )
+                ctx.active_bg
             } else {
-                self.scheme_color(
-                    "sidebarRowSelected",
-                    if light {
-                        self.surface()
-                    } else {
-                        self.fg().opacity(0.07)
-                    },
-                )
+                ctx.selected_bg
             };
             return card.bg(background).when(light, |s| {
                 s.shadow(vec![BoxShadow {
                     inset: true,
-                    color: self.edge().opacity(0.7).into(),
+                    color: ctx.edge.opacity(0.7).into(),
                     offset: Point::default(),
                     blur_radius: px(0.),
                     spread_radius: px(1.),
@@ -605,7 +913,22 @@ impl Workspace {
         card: Card<'_>,
         layout: &RowLayout,
         pointer_row: Option<Id>,
+        rows: Option<&mut SidebarRows>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let ctx = SidebarRenderCtx::new(self, cx);
+        self.sidebar_card_with(card, layout, pointer_row, rows, &ctx, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sidebar_card_with(
+        &self,
+        card: Card<'_>,
+        layout: &RowLayout,
+        pointer_row: Option<Id>,
         mut rows: Option<&mut SidebarRows>,
+        ctx: &SidebarRenderCtx<'_>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -631,14 +954,9 @@ impl Workspace {
         let hovered = !remote && (pointer_row == Some(id) || self.thread_hint.current == Some(id));
         let active = card.selected() && self.inbox.is_none();
         let follow_up = !active && !t.unsent && owner.sidebar_has_draft(t);
-        let pen = self.scheme_color(
-            "warning-foreground",
-            rgb(if self.state.options.light {
-                0xbb4d00
-            } else {
-                0xffb900
-            }),
-        );
+        let pen = ctx.pen;
+        let fg = ctx.fg;
+        let dim = ctx.dim;
         let drag = self.dragging_thread().filter(|_| !remote);
         let moving = drag.filter(|d| d.moving() && d.id == id);
         let swept = drag.is_some_and(|d| d.swept(id));
@@ -650,26 +968,27 @@ impl Workspace {
                 _ => ("circle-check", "Settle"),
             })
         });
-        let key = host.map_or_else(|| id.to_string(), |h| format!("{}-{id}", h.as_u64()));
-        let group = SharedString::from(format!("card-{key}"));
+        let ids = card_ids(host, id);
+        let group = ids.group;
+        let key = ids.key;
         let draft_mark = |dimmed: bool| {
             self.with_hint(
                 row()
                     .id(format!("unsent-{key}"))
                     .flex_none()
-                    .aria_label(self.tr("Unsent draft"))
+                    .aria_label(ctx.tr_unsent_draft.clone())
                     .child(
                         icon("square-pen")
                             .size(px(12.))
                             .text_color(if dimmed && self.thread_hint.current != Some(id) {
-                                self.dim()
+                                dim
                             } else {
                                 pen
                             })
                             .group_hover(group.clone(), move |s| s.text_color(pen)),
                     ),
                 format!("thread-control-pen-{key}"),
-                self.tr("Unsent draft").to_string(),
+                ctx.tr_unsent_draft.to_string(),
                 true,
                 cx,
             )
@@ -678,23 +997,19 @@ impl Workspace {
             .questions
             .get(&id)
             .or_else(|| waiting_child.and_then(|child| owner.questions.get(&child)));
-        let age = (now() - t.settled_at.unwrap_or(t.updated)).max(0);
-        let when = if t.running && age < 60 {
-            format!("{age}s")
+        let age = (ctx.now - t.settled_at.unwrap_or(t.updated)).max(0);
+        let when: SharedString = if t.running && age < 60 {
+            format!("{age}s").into()
         } else if age < 60 {
-            self.tr("now").to_string()
+            ctx.tr_now.clone()
         } else if age < 3600 {
-            format!("{}m", age / 60)
+            format!("{}m", age / 60).into()
         } else if age < 86400 {
-            format!("{}h", age / 3600)
+            format!("{}h", age / 3600).into()
         } else {
-            format!("{}d", age / 86400)
+            format!("{}d", age / 86400).into()
         };
-        let secondary = if self.state.options.light {
-            self.dim()
-        } else {
-            self.text_contrast(rgb(0x8f8f8f))
-        };
+        let secondary = ctx.secondary;
         let pin_focus = (t.section == Section::Pinned || t.underlying_section() == Section::Pinned)
             .then(|| control(Control::Unpin))
             .flatten();
@@ -705,14 +1020,14 @@ impl Workspace {
                     .id(format!("host-pin-{key}"))
                     .child(icon("pin").size(px(12.)));
             }
-            let action = if self.pref_on("confirm-unpin", false) {
+            let action = if ctx.confirm_unpin {
                 Act::Menu(Menu::ConfirmOrganize(id, Section::Active))
             } else {
                 Act::Request(Request::Edit(id, Edit::Unpin))
             };
             self.with_hint(
                 self.button_base(format!("unpin-{id}"), action, cx)
-                    .aria_label(self.tr("Unpin thread"))
+                    .aria_label(ctx.tr_unpin_thread.clone())
                     .group("unpin-thread")
                     .relative()
                     .size(px(12.))
@@ -720,7 +1035,7 @@ impl Workspace {
                     .when_some(pin_focus.as_ref(), |s, h| {
                         s.track_focus(h)
                             .rounded(px(4.))
-                            .focus_visible(|s| s.shadow(self.snooze_action_ring()))
+                            .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -734,20 +1049,20 @@ impl Workspace {
                             .size(px(12.))
                             .absolute()
                             .inset_0()
-                            .text_color(self.fg())
+                            .text_color(fg)
                             .invisible()
                             .when(pin_active, |s| s.visible())
                             .group_hover("unpin-thread", |s| s.visible()),
                     ),
                 format!("thread-control-unpin-{id}"),
-                self.tr("Unpin thread").to_string(),
+                ctx.tr_unpin_thread.to_string(),
                 true,
                 cx,
             )
         };
         if matches!(t.section, Section::Settled | Section::Snoozed) {
             if let Some(host) = host {
-                return self.compact_host_card(card, host, when, cx);
+                return self.compact_host_card(card, host, when.to_string(), cx);
             }
             let restore = control(Control::Restore);
             let restoring = restore.as_ref().is_some_and(|h| h.is_focused(window));
@@ -760,13 +1075,9 @@ impl Workspace {
                 || editing;
             let snoozed = t.section == Section::Snoozed;
             let highlighted = focused || hovered;
-            let wake_color = rgb(if self.state.options.light {
-                0x155dfc
-            } else {
-                0x51a2ff
-            });
+            let wake_color = ctx.wake_color;
             return col()
-                .id(format!("settled-{id}"))
+                .id(ids.settled)
                 .group(group.clone())
                 .w_full()
                 .flex_none()
@@ -774,7 +1085,7 @@ impl Workspace {
                 .px(px(10.))
                 .rounded(px(6.))
                 .justify_center()
-                .map(|s| self.sidebar_surface(s, id, active, follow_up, hovered))
+                .map(|s| self.sidebar_surface_with(s, id, active, follow_up, hovered, ctx))
                 .cursor_pointer()
                 .when(!draft, |r| self.with_thread_hint(r, t, window, cx))
                 .on_click(
@@ -788,25 +1099,21 @@ impl Workspace {
                     row()
                         .w_full()
                         .gap(px(10.))
-                        .text_color(if active || highlighted {
-                            self.fg()
-                        } else {
-                            secondary
-                        })
+                        .text_color(if active || highlighted { fg } else { secondary })
                         .child(if (snoozed && active) || focused {
-                            self.project_badge_at(t.project, 16.)
+                            self.badge_variant_ctx(t.project, 16., false, ctx)
                         } else {
                             div()
                                 .relative()
                                 .flex_none()
                                 .size(px(16.))
                                 .child(
-                                    self.badge_variant(t.project, 16., true)
+                                    self.badge_variant_ctx(t.project, 16., true, ctx)
                                         .opacity(0.4)
                                         .group_hover(group.clone(), |s| s.invisible()),
                                 )
                                 .child(
-                                    self.project_badge_at(t.project, 16.)
+                                    self.badge_variant_ctx(t.project, 16., false, ctx)
                                         .absolute()
                                         .inset_0()
                                         .invisible()
@@ -824,13 +1131,18 @@ impl Workspace {
                                     .min_w_0()
                                     .truncate()
                                     .font_weight(if active { weight() } else { FontWeight::NORMAL })
-                                    .group_hover(group.clone(), |s| s.text_color(self.fg()))
+                                    .group_hover(group.clone(), move |s| s.text_color(fg))
                                     .child(t.title.clone()),
                             )
                         })
-                        .children(self.terminal_status(id, cx).map(|s| s.mr(px(16.))))
+                        .children(
+                            ctx.has_active_consoles
+                                .then(|| self.terminal_status_at(id, ctx.now, ctx.terminal_tint, cx))
+                                .flatten()
+                                .map(|s| s.mr(px(16.))),
+                        )
                         .when(snoozed && t.underlying_section() == Section::Pinned, |r| {
-                            r.child(row().text_color(self.dim()).child(pin()))
+                            r.child(row().text_color(dim).child(pin()))
                         })
                         .when_some(verb, |r, (glyph, label)| {
                             r.child(self.drag_badge(glyph, label, swept))
@@ -862,73 +1174,74 @@ impl Workspace {
                                                 )
                                             })
                                             .child(if snoozed {
-                                                snooze_remaining(t.wake)
+                                                snooze_remaining_at(t.wake, ctx.now)
                                             } else {
                                                 when
                                             }),
                                     )
                                     .child(
-                                        self.button_base(
-                                            format!("unsettle-{id}"),
-                                            Act::Settle(id, false),
-                                            cx,
-                                        )
-                                        .group("restore-thread")
-                                        .when_some(restore.as_ref(), |s, h| {
-                                            s.track_focus(h).focus_visible(|s| {
-                                                s.shadow(self.snooze_action_ring())
+                                        self.button_base(ids.unsettle, Act::Settle(id, false), cx)
+                                            .group("restore-thread")
+                                            .when_some(restore.as_ref(), |s, h| {
+                                                s.track_focus(h).focus_visible(|s| {
+                                                    s.shadow(ctx.snooze_ring.clone())
+                                                })
                                             })
-                                        })
-                                        .w(px(if snoozed { 24. } else { 26. }))
-                                        .h(px(24.))
-                                        .p_0()
-                                        .text_color(self.dim())
-                                        .hover(|s| s.text_color(self.fg()))
-                                        .when(!hovered && !restoring, |s| {
-                                            s.opacity(0.).group_hover(group, |s| s.opacity(1.))
-                                        })
-                                        .aria_label(self.tr(if snoozed {
-                                            "Wake thread now"
-                                        } else {
-                                            "Un-settle thread"
-                                        }))
-                                        .child(
-                                            icon(if snoozed {
-                                                "alarm-clock-off"
+                                            .w(px(if snoozed { 24. } else { 26. }))
+                                            .h(px(24.))
+                                            .p_0()
+                                            .text_color(dim)
+                                            .hover(move |s| s.text_color(fg))
+                                            .when(!hovered && !restoring, |s| {
+                                                s.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                                            })
+                                            .aria_label(if snoozed {
+                                                ctx.tr_wake_now.clone()
                                             } else {
-                                                "undo-2"
+                                                ctx.tr_unsettle.clone()
                                             })
-                                            .size(px(if snoozed { 12. } else { 14. }))
-                                            .text_color(self.dim())
-                                            .group_hover("restore-thread", |s| {
-                                                s.text_color(self.fg())
-                                            }),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, e, w, cx| {
-                                                this.press_thread(id, e, true, cx);
-                                                this.focus_thread_title(id, false, w, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .when(!snoozed, |button| {
-                                            self.with_hint(
-                                                button,
-                                                format!("thread-control-restore-{id}"),
-                                                self.tr("Un-settle thread").to_string(),
-                                                true,
-                                                cx,
+                                            .child(
+                                                icon(if snoozed {
+                                                    "alarm-clock-off"
+                                                } else {
+                                                    "undo-2"
+                                                })
+                                                .size(px(if snoozed { 12. } else { 14. }))
+                                                .text_color(dim)
+                                                .group_hover("restore-thread", move |s| {
+                                                    s.text_color(fg)
+                                                }),
                                             )
-                                        })
-                                        .absolute()
-                                        .right(px(-4.)),
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, e, w, cx| {
+                                                    this.press_thread(id, e, true, cx);
+                                                    this.focus_thread_title(id, false, w, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .when(!snoozed, |button| {
+                                                self.with_hint(
+                                                    button,
+                                                    ids.restore_hint,
+                                                    ctx.tr_unsettle.to_string(),
+                                                    true,
+                                                    cx,
+                                                )
+                                            })
+                                            .absolute()
+                                            .right(px(-4.)),
                                     ),
                             )
                         }),
                 );
         }
-        let unread = owner.pref_on(&format!("unread.{id}"), false);
+        let unread = if remote {
+            pref_uuid_lookup(&owner.state.options.preferences, "unread.", id) == Some("true")
+        } else {
+            ctx.has_any_unread
+                && pref_uuid_lookup(&self.state.options.preferences, "unread.", id) == Some("true")
+        };
         let recede = !active && !draft && question.is_none() && (!unread || t.running);
         let snooze_open = !remote && self.menu == Some(Menu::Snooze(id));
         let origin = self
@@ -972,34 +1285,36 @@ impl Workspace {
                 .flex_none()
                 .children(verb.map(|(glyph, label)| self.drag_badge(glyph, label, false)))
         } else if question.is_some() || t.running || preparing.is_some() || result {
-            let light = self.state.options.light;
+            let light = ctx.light;
             let (glyph, label, color) = match question {
                 Some(q) if chat::inline_approval(q) => (
                     "shield-question-mark",
-                    self.localized("Approval").to_owned(),
+                    self.tr("Approval"),
                     rgb(if light { 0xbb4d00 } else { 0xffb900 }),
                 ),
                 Some(_) => (
                     "message-circle-question-mark",
-                    self.localized("Input").to_owned(),
+                    self.tr("Input"),
                     rgb(if light { 0x4f39f6 } else { 0xa3b3ff }),
                 ),
                 None if result && t.last_error == Some(true) => (
                     "circle-alert",
-                    self.localized("Failed").to_owned(),
+                    self.tr("Failed"),
                     rgb(if light { 0xe7000b } else { 0xfb414a }),
                 ),
                 None if result => (
                     "circle-check",
-                    self.localized("Done").to_owned(),
+                    self.tr("Done"),
                     rgb(if light { 0x008236 } else { 0x05df72 }),
                 ),
                 None => (
                     "circle-dashed",
-                    preparing.map_or_else(
-                        || format!("Working {when}"),
-                        |job| format!("Setting up {}s", job.started.elapsed().as_secs()),
-                    ),
+                    preparing
+                        .map_or_else(
+                            || format!("Working {when}"),
+                            |job| format!("Setting up {}s", job.started.elapsed().as_secs()),
+                        )
+                        .into(),
                     rgb(0x51a2ff),
                 ),
             };
@@ -1022,24 +1337,24 @@ impl Workspace {
                         .group("discard-draft")
                         .when_some(discard_focus.as_ref(), |r, h| {
                             r.track_focus(h)
-                                .focus_visible(|s| s.shadow(self.snooze_action_ring()))
+                                .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
                         })
-                        .aria_label(self.tr("Discard draft"))
+                        .aria_label(ctx.tr_discard_draft.clone())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .h(px(if draft { 12. } else { 24. }))
                         .px(px(if draft { 4. } else { 6. }))
                         .child(
                             icon("x")
                                 .size(px(if draft { 12. } else { 14. }))
-                                .text_color(self.dim())
-                                .group_hover("discard-draft", |s| s.text_color(self.fg())),
+                                .text_color(dim)
+                                .group_hover("discard-draft", move |s| s.text_color(fg)),
                         ),
                     if discard_focused {
-                        "thread-control-discard".to_owned()
+                        SharedString::new_static("thread-control-discard")
                     } else {
-                        format!("thread-control-discard-{id}")
+                        SharedString::from(format!("thread-control-discard-{id}"))
                     },
-                    self.localized("Discard draft").to_owned(),
+                    ctx.tr_discard_draft.to_string(),
                     true,
                     cx,
                 )
@@ -1080,19 +1395,19 @@ impl Workspace {
                             let bounds = origin.map(|o| o.bounds.clone()).unwrap_or_default();
                             let keyboard_bounds = bounds.clone();
                             let clock = row()
-                                .id(format!("snooze-{id}"))
+                                .id(ids.snooze)
                                 .group("snooze-thread")
                                 .when_some(clock_focus.as_ref(), |r, focus| {
                                     r.track_focus(focus)
                                         .rounded(px(6.))
-                                        .focus_visible(|s| s.shadow(self.snooze_action_ring()))
+                                        .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
                                 })
                                 .relative()
                                 .w(px(24.))
                                 .h(px(20.))
                                 .justify_center()
                                 .cursor_pointer()
-                                .aria_label(self.tr("Snooze thread"))
+                                .aria_label(ctx.tr_snooze_thread.clone())
                                 .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
                                     if e.keystroke.key == "down"
                                         && !e.keystroke.modifiers.modified()
@@ -1111,12 +1426,8 @@ impl Workspace {
                                 .child(
                                     icon("clock")
                                         .size(px(12.))
-                                        .text_color(if clock_hover {
-                                            self.fg()
-                                        } else {
-                                            self.dim()
-                                        })
-                                        .group_hover("snooze-thread", |s| s.text_color(self.fg())),
+                                        .text_color(if clock_hover { fg } else { dim })
+                                        .group_hover("snooze-thread", move |s| s.text_color(fg)),
                                 )
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     cx.stop_propagation();
@@ -1124,47 +1435,46 @@ impl Workspace {
                                 }));
                             r.child(self.with_hint(
                                 clock,
-                                format!("thread-control-snooze-{id}"),
-                                self.localized("Snooze thread").to_owned(),
+                                ids.snooze_hint,
+                                ctx.tr_snooze_thread.to_string(),
                                 true,
                                 cx,
                             ))
                             .child(
                                 self.with_hint(
-                                    self.button_base(
-                                        format!("end-{id}"),
-                                        Act::Settle(id, true),
-                                        cx,
-                                    )
-                                    .group("end-thread")
-                                    .when_some(settle.as_ref(), |r, focus| {
-                                        r.track_focus(focus)
-                                            .focus_visible(|s| s.shadow(self.snooze_action_ring()))
-                                    })
-                                    .aria_label(self.tr("Settle thread"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, e, _, cx| {
-                                            this.press_thread(id, e, true, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .h(px(20.))
-                                    .px(px(6.))
-                                    .gap(px(4.))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(self.dim())
-                                    .hover(|s| s.text_color(self.fg()))
-                                    .child(
-                                        icon("check")
-                                            .size(px(14.))
-                                            .text_color(self.dim())
-                                            .group_hover("end-thread", |s| s.text_color(self.fg())),
-                                    )
-                                    .child(self.tr("Settle")),
-                                    format!("thread-control-restore-settle-{id}"),
-                                    self.localized("Settle thread").to_owned(),
+                                    self.button_base(ids.end, Act::Settle(id, true), cx)
+                                        .group("end-thread")
+                                        .when_some(settle.as_ref(), |r, focus| {
+                                            r.track_focus(focus).focus_visible(|s| {
+                                                s.shadow(ctx.snooze_ring.clone())
+                                            })
+                                        })
+                                        .aria_label(ctx.tr_settle_thread.clone())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, e, _, cx| {
+                                                this.press_thread(id, e, true, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .h(px(20.))
+                                        .px(px(6.))
+                                        .gap(px(4.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(dim)
+                                        .hover(move |s| s.text_color(fg))
+                                        .child(
+                                            icon("check")
+                                                .size(px(14.))
+                                                .text_color(dim)
+                                                .group_hover("end-thread", move |s| {
+                                                    s.text_color(fg)
+                                                }),
+                                        )
+                                        .child(ctx.tr_settle.clone()),
+                                    ids.settle_hint,
+                                    ctx.tr_settle_thread.to_string(),
                                     true,
                                     cx,
                                 ),
@@ -1191,10 +1501,10 @@ impl Workspace {
                 self.localized("Attachments").to_owned()
             };
         }
-        let machine = owner.desktop_host_name(cx);
+        let remote_machine = host.map(|_| owner.desktop_host_name(cx));
         col()
-            .id(format!("thread-{key}"))
-            .group(group.clone())
+            .id(ids.thread)
+            .group(group)
             .w_full()
             .min_h(px(if draft {
                 layout.draft_height()
@@ -1211,63 +1521,86 @@ impl Workspace {
             .cursor_pointer()
             .map(|s| {
                 if let Some(host) = host {
-                    let warning = self.scheme_color("warning", rgb(0xfe9a00));
+                    let warning = ctx.warning;
+                    let hover = ctx.hover;
                     let s = s
                         .when(draft || follow_up, |s| s.bg(warning.opacity(0.04)))
-                        .hover(|s| {
+                        .hover(move |s| {
                             s.bg(if draft || follow_up {
                                 warning.opacity(0.08)
                             } else {
-                                self.sidebar_hover()
+                                hover
                             })
                         });
-                    self.host_card_target(s, host, t, &machine, cx)
+                    self.host_card_target(
+                        s,
+                        host,
+                        t,
+                        remote_machine.as_deref().unwrap_or(""),
+                        cx,
+                    )
                 } else {
-                    self.sidebar_surface(s, id, active, draft || follow_up, clock_hover || hovered)
-                        .when(!draft, |r| self.with_thread_hint(r, t, window, cx))
-                        .on_click(cx.listener(move |this, event, w, cx| {
-                            this.click_thread(id, event, w, cx)
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, _, w, cx| this.pointer_thread_menu(id, w, cx)),
-                        )
+                    self.sidebar_surface_with(
+                        s,
+                        id,
+                        active,
+                        draft || follow_up,
+                        clock_hover || hovered,
+                        ctx,
+                    )
+                    .when(!draft, |r| self.with_thread_hint(r, t, window, cx))
+                    .on_click(cx.listener(move |this, event, w, cx| {
+                        this.click_thread(id, event, w, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, w, cx| this.pointer_thread_menu(id, w, cx)),
+                    )
                 }
             })
             .child({
                 // The draft block uses a fixed two-line arrangement even when
                 // the user customizes the layout of existing conversations.
-                let draft_layout;
-                let layout = if draft {
-                    draft_layout = RowLayout::default();
-                    &draft_layout
-                } else {
-                    layout
-                };
+                let layout = if draft { &*DEFAULT_LAYOUT } else { layout };
                 let mut status = Some(status);
                 layout.draw_card(secondary, marks, draft, |item| match item {
                     Item::Mark if after_mark => Some(
                         row()
                             .gap(px(6.))
                             .flex_none()
-                            .child(owner.project_badge_at(t.project, 16.))
+                            .child(if remote {
+                                owner.project_badge_at(t.project, 16.)
+                            } else {
+                                self.badge_variant_ctx(t.project, 16., false, ctx)
+                            })
                             .child(pin())
                             .into_any_element(),
                     ),
-                    Item::Mark => Some(owner.project_badge_at(t.project, 16.).into_any_element()),
+                    Item::Mark => Some(
+                        if remote {
+                            owner.project_badge_at(t.project, 16.)
+                        } else {
+                            self.badge_variant_ctx(t.project, 16., false, ctx)
+                        }
+                        .into_any_element(),
+                    ),
                     Item::Project => Some(
                         div()
                             .min_w_0()
                             .when(draft, |r| r.font_weight(weight()))
                             .truncate()
-                            .child(
-                                t.project
-                                    .map_or_else(
-                                        || owner.scratch_project_name(),
-                                        |id| owner.group_label(id),
-                                    )
-                                    .to_owned(),
-                            )
+                            .child(if remote {
+                                SharedString::from(
+                                    t.project
+                                        .map_or_else(
+                                            || owner.scratch_project_name(),
+                                            |id| owner.group_label(id),
+                                        )
+                                        .to_owned(),
+                                )
+                            } else {
+                                ctx.local_project_label(self, t.project)
+                            })
                             .into_any_element(),
                     ),
                     Item::Time => status.take().map(IntoElement::into_any_element),
@@ -1279,16 +1612,16 @@ impl Workspace {
                             .title(
                                 std::mem::take(&mut title),
                                 if draft {
-                                    self.fg().opacity(0.90)
+                                    fg.opacity(0.90)
                                 } else if recede
                                     && moving.is_none()
                                     && !row_focus
                                     && !clock_hover
                                     && !hovered
                                 {
-                                    self.fg().opacity(0.75)
+                                    fg.opacity(0.75)
                                 } else {
-                                    self.fg()
+                                    fg
                                 },
                             )
                             .when(recede, |r| r.font_weight(FontWeight::NORMAL))
@@ -1296,7 +1629,17 @@ impl Workspace {
                     ),
                     Item::Host if !draft || remote => Some(
                         layout
-                            .label(item, owner.machine_glyph(), machine.clone())
+                            .label(
+                                item,
+                                owner.machine_glyph(),
+                                if layout.compact_host {
+                                    String::new()
+                                } else if let Some(machine) = &remote_machine {
+                                    machine.clone()
+                                } else {
+                                    ctx.local_machine.to_string()
+                                },
+                            )
                             .when(!t.labels.is_empty(), |r| {
                                 r.child(div().truncate().child(t.labels.join(", ")))
                             })
@@ -1318,14 +1661,16 @@ impl Workspace {
                         .then(|| {
                             icon("terminal")
                                 .size(px(14.))
-                                .text_color(self.terminal_tint())
+                                .text_color(ctx.terminal_tint)
                                 .into_any_element()
                         }),
-                    Item::Terminals if !draft => self
-                        .terminal_status(id, cx)
+                    Item::Terminals if !draft => ctx
+                        .has_active_consoles
+                        .then(|| self.terminal_status_at(id, ctx.now, ctx.terminal_tint, cx))
+                        .flatten()
                         .map(IntoElement::into_any_element),
-                    Item::Subagents if !draft => self
-                        .running_agent_badge(&key, agents, cx)
+                    Item::Subagents if !draft && agents > 0 => self
+                        .running_agent_badge(&key, agents, dim, cx)
                         .map(IntoElement::into_any_element),
                     Item::Pull if !draft => (if owner.selected == Some(id) {
                         owner.current_pull()
@@ -1359,27 +1704,10 @@ impl Workspace {
             .collect()
     }
 
-    fn sidebar_section<'a>(
-        &self,
-        visible: &[Card<'a>],
-        section: Section,
-        working: bool,
-    ) -> Vec<Card<'a>> {
-        let mut threads = visible
-            .iter()
-            .copied()
-            .filter(|card| {
-                let t = card.thread;
-                !card.draft()
-                    && t.section == section
-                    && (section != Section::Active
-                        || ((t.running || card.owner.setting_up.contains_key(&t.id))
-                            && !card.owner.questions.contains_key(&t.id)
-                            && !self.state.options.hide_working
-                            && !self.state.options.group_by_project)
-                            == working)
-            })
-            .collect::<Vec<_>>();
+    fn sort_sidebar_section(&self, threads: &mut [Card<'_>], section: Section, working: bool) {
+        if threads.len() <= 1 {
+            return;
+        }
         // The order must also apply to keyboard shortcuts and the selection
         // after settling a thread. A draft edit does not count as a new run.
         if section == Section::Settled {
@@ -1401,10 +1729,7 @@ impl Workspace {
             || (section == Section::Active && !working && !self.state.options.group_by_project)
         {
             threads.sort_by_cached_key(|card| card.thread.sidebar_order(section));
-        } else if self.state.options.group_by_project
-            && section == Section::Active
-            && !threads.is_empty()
-        {
+        } else if self.state.options.group_by_project && section == Section::Active {
             let order: HashMap<_, _> = self
                 .ordered_projects()
                 .into_iter()
@@ -1420,7 +1745,30 @@ impl Workspace {
                 (index, host.map(|h| (h.as_u64(), group)))
             });
         }
+    }
 
+    fn sidebar_section<'a>(
+        &self,
+        visible: &[Card<'a>],
+        section: Section,
+        working: bool,
+    ) -> Vec<Card<'a>> {
+        let mut threads = visible
+            .iter()
+            .copied()
+            .filter(|card| {
+                let t = card.thread;
+                !card.draft()
+                    && t.section == section
+                    && (section != Section::Active
+                        || ((t.running || card.owner.setting_up.contains_key(&t.id))
+                            && !card.owner.questions.contains_key(&t.id)
+                            && !self.state.options.hide_working
+                            && !self.state.options.group_by_project)
+                            == working)
+            })
+            .collect::<Vec<_>>();
+        self.sort_sidebar_section(&mut threads, section, working);
         threads
     }
 
@@ -1439,8 +1787,15 @@ impl Workspace {
         total - rows.len()
     }
 
-    fn show_more_settled(&self, hidden: usize, cx: &Context<Self>) -> Stateful<Div> {
+    fn show_more_settled(
+        &self,
+        hidden: usize,
+        ctx: &SidebarRenderCtx<'_>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let count = hidden.min(SETTLED_PAGE_SIZE);
+        let fg = ctx.fg;
+        let hover = ctx.hover;
         row()
             .id("show-more-settled")
             .group("more-settled")
@@ -1453,12 +1808,12 @@ impl Workspace {
             .px(px(10.))
             .rounded(px(6.))
             .cursor_pointer()
-            .text_color(self.dim())
-            .hover(|s| s.bg(self.sidebar_hover()).text_color(self.fg()))
+            .text_color(ctx.dim)
+            .hover(move |s| s.bg(hover).text_color(fg))
             .child(
                 icon("chevron-down")
                     .size(px(16.))
-                    .group_hover("more-settled", |s| s.text_color(self.fg())),
+                    .group_hover("more-settled", move |s| s.text_color(fg)),
             )
             .child(
                 self.localized("Show {count} more")
@@ -1490,7 +1845,12 @@ impl Workspace {
             ("Settled", Section::Settled, false),
         ] {
             let expanded = matches!(label, "Active" | "Pinned")
-                || self.pref_on(&format!("sidebar-expanded.{label}"), false);
+                || self
+                    .state
+                    .options
+                    .preferences
+                    .get(shelf_expanded_key(label))
+                    .is_some_and(|v| v == "true");
             let mut threads = self.sidebar_section(visible, section, working);
             if section == Section::Settled {
                 self.page_settled(&mut threads);
@@ -1571,7 +1931,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let layout = RowLayout::read(self);
+        let layout = read_sidebar_layout(self);
         let others = self.other_hosts(cx);
         for (host, owner) in
             std::iter::once((None, self)).chain(others.iter().map(|&(id, owner)| (Some(id), owner)))
@@ -1604,6 +1964,8 @@ impl Workspace {
         } else {
             None
         };
+        let scroll_bucket = (f32::from(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
+        let last_scroll_bucket = std::rc::Rc::new(std::cell::Cell::new(scroll_bucket));
         let mut list = col()
             .id("threads")
             .when(cfg!(target_os = "linux"), |s| {
@@ -1613,10 +1975,13 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.area_focus.row_scroll)
-            .on_scroll(cx.listener(|this, _event, _, cx| {
+            .on_scroll(cx.listener(move |this, _event, _, cx| {
                 #[cfg(target_os = "linux")]
                 adjust_wheel_step(&this.area_focus.row_scroll, _event);
-                if this.thread_hint.clear() {
+                let bucket = (f32::from(-this.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
+                let bucket_changed = last_scroll_bucket.replace(bucket) != bucket
+                    && this.state.threads.len() > 10;
+                if this.thread_hint.clear() || bucket_changed {
                     cx.notify();
                 }
             }))
@@ -1630,7 +1995,7 @@ impl Workspace {
             if let Some(t) = self.current()
                 && t.unsent
                 && self.in_project_scope(t.project)
-                && (!self.composer.read(cx).value().trim().is_empty()
+                && (!self.composer_text_state.is_blank
                     || !self
                         .attachments
                         .get(&t.id)
@@ -1691,23 +2056,58 @@ impl Workspace {
                     }),
             );
         }
-        for (i, card) in visible
-            .iter()
-            .copied()
-            .filter(|card| card.draft())
-            .enumerate()
-        {
+        let ctx = SidebarRenderCtx::new(self, cx);
+        let inset_ring_0 = self.inset_focus_ring(0.);
+        let allow_working = !self.state.options.hide_working && !self.state.options.group_by_project;
+        let mut drafts = Vec::new();
+        let mut pinned = Vec::new();
+        let mut active_cards = Vec::new();
+        let mut working_cards = Vec::new();
+        let mut snoozed = Vec::new();
+        let mut settled = Vec::new();
+        let mut all_settled = true;
+        for &card in &visible {
+            let t = card.thread;
+            if t.section != Section::Settled {
+                all_settled = false;
+            }
+            if card.draft() {
+                drafts.push(card);
+                continue;
+            }
+            match t.section {
+                Section::Pinned => pinned.push(card),
+                Section::Active => {
+                    let is_working = allow_working
+                        && (t.running || card.owner.setting_up.contains_key(&t.id))
+                        && !card.owner.questions.contains_key(&t.id);
+                    if is_working {
+                        working_cards.push(card);
+                    } else {
+                        active_cards.push(card);
+                    }
+                }
+                Section::Snoozed => snoozed.push(card),
+                Section::Settled => settled.push(card),
+                Section::Archived => {}
+            }
+        }
+        let draft_count = drafts.len();
+        let pinned_count = pinned.len();
+        let has_drafts = !drafts.is_empty();
+        let has_threads = visible.len() > drafts.len();
+        for (i, card) in drafts.into_iter().enumerate() {
             list = list.child(
-                self.sidebar_card(card, &layout, pointer_row, Some(rows), window, cx)
+                self.sidebar_card_with(card, &layout, pointer_row, Some(rows), &ctx, window, cx)
                     .track_focus(rows.add(card.row(), self, cx))
                     .when(
                         card.host.is_none() && self.thread_focus_visible(card.thread.id, window),
-                        |r| r.shadow(self.inset_focus_ring(0.)),
+                        |r| r.shadow(inset_ring_0.clone()),
                     )
                     .when(i > 0, |s| s.mt(px(3.))),
             );
         }
-        if visible.iter().any(|card| card.draft()) {
+        if has_drafts {
             rows.skip_divider();
             list = list.child(
                 div()
@@ -1715,14 +2115,10 @@ impl Workspace {
                     .mx(px(10.))
                     .my(px(7.))
                     .h(px(1.))
-                    .bg(self.edge()),
+                    .bg(ctx.edge),
             );
         }
-        let has_threads = visible.iter().any(|card| !card.draft());
-        if visible
-            .iter()
-            .all(|card| card.thread.section == Section::Settled)
-        {
+        if all_settled {
             list = list.pt_0();
         }
         let mut bottom_aligned = false;
@@ -1735,14 +2131,22 @@ impl Workspace {
             // The two drop labels take space above the bottom-aligned shelves.
             list = list.pb(px(if d.from == Section::Pinned { 24. } else { 48. }));
         }
-        for (label, section, working) in [
-            ("Pinned", Section::Pinned, false),
-            ("Active", Section::Active, false),
-            ("Working", Section::Active, true),
-            ("Snoozed", Section::Snoozed, false),
-            ("Settled", Section::Settled, false),
+        let prefs = &self.state.options.preferences;
+        for (label, section, working, mut threads) in [
+            ("Pinned", Section::Pinned, false, pinned),
+            ("Active", Section::Active, false, active_cards),
+            ("Working", Section::Active, true, working_cards),
+            ("Snoozed", Section::Snoozed, false, snoozed),
+            ("Settled", Section::Settled, false, settled),
         ] {
-            let mut threads = self.sidebar_section(&visible, section, working);
+            let collapsible = !matches!(label, "Active" | "Pinned");
+            let folded = collapsible
+                && !prefs
+                    .get(shelf_expanded_key(label))
+                    .is_some_and(|v| v == "true");
+            if !folded {
+                self.sort_sidebar_section(&mut threads, section, working);
+            }
             let count = threads.len();
             if let Some(d) = drag {
                 if !working
@@ -1785,8 +2189,8 @@ impl Workspace {
                             .rounded(px(6.))
                             .border_1()
                             .border_dashed()
-                            .border_color(self.fg().opacity(0.25))
-                            .text_color(self.fg().opacity(0.8))
+                            .border_color(ctx.fg.opacity(0.25))
+                            .text_color(ctx.fg.opacity(0.8))
                             .text_size(px(12.))
                             .justify_center()
                             .child(self.tr("Active")),
@@ -1799,7 +2203,7 @@ impl Workspace {
             if threads.is_empty() && !(label == "Settled" && has_threads) {
                 continue;
             }
-            if !matches!(label, "Active" | "Pinned") {
+            if collapsible {
                 let align_bottom = !bottom_aligned;
                 bottom_aligned = true;
                 has_snoozed |= section == Section::Snoozed;
@@ -1811,11 +2215,10 @@ impl Workspace {
                             _ => 0.,
                         })));
                 }
-                let folded = !self.pref_on(&format!("sidebar-expanded.{label}"), false);
                 list = list.child(
                     self.button_base(label, Act::Fold(label.into()), cx)
                         .track_focus(rows.add(Row::Shelf(label), self, cx))
-                        .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
+                        .focus_visible(|s| s.shadow(inset_ring_0.clone()))
                         .mx(px(2.))
                         .px(px(8.))
                         .justify_start()
@@ -1839,10 +2242,10 @@ impl Workspace {
                                 if d.target == Some(section) {
                                     self.scheme_color("accent", rgb(0x3174ff))
                                 } else {
-                                    self.fg().opacity(0.8)
+                                    ctx.fg.opacity(0.8)
                                 }
                             } else {
-                                self.dim()
+                                ctx.dim
                             },
                         )
                         .child(self.desktop_label(self.tr(label)))
@@ -1864,8 +2267,16 @@ impl Workspace {
                 if folded {
                     if let Some(card) = threads.iter().copied().find(|card| card.selected()) {
                         list = list.child(
-                            self.sidebar_card(card, &layout, pointer_row, Some(rows), window, cx)
-                                .track_focus(rows.add(card.row(), self, cx)),
+                            self.sidebar_card_with(
+                                card,
+                                &layout,
+                                pointer_row,
+                                Some(rows),
+                                &ctx,
+                                window,
+                                cx,
+                            )
+                            .track_focus(rows.add(card.row(), self, cx)),
                         );
                     }
                     continue;
@@ -1877,11 +2288,44 @@ impl Workspace {
                 0
             };
             let folders = self.state.options.group_by_project && section == Section::Active;
+            let cull_active = section == Section::Active
+                && !folders
+                && drag.is_none()
+                && threads.len() > 10
+                && self.renaming.is_none()
+                && self.area_focus.rows.focused_handle(window).is_none();
+            let est_card_h = if layout.fixed { 78.0 } else { 74.0 };
+            let sidebar_scroll_y = f32::from(-self.area_focus.row_scroll.offset().y).max(0.0);
+            let sidebar_vp_h = (f32::from(window.viewport_size().height) - 120.0).max(200.0);
+            let sidebar_win_top = (sidebar_scroll_y - 150.0).max(0.0);
+            let sidebar_win_bot = sidebar_scroll_y + sidebar_vp_h + 150.0;
+            let mut active_cursor_y = (draft_count + pinned_count) as f32 * (est_card_h + 3.0);
             let mut last = None;
             for (index, card) in threads.into_iter().enumerate() {
                 let gap = !folders
                     && matches!(section, Section::Active | Section::Pinned)
                     && (index > 0 || (section == Section::Active && has_pins && drag.is_none()));
+                if cull_active {
+                    let row_top = active_cursor_y;
+                    let row_bot = row_top + est_card_h + if gap { 3.0 } else { 0.0 };
+                    active_cursor_y = row_bot;
+                    let keep = index < 2
+                        || card.selected()
+                        || pointer_row == Some(card.thread.id)
+                        || (row_bot >= sidebar_win_top && row_top <= sidebar_win_bot);
+                    if !keep {
+                        let focus = rows.add(card.row(), self, cx);
+                        list = list.child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .h(px(est_card_h))
+                                .when(gap, |s| s.mt(px(3.)))
+                                .track_focus(focus),
+                        );
+                        continue;
+                    }
+                }
                 if drag.is_some_and(|d| Row::Thread(d.id) == card.row()) {
                     let height = match section {
                         Section::Pinned | Section::Active => 78.,
@@ -1910,12 +2354,18 @@ impl Workspace {
                             .h(px(28.))
                             .pl(px(8.))
                             .gap(px(6.))
-                            .child(owner.project_badge(group))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .child(owner.group_label(group.unwrap_or_default()).to_owned()),
-                            )
+                            .child(if host.is_some() {
+                                owner.project_badge(group)
+                            } else {
+                                self.badge_variant_ctx(group, 14., false, &ctx)
+                            })
+                            .child(div().truncate().child(if host.is_some() {
+                                SharedString::from(
+                                    owner.group_label(group.unwrap_or_default()).to_owned(),
+                                )
+                            } else {
+                                ctx.local_project_label(self, group)
+                            }))
                             .child(spacer())
                             .child(
                                 self.button(
@@ -1928,21 +2378,28 @@ impl Workspace {
                     );
                 }
                 list = list.child(
-                    self.sidebar_card(card, &layout, pointer_row, Some(rows), window, cx)
-                        .track_focus(rows.add(card.row(), self, cx))
-                        .when(gap, |s| s.mt(px(3.)))
-                        .when(
-                            matches!(section, Section::Settled | Section::Snoozed),
-                            |s| s.mt(px(-1.)),
-                        ),
+                    self.sidebar_card_with(
+                        card,
+                        &layout,
+                        pointer_row,
+                        Some(rows),
+                        &ctx,
+                        window,
+                        cx,
+                    )
+                    .track_focus(rows.add(card.row(), self, cx))
+                    .when(gap, |s| s.mt(px(3.)))
+                    .when(
+                        matches!(section, Section::Settled | Section::Snoozed),
+                        |s| s.mt(px(-1.)),
+                    ),
                 );
             }
             if hidden > 0 {
-                list = list.child(self.show_more_settled(hidden, cx).track_focus(rows.add(
-                    Row::More,
-                    self,
-                    cx,
-                )));
+                list = list.child(
+                    self.show_more_settled(hidden, &ctx, cx)
+                        .track_focus(rows.add(Row::More, self, cx)),
+                );
             }
         }
         list

@@ -201,7 +201,6 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn settings_matches(&self, search: &str) -> Vec<Destination> {
-        let query = normalized(search);
         let gateway = self.gateway_enabled();
         if search.trim().is_empty() {
             return TABS
@@ -210,6 +209,7 @@ impl Workspace {
                 .map(|&(glyph, page)| (glyph, page, page))
                 .collect();
         }
+        let query = normalized(search);
         if query.is_empty() {
             return vec![];
         }

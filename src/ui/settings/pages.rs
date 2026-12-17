@@ -7,6 +7,7 @@ impl Workspace {
         &mut self,
         page: &'static str,
         content_width: f32,
+        viewport_height: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
@@ -37,7 +38,7 @@ impl Workspace {
             "Providers" => self.provider_preferences(window, cx),
             "Tools" => self.gateway_preferences(cx),
             "Open source licenses" => self.licenses_preferences(window, cx),
-            "General" => self.general(cx),
+            "General" => self.general(viewport_height, cx),
             "Chat" => self.chat_preferences(cx),
             "Diffs & pull requests" => self.diff_preferences(cx),
             "Scheduled tasks" => self.scheduled_preferences(cx),

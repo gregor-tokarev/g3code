@@ -323,6 +323,25 @@ impl Workspace {
         self.library_rows(p, false)
     }
 
+    pub(in crate::ui) fn has_catalog_model(&self, p: &Provider, slug: &str) -> bool {
+        if slug.is_empty() {
+            return false;
+        }
+        if reported_models(p).iter().any(|m| m == slug) {
+            return true;
+        }
+        let key = format!("models.{}", p.name);
+        let Some(raw) = self.state.options.preferences.get(&key) else {
+            return false;
+        };
+        if !raw.contains(slug) {
+            return false;
+        }
+        serde_json::from_str::<Library>(raw)
+            .ok()
+            .is_some_and(|lib| lib.custom.contains_key(slug))
+    }
+
     fn library_rows(&self, p: &Provider, editor: bool) -> Vec<Entry> {
         let lib = self.library(&p.name);
         let reported = if editor {

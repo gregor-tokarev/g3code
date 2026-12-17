@@ -103,7 +103,11 @@ impl Workspace {
         self.workflows = Some(page);
     }
 
-    pub(super) fn workflow_transcript(&self, w: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn workflow_transcript(
+        &self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let body = col().flex_1().min_h_0().min_w_0().overflow_hidden().child(
             row()
                 .h(px(36.))

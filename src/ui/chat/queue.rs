@@ -89,6 +89,61 @@ enum QueueIntent {
 }
 
 impl Queue {
+    pub(in crate::ui) fn fingerprint(&self, thread: Id, cx: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.landed.map(|(id, _)| id).hash(&mut h);
+        if let Some(edit) = self.edits.get(&thread) {
+            true.hash(&mut h);
+            edit.original.id.hash(&mut h);
+            let value = edit.input.read(cx).value();
+            value.len().hash(&mut h);
+            value.as_bytes().last().hash(&mut h);
+            edit.selection.provider.hash(&mut h);
+            edit.selection.model.hash(&mut h);
+            edit.selection.effort.hash(&mut h);
+            edit.selection.plan.hash(&mut h);
+            edit.from_history.hash(&mut h);
+            edit.pending.as_ref().map(|p| p.serial).hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        self.expanded.len().hash(&mut h);
+        let mut expanded_xor = 0u64;
+        for id in &self.expanded {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut eh);
+            expanded_xor ^= eh.finish();
+        }
+        expanded_xor.hash(&mut h);
+        self.opened.len().hash(&mut h);
+        let mut opened_xor = 0u64;
+        for id in &self.opened {
+            let mut oh = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut oh);
+            opened_xor ^= oh.finish();
+        }
+        opened_xor.hash(&mut h);
+        self.notices.fingerprint().hash(&mut h);
+        let mut pending_count = 0usize;
+        let mut pending_xor = 0u64;
+        for (serial, item) in &self.pending {
+            if item.thread == thread {
+                pending_count += 1;
+                let mut ph = std::collections::hash_map::DefaultHasher::new();
+                serial.hash(&mut ph);
+                item.turn.hash(&mut ph);
+                item.prompt.id.hash(&mut ph);
+                item.prompt.text.len().hash(&mut ph);
+                item.prompt.files.len().hash(&mut ph);
+                pending_xor ^= ph.finish();
+            }
+        }
+        pending_count.hash(&mut h);
+        pending_xor.hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn restoring(&self, key: Id) -> bool {
         self.edits.values().any(|edit| edit.restored.contains(&key))
     }

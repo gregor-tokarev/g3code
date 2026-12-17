@@ -18,6 +18,8 @@ fn save_json(path: &std::path::Path, value: &impl serde::Serialize) -> anyhow::R
 
 pub(super) struct ThreadSearch {
     pub input: Entity<InputState>,
+    input_focus: FocusHandle,
+    cached_value: SharedString,
     pub usage: ranking::Usage,
     compact: bool,
     drawer_open: bool,
@@ -45,16 +47,37 @@ pub(super) fn fold(text: &str) -> String {
 }
 
 impl ThreadSearch {
+    pub(in crate::ui) fn fingerprint(&self, window: &Window) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.cached_value.hash(&mut h);
+        self.input_focus.is_focused(window).hash(&mut h);
+        self.history_trigger.is_focused(window).hash(&mut h);
+        self.clear.is_focused(window).hash(&mut h);
+        self.compact.hash(&mut h);
+        self.drawer_open.hash(&mut h);
+        self.selected.hash(&mut h);
+        self.hits.len().hash(&mut h);
+        self.request.hash(&mut h);
+        self.error.hash(&mut h);
+        self.history.len().hash(&mut h);
+        self.history_cursor.hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn history_open(&self) -> bool {
         self.history_cursor.is_some()
     }
 
     pub fn new(client: &Client, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let input_focus = input.read(cx).focus_handle(cx);
         cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                let value = input.read(cx).value();
+                this.thread_search.cached_value = value.clone();
                 this.thread_search
-                    .changed(input.read(cx).value().trim().to_owned(), cx);
+                    .changed(value.trim().to_owned(), cx);
             }
             cx.notify();
         })
@@ -69,6 +92,8 @@ impl ThreadSearch {
         history.truncate(10);
         Self {
             input,
+            input_focus,
+            cached_value: SharedString::default(),
             usage: ranking::Usage::load(dir.join("thread-visits.json")),
             compact: window.viewport_size().width < px(768.),
             drawer_open: false,
@@ -133,8 +158,8 @@ impl ThreadSearch {
         true
     }
 
-    pub fn active(&self, cx: &App) -> bool {
-        !self.input.read(cx).value().trim().is_empty()
+    pub fn active(&self, _cx: &App) -> bool {
+        !self.cached_value.trim().is_empty()
     }
 
     fn remember(&mut self, cx: &App) {
@@ -163,6 +188,7 @@ impl ThreadSearch {
 
     fn replace(&mut self, value: String, w: &mut Window, cx: &mut Context<Workspace>) {
         // Programmatic input changes need the same reset as typed queries.
+        self.cached_value = value.clone().into();
         self.changed(value.trim().to_owned(), cx);
         self.input.update(cx, |i, cx| {
             i.set_value(value, w, cx);
@@ -204,7 +230,7 @@ impl Workspace {
         }
         self.thread_hint = Default::default();
         if !self.sidebar_drawer
-            && (state.input.read(cx).focus_handle(cx).is_focused(window)
+            && (state.input_focus.is_focused(window)
                 || state.history_trigger.is_focused(window)
                 || state.clear.is_focused(window)
                 || state.history_cursor.is_some())
@@ -212,16 +238,17 @@ impl Workspace {
             self.focus.focus(window, cx);
         }
         state.changed(String::new(), cx);
-        if !state.input.read(cx).value().is_empty() {
+        if !state.cached_value.is_empty() {
+            state.cached_value = SharedString::default();
             state
                 .input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
-    fn sidebar_matches(&self, cx: &App) -> Vec<ResultRow<'_>> {
+    fn sidebar_matches(&self, _cx: &App) -> Vec<ResultRow<'_>> {
         let state = &self.thread_search;
-        let query = fold(state.input.read(cx).value().trim());
+        let query = fold(state.cached_value.trim());
         if query.is_empty() {
             return vec![];
         }
@@ -488,7 +515,7 @@ impl Workspace {
 
     pub(super) fn thread_search_box(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let state = &self.thread_search;
-        let focused = state.input.read(cx).focus_handle(cx).is_focused(w)
+        let focused = state.input_focus.is_focused(w)
             || state.history_trigger.is_focused(w)
             || state.clear.is_focused(w);
         let bg = self.scheme_color(
@@ -536,7 +563,7 @@ impl Workspace {
             }))
             .child(icon("search"))
             .when(
-                self.selected_labels.is_some() && state.input.read(cx).value().is_empty(),
+                self.selected_labels.is_some() && state.cached_value.is_empty(),
                 |s| {
                     s.relative().child(
                         div()
@@ -815,7 +842,7 @@ impl Workspace {
         } else {
             self.over()
         };
-        let query = state.input.read(cx).value();
+        let query = state.cached_value.clone();
         for result in results {
             let t = result.thread;
             let id = t.id;

@@ -96,27 +96,61 @@ impl Engine {
 pub(super) fn watch(weak: Weak<Mutex<Engine>>) {
     tokio::spawn(async move {
         let mut checked = HashMap::<Id, i64>::new();
+        let mut delay = {
+            let Some(inner) = weak.upgrade() else { return };
+            let e = inner.lock().unwrap();
+            let has_open = e.state.threads.iter().any(|t| {
+                t.section == Section::Active
+                    && t.linked_pulls
+                        .iter()
+                        .any(|p| matches!(p.state.as_str(), "OPEN" | "UNKNOWN"))
+            });
+            if has_open {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(60)
+            }
+        };
         loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let job = {
+            tokio::time::sleep(delay).await;
+            let (job, next_delay) = {
                 let Some(inner) = weak.upgrade() else { return };
                 let e = inner.lock().unwrap();
                 let time = now();
                 checked.retain(|_, ts| *ts > time - 120);
-                e.state
-                    .threads
-                    .iter()
-                    .filter(|t| {
-                        e.scheduling && t.section == Section::Active && !t.linked_pulls.is_empty()
-                    })
-                    .flat_map(|t| t.linked_pulls.iter().map(move |p| (t, p)))
-                    .filter(|(_, p)| {
-                        matches!(p.state.as_str(), "OPEN" | "UNKNOWN")
-                            && time - p.synced >= 120
-                            && !checked.contains_key(&p.key)
-                    })
-                    .min_by_key(|(_, p)| p.synced)
-                    .map(|(t, p)| {
+                if !e.scheduling {
+                    (None, Duration::from_secs(60))
+                } else {
+                    let mut best: Option<(&Thread, &LinkedPull)> = None;
+                    let mut due_count = 0usize;
+                    let mut min_wait: Option<i64> = None;
+                    for t in e
+                        .state
+                        .threads
+                        .iter()
+                        .filter(|t| t.section == Section::Active && !t.linked_pulls.is_empty())
+                    {
+                        for p in &t.linked_pulls {
+                            if !matches!(p.state.as_str(), "OPEN" | "UNKNOWN") {
+                                continue;
+                            }
+                            let checked_due = checked
+                                .get(&p.key)
+                                .copied()
+                                .map_or(i64::MIN, |ts| ts.saturating_add(120));
+                            let due_at = p.synced.saturating_add(120).max(checked_due);
+                            if due_at <= time {
+                                due_count += 1;
+                                if best.is_none_or(|(_, b)| p.synced < b.synced) {
+                                    best = Some((t, p));
+                                }
+                            } else {
+                                let wait = due_at - time;
+                                min_wait = Some(min_wait.map_or(wait, |m| m.min(wait)));
+                            }
+                        }
+                    }
+                    let job = best.map(|(t, p)| {
                         (
                             t.id,
                             t.revision,
@@ -125,8 +159,19 @@ pub(super) fn watch(weak: Weak<Mutex<Engine>>) {
                             e.root.clone(),
                             p.url.clone(),
                         )
-                    })
+                    });
+                    let next = if due_count > 1 {
+                        Duration::from_secs(15)
+                    } else if let Some(wait) = min_wait {
+                        let secs = wait.clamp(1, 60) as u64;
+                        Duration::from_secs(if job.is_some() { secs.max(15) } else { secs })
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    (job, next)
+                }
             };
+            delay = next_delay;
             let Some((id, revision, key, cwd, root, url)) = job else {
                 continue;
             };

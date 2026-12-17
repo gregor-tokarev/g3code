@@ -60,28 +60,63 @@ fn project_overflow(name: &str) -> TextOverflow {
 impl AssetSource for ChromeAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         use std::borrow::Cow;
-        if let Some(name) = path
-            .strip_prefix("project-icons/")
-            .and_then(|s| s.strip_suffix(".svg"))
-        {
-            return Ok(project_icons::svg(name).map(Cow::Owned));
-        }
+        use std::sync::{LazyLock, Mutex};
+        static CACHE: LazyLock<Mutex<HashMap<String, Option<&'static [u8]>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
         if path == "t3-wordmark.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../../assets/t3-wordmark.svg"
             ))));
         }
+        let cacheable = path.starts_with("icons/")
+            || (path.starts_with("project-icons/") && path.ends_with(".svg"));
+        if cacheable
+            && let Ok(cache) = CACHE.lock()
+            && let Some(entry) = cache.get(path)
+        {
+            return Ok(entry.map(Cow::Borrowed));
+        }
+        if let Some(name) = path
+            .strip_prefix("project-icons/")
+            .and_then(|s| s.strip_suffix(".svg"))
+        {
+            let bytes = project_icons::svg(name);
+            if let Ok(mut cache) = CACHE.lock()
+                && cache.len() < 512
+            {
+                let stored = bytes.map(|v| -> &'static [u8] { Box::leak(v.into_boxed_slice()) });
+                cache.insert(path.to_owned(), stored);
+                return Ok(stored.map(Cow::Borrowed));
+            }
+            return Ok(bytes.map(Cow::Owned));
+        }
         let data = kit::assets::AllAssets.load(path)?;
         // The desktop stylesheet renders Lucide's default 2-unit paths at 1.75 units.
-        if path.starts_with("icons/")
-            && let Some(bytes) = data.as_ref()
-            && let Ok(svg) = std::str::from_utf8(bytes)
-            && svg.contains(r#"stroke-width="2""#)
-        {
-            return Ok(Some(Cow::Owned(
-                svg.replace(r#"stroke-width="2""#, r#"stroke-width="1.75""#)
-                    .into_bytes(),
-            )));
+        if path.starts_with("icons/") {
+            let rewritten = if let Some(bytes) = data.as_ref()
+                && let Ok(svg) = std::str::from_utf8(bytes)
+                && svg.contains(r#"stroke-width="2""#)
+            {
+                Some(Cow::Owned(
+                    svg.replace(r#"stroke-width="2""#, r#"stroke-width="1.75""#)
+                        .into_bytes(),
+                ))
+            } else {
+                data
+            };
+            if let Ok(mut cache) = CACHE.lock()
+                && cache.len() < 512
+            {
+                let stored = rewritten.map(|cow| -> &'static [u8] {
+                    match cow {
+                        Cow::Borrowed(slice) => slice,
+                        Cow::Owned(vec) => Box::leak(vec.into_boxed_slice()),
+                    }
+                });
+                cache.insert(path.to_owned(), stored);
+                return Ok(stored.map(Cow::Borrowed));
+            }
+            return Ok(rewritten);
         }
         Ok(data)
     }
@@ -131,59 +166,6 @@ pub(super) fn title(label: impl Into<SharedString>) -> Div {
 }
 pub(super) fn muted_label(text: impl Into<SharedString>) -> Div {
     small().text_color(rgb(0x888888)).child(text.into())
-}
-
-fn sidebar_grain(chat: bool) -> impl IntoElement {
-    use std::sync::{Arc, LazyLock};
-
-    // These are Chromium's rasters of the upstream --surface-grain SVGs.
-    // On Retina, linear filtering reaches past the last pixel into the
-    // next image in GPUI's atlas. Wrap one pixel around all four edges.
-    fn tile(png: &[u8]) -> Arc<RenderImage> {
-        let source = image::load_from_memory(png)
-            .expect("embedded sidebar grain")
-            .into_rgba8();
-        let (w, h) = source.dimensions();
-        let padded = image::RgbaImage::from_fn(w + 2, h + 2, |x, y| {
-            let mut pixel = source[((x + w - 1) % w, (y + h - 1) % h)];
-            pixel.0.swap(0, 2); // GPUI expects BGRA.
-            pixel
-        });
-        Arc::new(RenderImage::new([image::Frame::new(padded)]))
-    }
-    static DEFAULT: LazyLock<Arc<RenderImage>> =
-        LazyLock::new(|| tile(include_bytes!("../../assets/grain-256.png")));
-    static CHAT: LazyLock<Arc<RenderImage>> =
-        LazyLock::new(|| tile(include_bytes!("../../assets/grain-128.png")));
-    let image = if chat { &*CHAT } else { &*DEFAULT };
-    let period = image.size(0).map(|length| px((length.0 - 2) as f32));
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let mut y = bounds.top();
-                while y < bounds.bottom() {
-                    let mut x = bounds.left();
-                    while x < bounds.right() {
-                        // Only the unpadded interior contributes to layout.
-                        let rect = Bounds::new(point(x, y), period);
-                        let _ = window.paint_image(
-                            rect,
-                            rect.dilate(px(1.)),
-                            Corners::default(),
-                            image.clone(),
-                            0,
-                            false,
-                        );
-                        x += period.width;
-                    }
-                    y += period.height;
-                }
-            });
-        },
-    )
-    .absolute()
-    .inset_0()
 }
 
 impl Workspace {
@@ -792,6 +774,146 @@ impl Workspace {
         }
     }
 
+    fn sidebar_fingerprint(&self, window: &Window, cx: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let vp = window.viewport_size();
+        self.sidebar_width.to_bits().hash(&mut h);
+        f32::from(vp.width).to_bits().hash(&mut h);
+        f32::from(vp.height).to_bits().hash(&mut h);
+        window.is_window_active().hash(&mut h);
+        self.maximized.hash(&mut h);
+        Theme::global(cx).mode.is_dark().hash(&mut h);
+        (now() / 60).hash(&mut h);
+        self.selected.hash(&mut h);
+        self.back.is_empty().hash(&mut h);
+        self.forward.is_empty().hash(&mut h);
+        self.disconnected.hash(&mut h);
+        self.welcome.hash(&mut h);
+        self.inbox.is_some().hash(&mut h);
+        self.workflows.is_some().hash(&mut h);
+        self.sidebar_drawer.hash(&mut h);
+        self.project_filter.hash(&mut h);
+        self.folded.len().hash(&mut h);
+        for key in &self.folded {
+            key.hash(&mut h);
+        }
+        self.settled_page.hash(&mut h);
+        self.renaming.hash(&mut h);
+        self.thread_drag.is_some().hash(&mut h);
+        self.thread_selection.fingerprint().hash(&mut h);
+        self.selected_draft_preview.hash(&mut h);
+        self.thread_search.fingerprint(window).hash(&mut h);
+        self.resources.shown().hash(&mut h);
+        self.resources.popup_open().hash(&mut h);
+        self.area_focus.keyboard_hint.hash(&mut h);
+        self.desktop_menu.focused_hint.hash(&mut h);
+        match self.menu {
+            Some(Menu::Thread(id)) => (1u8, Some(id)).hash(&mut h),
+            Some(Menu::FilterProjects) => (2u8, None::<Id>).hash(&mut h),
+            Some(Menu::AutoSettle(id)) => (3u8, Some(id)).hash(&mut h),
+            Some(Menu::Projects) => (4u8, None::<Id>).hash(&mut h),
+            Some(Menu::NewThread) => (5u8, None::<Id>).hash(&mut h),
+            _ => 0u8.hash(&mut h),
+        }
+        self.state.options.light.hash(&mut h);
+        self.state.options.font_size.hash(&mut h);
+        self.state.options.preferences.len().hash(&mut h);
+        for (k, v) in &self.state.options.preferences {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        self.state.projects.len().hash(&mut h);
+        for p in &self.state.projects {
+            p.id.hash(&mut h);
+            p.name.hash(&mut h);
+            p.path.hash(&mut h);
+            if let Some(b) = &p.badge {
+                b.initials.hash(&mut h);
+                b.background.hash(&mut h);
+            }
+        }
+        self.state.threads.len().hash(&mut h);
+        for t in &self.state.threads {
+            t.id.hash(&mut h);
+            t.revision.hash(&mut h);
+            t.project.hash(&mut h);
+            std::mem::discriminant(&t.section).hash(&mut h);
+            t.running.hash(&mut h);
+            t.unsent.hash(&mut h);
+            t.side_chat.hash(&mut h);
+            t.title.hash(&mut h);
+            t.updated.hash(&mut h);
+            t.wake.hash(&mut h);
+            t.draft.len().hash(&mut h);
+            t.draft_files.len().hash(&mut h);
+            t.goal.is_some().hash(&mut h);
+        }
+        self.opening.len().hash(&mut h);
+        self.setting_up.len().hash(&mut h);
+        self.questions.len().hash(&mut h);
+        self.submissions.len().hash(&mut h);
+        self.drafts.len().hash(&mut h);
+        self.consoles.len().hash(&mut h);
+        self.console.hash(&mut h);
+        if self.state.threads.len() > 10 {
+            ((f32::from(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32)
+                .hash(&mut h);
+            self.area_focus.rows.focused_handle(window).is_some().hash(&mut h);
+        }
+        if self.current().is_some_and(|t| t.unsent) {
+            self.composer_text_state.is_blank.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn ensure_sidebar_pane(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_pane.is_some() {
+            return;
+        }
+        let ws = cx.weak_entity();
+        self.sidebar_pane = Some(RetainedPaneHandle::new(cx, move |window, cx| {
+            ws.upgrade()
+                .map(|ws| {
+                    ws.update(cx, |this, cx| {
+                        this.sidebar_view(window, cx).into_any_element()
+                    })
+                })
+                .unwrap_or_else(|| div().into_any_element())
+        }));
+    }
+
+    fn retained_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = self.sidebar_fingerprint(window, cx);
+        self.ensure_sidebar_pane(cx);
+        let rebuild = self
+            .sidebar_pane
+            .as_ref()
+            .is_some_and(|p| p.needs_rebuild(key));
+        if rebuild {
+            let element = self.sidebar_view(window, cx).into_any_element();
+            if let Some(pane) = self.sidebar_pane.as_ref() {
+                pane.replace_built(key, element, cx);
+            }
+        }
+        let (min, max) = self.sidebar_limits(window);
+        let width = self.sidebar_width.clamp(min, max);
+        let mut style = StyleRefinement::default();
+        style.flex_grow = Some(0.);
+        style.flex_shrink = Some(0.);
+        style.flex_basis = Some(Length::Auto);
+        style.size.width = Some(px(width).into());
+        style.size.height = Some(relative(1.).into());
+        self.sidebar_pane
+            .as_ref()
+            .expect("sidebar pane initialized")
+            .element(style)
+    }
+
     fn sidebar_view(&mut self, window: &Window, cx: &Context<Self>) -> Div {
         let (min, max) = self.sidebar_limits(window);
         let compact = window.viewport_size().width < px(768.);
@@ -828,9 +950,6 @@ impl Workspace {
                 } else {
                     0x000000
                 }),
-            ))
-            .child(sidebar_grain(
-                self.preference("theme-name", "T3 Code") == "T3 Chat",
             ))
             .children(artwork)
             .child(
@@ -1319,11 +1438,16 @@ impl Render for Workspace {
         self.stop_hidden_recording();
         self.stop_hidden_login();
         #[cfg(target_os = "macos")]
-        cx.set_text_rendering_mode(if self.pref_on("font-smoothing", false) {
-            TextRenderingMode::Grayscale
-        } else {
-            TextRenderingMode::PlatformDefault
-        });
+        {
+            let mode = if self.pref_on("font-smoothing", false) {
+                TextRenderingMode::Grayscale
+            } else {
+                TextRenderingMode::PlatformDefault
+            };
+            if cx.text_rendering_mode() != mode {
+                cx.set_text_rendering_mode(mode);
+            }
+        }
         self.apply_syntax_theme(window, cx);
         let title = self.desktop_title();
         if title != self.window_title {
@@ -1377,32 +1501,37 @@ impl Render for Workspace {
             .font_family(face.to_string())
             .text_size(px(size * 0.875))
             .line_height(px(20.))
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                if !(if cfg!(target_os = "macos") {
-                    event.platform
-                } else {
-                    event.control
-                }) {
-                    this.release_quit_key(cx);
-                }
-                // macOS may suppress the letter key-up while Command is pressed.
-                let modifier_released = |key: &mut Keystroke| {
-                    let m = key.modifiers;
-                    (m.platform && !event.platform)
-                        || (m.control && !event.control)
-                        || (m.alt && !event.alt)
-                        || (m.shift && !event.shift)
-                };
-                this.stash_drawer.held.take_if(modifier_released);
-            }))
-            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                this.stash_drawer
-                    .held
-                    .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
-                if event.keystroke.key == "q" {
-                    this.release_quit_key(cx);
-                }
-            }))
+            .when(
+                self.stash_drawer.held.is_some() || self.quit_key.is_some(),
+                |s| {
+                    s.on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                        if !(if cfg!(target_os = "macos") {
+                            event.platform
+                        } else {
+                            event.control
+                        }) {
+                            this.release_quit_key(cx);
+                        }
+                        // macOS may suppress the letter key-up while Command is pressed.
+                        let modifier_released = |key: &mut Keystroke| {
+                            let m = key.modifiers;
+                            (m.platform && !event.platform)
+                                || (m.control && !event.control)
+                                || (m.alt && !event.alt)
+                                || (m.shift && !event.shift)
+                        };
+                        this.stash_drawer.held.take_if(modifier_released);
+                    }))
+                    .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                        this.stash_drawer
+                            .held
+                            .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
+                        if event.keystroke.key == "q" {
+                            this.release_quit_key(cx);
+                        }
+                    }))
+                },
+            )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, win, cx| {
                 if this.move_thread_drag(e, win, cx) {
                     return;
@@ -1482,22 +1611,32 @@ impl Render for Workspace {
                 self.panel_reveal("sidebar-motion", self.sidebar, window, cx)
             };
             if sidebar == 1. && self.sidebar {
-                root = root.child(self.sidebar_view(window, cx));
-            } else if sidebar > 0. {
-                root = root.child(
-                    div()
-                        .relative()
-                        .w(px(self.sidebar_width.clamp(
-                            self.sidebar_limits(window).0,
-                            self.sidebar_limits(window).1,
-                        ) * sidebar))
-                        .flex_none()
-                        .h_full()
-                        .overflow_hidden()
-                        .child(self.sidebar_view(window, cx).absolute().top_0().right_0()),
-                );
+                root = root.child(self.retained_sidebar(window, cx));
+            } else {
+                if let Some(pane) = self.sidebar_pane.as_ref() {
+                    pane.mark_unmounted();
+                }
+                if sidebar > 0. {
+                    root = root.child(
+                        div()
+                            .relative()
+                            .w(px(self.sidebar_width.clamp(
+                                self.sidebar_limits(window).0,
+                                self.sidebar_limits(window).1,
+                            ) * sidebar))
+                            .flex_none()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.sidebar_view(window, cx).absolute().top_0().right_0()),
+                    );
+                }
             }
-            let mut main = col().flex_1().min_w_0().h_full().overflow_hidden();
+            let mut main = col()
+                .id("workspace-main")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden();
             if let Some(page) = &self.workflows {
                 main = main.child(self.workflow_view(page, window, cx));
             } else if let Some(inbox) = &self.inbox {
@@ -1507,8 +1646,14 @@ impl Render for Workspace {
                     .child(self.header(window, cx))
                     .child(self.empty(window, cx));
             } else {
-                let mut body = row().relative().flex_1().min_h_0().items_stretch();
+                let mut body = row()
+                    .id("workspace-body")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch();
                 let mut chat = col()
+                    .id("workspace-chat")
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -1588,7 +1733,7 @@ impl Render for Workspace {
                 root = root.child(surface);
             }
         }
-        self.prepare_backdrop(window);
+        self.prepare_backdrop(window, cx);
         if self.inbox.is_none()
             && self.workflows.is_none()
             && !self.settings_action_open()

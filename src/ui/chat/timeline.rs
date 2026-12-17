@@ -1,5 +1,9 @@
 use super::*;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use unicode_normalization::UnicodeNormalization;
 
 mod agents;
@@ -34,10 +38,12 @@ impl RenderOnce for MessageRow {
             .id(id)
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(move |inside, _, cx| {
-                hover.update(cx, |value, cx| {
-                    *value = *inside;
-                    cx.notify();
-                });
+                if *hover.read(cx) != *inside {
+                    hover.update(cx, |value, cx| {
+                        *value = *inside;
+                        cx.notify();
+                    });
+                }
             })
     }
 }
@@ -194,7 +200,354 @@ fn selection_change(old: &Selection, new: &Selection) -> Option<String> {
     }
 }
 
+const VIEWPORT_OVERSCAN: f32 = 160.0;
+const SCROLL_REBUILD_STEP: f32 = 80.0;
+
+#[derive(Clone, Copy, PartialEq)]
+struct ScrollSnapshot {
+    at_top: bool,
+    near_bottom: bool,
+    answer_visible: bool,
+    at_bottom: bool,
+    top_item: usize,
+    bottom_item: usize,
+    anchor_y: Pixels,
+    has_culled: bool,
+    initial_tail: bool,
+}
+
+impl Default for ScrollSnapshot {
+    fn default() -> Self {
+        Self {
+            at_top: true,
+            near_bottom: true,
+            answer_visible: true,
+            at_bottom: true,
+            top_item: 0,
+            bottom_item: 0,
+            anchor_y: px(0.),
+            has_culled: false,
+            initial_tail: false,
+        }
+    }
+}
+
+impl ScrollSnapshot {
+    fn capture(
+        scroll: &ScrollHandle,
+        anchor_y: Pixels,
+        has_culled: bool,
+        initial_tail: bool,
+    ) -> Self {
+        let max_y = scroll.max_offset().y.max(px(0.));
+        let y = scroll.offset().y.clamp(-max_y, px(0.));
+        let remaining = max_y + y;
+        Self {
+            at_top: y >= px(0.),
+            near_bottom: remaining < px(60.),
+            answer_visible: remaining <= px(25. + 9. + 39.),
+            at_bottom: remaining <= px(1.),
+            top_item: scroll.top_item(),
+            bottom_item: scroll.bottom_item(),
+            anchor_y,
+            has_culled,
+            initial_tail,
+        }
+    }
+
+    fn needs_notify(&self, next: &Self) -> bool {
+        self.at_top != next.at_top
+            || self.near_bottom != next.near_bottom
+            || self.answer_visible != next.answer_visible
+            || self.at_bottom != next.at_bottom
+            || self.top_item != next.top_item
+            || self.bottom_item != next.bottom_item
+    }
+}
+
+fn estimate_row_height(message: &Message, max_width: f32, font: f32) -> Pixels {
+    let chars_per_line = (max_width / (font * 0.56)).max(24.);
+    let line_h = font * 1.55;
+    let mut lines: f32 = 0.;
+    let mut fences: usize = 0;
+    let mut table_rows: usize = 0;
+    for line in message.text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fences += 1;
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            table_rows += 1;
+            lines += 1.4;
+            continue;
+        }
+        let len = line.chars().count().max(1) as f32;
+        lines += (len / chars_per_line).ceil();
+    }
+    let fence_blocks = (fences / 2) as f32;
+    let base = if matches!(message.role, api::Role::User) {
+        lines.min(18.) * line_h + 44.
+    } else {
+        lines * line_h + fence_blocks * 52. + (table_rows as f32) * 8. + 36.
+    };
+    let files = (message.files.len() as f32) * 28.;
+    px((base + files).clamp(48., 4000.))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TimelineLayoutKey {
+    max_width_px: i32,
+    font_bits: u32,
+    compact: bool,
+    show_timestamps: bool,
+    word_wrap: bool,
+    math_enabled: bool,
+    hide_activity: bool,
+    activity_mode: u8,
+    streaming_mode: u8,
+}
+
+impl TimelineLayoutKey {
+    fn same_except_width(&self, other: &Self) -> bool {
+        self.font_bits == other.font_bits
+            && self.compact == other.compact
+            && self.show_timestamps == other.show_timestamps
+            && self.word_wrap == other.word_wrap
+            && self.math_enabled == other.math_enabled
+            && self.hide_activity == other.hide_activity
+            && self.activity_mode == other.activity_mode
+            && self.streaming_mode == other.streaming_mode
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowSignature {
+    text_len: usize,
+    files_len: usize,
+    flags: u16,
+}
+
+#[derive(Clone, Copy)]
+struct CachedRowHeight {
+    sig: RowSignature,
+    height: Pixels,
+}
+
+struct TimelineWindowCache {
+    thread_id: Id,
+    transcript: reply::Transcript,
+    heights_by_layout: Vec<(TimelineLayoutKey, HashMap<Id, CachedRowHeight>)>,
+    rendered_live: Vec<(usize, Id, RowSignature)>,
+    rendered_layout_key: Option<TimelineLayoutKey>,
+    rendered_max_width: f32,
+    last_first_child_idx: usize,
+    last_child_count: usize,
+    last_message_count: usize,
+    last_first_msg_id: Option<Id>,
+    scroll_state: Rc<Cell<ScrollSnapshot>>,
+}
+
+impl TimelineWindowCache {
+    fn new(thread_id: Id) -> Self {
+        Self {
+            thread_id,
+            transcript: reply::Transcript::default(),
+            heights_by_layout: Vec::with_capacity(2),
+            rendered_live: Vec::new(),
+            rendered_layout_key: None,
+            rendered_max_width: 0.,
+            last_first_child_idx: 0,
+            last_child_count: 0,
+            last_message_count: 0,
+            last_first_msg_id: None,
+            scroll_state: Rc::new(Cell::new(ScrollSnapshot::default())),
+        }
+    }
+
+    fn heights_mut(&mut self, key: TimelineLayoutKey) -> &mut HashMap<Id, CachedRowHeight> {
+        if let Some(pos) = self.heights_by_layout.iter().position(|(k, _)| *k == key) {
+            if pos != 0 {
+                self.heights_by_layout.swap(0, pos);
+            }
+            return &mut self.heights_by_layout[0].1;
+        }
+        self.heights_by_layout
+            .retain(|(k, _)| k.same_except_width(&key));
+        while self.heights_by_layout.len() >= 2 {
+            self.heights_by_layout.pop();
+        }
+        self.heights_by_layout.insert(0, (key, HashMap::new()));
+        &mut self.heights_by_layout[0].1
+    }
+
+    fn lookup_height(&self, key: TimelineLayoutKey, id: Id, sig: RowSignature) -> Option<Pixels> {
+        if let Some((_, map)) = self.heights_by_layout.iter().find(|(k, _)| *k == key)
+            && let Some(entry) = map.get(&id)
+            && entry.sig == sig
+        {
+            return Some(entry.height);
+        }
+        // When only width changes (for example toggling a sidebar on a narrow
+        // window), keep off-screen placeholders at their last measured height
+        // instead of reflowing hidden history until scrolled near view.
+        for (other_key, map) in &self.heights_by_layout {
+            if other_key.same_except_width(&key)
+                && (other_key.max_width_px - key.max_width_px).abs() <= 350
+                && let Some(entry) = map.get(&id)
+                && entry.sig == sig
+            {
+                return Some(entry.height);
+            }
+        }
+        None
+    }
+}
+
+thread_local! {
+    static TIMELINE_CACHES: RefCell<HashMap<(WindowId, bool), TimelineWindowCache>> =
+        RefCell::new(HashMap::new());
+}
+
+struct TimestampCache {
+    checked_at: Instant,
+    today: chrono::NaiveDate,
+    entries: HashMap<(i64, i32, bool), (SharedString, SharedString)>,
+}
+
+fn cached_timestamp(timestamp: i64, is_24h: bool) -> (SharedString, SharedString) {
+    use chrono::Datelike;
+    thread_local! {
+        static CACHE: RefCell<Option<TimestampCache>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let now = Instant::now();
+        let cache = slot.get_or_insert_with(|| TimestampCache {
+            checked_at: now,
+            today: chrono::Local::now().date_naive(),
+            entries: HashMap::new(),
+        });
+        if now.duration_since(cache.checked_at) >= Duration::from_secs(15) {
+            cache.checked_at = now;
+            let today = chrono::Local::now().date_naive();
+            if today != cache.today {
+                cache.today = today;
+                cache.entries.clear();
+            }
+        }
+        let key = (timestamp, cache.today.num_days_from_ce(), is_24h);
+        if let Some(pair) = cache.entries.get(&key) {
+            return pair.clone();
+        }
+        if cache.entries.len() >= 512 {
+            cache.entries.clear();
+        }
+        let today = cache.today;
+        let pair = chrono::DateTime::from_timestamp(timestamp, 0)
+            .map(|date| {
+                let local = date.with_timezone(&chrono::Local);
+                let when = local.date_naive();
+                let time = local
+                    .format(if is_24h { "%H:%M" } else { "%-I:%M %p" })
+                    .to_string();
+                let label = match (today - when).num_days() {
+                    ..=0 => time.clone(),
+                    1 => format!("yesterday at {time}"),
+                    _ if when.year() == today.year() => {
+                        format!("{} {time}", when.format("%-m/%-d"))
+                    }
+                    _ => format!("{} {time}", when.format("%-m/%-d/%Y")),
+                };
+                let suffix = match (when.day() % 100, when.day() % 10) {
+                    (11..=13, _) => "th",
+                    (_, 1) => "st",
+                    (_, 2) => "nd",
+                    (_, 3) => "rd",
+                    _ => "th",
+                };
+                (
+                    SharedString::from(label),
+                    SharedString::from(format!(
+                        "{time}, {}{suffix} {}",
+                        when.day(),
+                        when.format("%B %Y")
+                    )),
+                )
+            })
+            .unwrap_or_default();
+        cache.entries.insert(key, pair.clone());
+        pair
+    })
+}
+
 impl Workspace {
+    pub(super) fn timeline_scroll_fingerprint(&self, window: &Window) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let key = (window.window_handle().window_id(), false);
+        let snap = TIMELINE_CACHES.with(|caches| {
+            caches
+                .borrow()
+                .get(&key)
+                .map(|c| c.scroll_state.get())
+                .unwrap_or_default()
+        });
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        snap.at_top.hash(&mut h);
+        snap.near_bottom.hash(&mut h);
+        snap.answer_visible.hash(&mut h);
+        snap.at_bottom.hash(&mut h);
+        snap.top_item.hash(&mut h);
+        snap.bottom_item.hash(&mut h);
+        f32::from(snap.anchor_y).to_bits().hash(&mut h);
+        snap.has_culled.hash(&mut h);
+        snap.initial_tail.hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn timeline_scroll_guard(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let key = (window.window_handle().window_id(), false);
+        let scroll_state = TIMELINE_CACHES
+            .with(|caches| caches.borrow().get(&key).map(|c| c.scroll_state.clone()));
+        let Some(scroll_state) = scroll_state else {
+            return div().into_any_element();
+        };
+        let scroll = self.timeline.clone();
+        let weak = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let snap = scroll_state.get();
+                if !snap.has_culled {
+                    return;
+                }
+                let max_y = scroll.max_offset().y.max(px(0.));
+                let y = scroll.offset().y.clamp(-max_y, px(0.));
+                if (snap.initial_tail || snap.near_bottom) && max_y + y <= px(80.) {
+                    // Already materialized at the tail while scroll_to_bottom
+                    // settled to -max_y during prepaint; lock anchor_y without an
+                    // extra redraw.
+                    scroll_state.set(ScrollSnapshot::capture(&scroll, y, true, false));
+                    return;
+                }
+                if (y - snap.anchor_y).abs() >= px(SCROLL_REBUILD_STEP) {
+                    scroll_state.set(ScrollSnapshot {
+                        anchor_y: y,
+                        initial_tail: false,
+                        ..snap
+                    });
+                    let weak = weak.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    }
+
     pub(in crate::ui) fn prompt_color(&self) -> Rgba {
         self.scheme_color(
             "bubble",
@@ -326,7 +679,6 @@ impl Workspace {
         let compact = window.viewport_size().width < px(640.);
         let (messages, scroll) = side.unwrap_or((&self.messages, &self.timeline));
         let side = side.is_some();
-        let transcript = reply::Transcript::default();
         let layout = MessageLayout {
             side,
             compact,
@@ -376,6 +728,142 @@ impl Workspace {
         } else {
             1.
         };
+        let font = match self.state.options.font_size {
+            0 => 14.,
+            v => v as f32,
+        };
+        let streaming = self
+            .state
+            .options
+            .project_setting(
+                Some(thread.project.unwrap_or_else(Id::nil)),
+                "response-streaming",
+            )
+            .unwrap_or("Show finished paragraphs");
+        let activity = self.preference("activity", "Show all");
+        let word_wrap = self.pref_on("word-wrap", true);
+        let math_enabled = self.pref_on("math-rendering", false);
+        let layout_key = TimelineLayoutKey {
+            max_width_px: max_width.round() as i32,
+            font_bits: font.to_bits(),
+            compact,
+            show_timestamps: self.state.options.show_timestamps,
+            word_wrap,
+            math_enabled,
+            hide_activity: self.state.options.hide_activity,
+            activity_mode: match activity {
+                "Show all" => 0,
+                "Hide successful" => 1,
+                "Zen" => 2,
+                _ => 3,
+            },
+            streaming_mode: match streaming {
+                "Wait for the full response" => 0,
+                "Show finished paragraphs" => 1,
+                _ => 2,
+            },
+        };
+        let workflow_marker = self.workflow_thread_marker(thread.id);
+        let first_child_idx =
+            usize::from(thread.side_chat) + usize::from(workflow_marker.is_some());
+        let cache_key = (window.window_handle().window_id(), side);
+        let viewport_bounds = scroll.bounds();
+        let (transcript, scroll_state, can_use_scroll_bounds, messages_grew) =
+            TIMELINE_CACHES.with(|caches| {
+                let mut caches = caches.borrow_mut();
+                let cache = caches
+                    .entry(cache_key)
+                    .or_insert_with(|| TimelineWindowCache::new(thread.id));
+                if cache.thread_id != thread.id {
+                    *cache = TimelineWindowCache::new(thread.id);
+                }
+                // Harvest exact measured heights from the live rows of the previous frame.
+                if !side
+                    && viewport_bounds.size.height > px(0.)
+                    && scroll.children_count() >= cache.last_child_count
+                    && let Some(rendered_key) = cache.rendered_layout_key
+                {
+                    let rendered_width = cache.rendered_max_width;
+                    let live = std::mem::take(&mut cache.rendered_live);
+                    let heights = cache.heights_mut(rendered_key);
+                    for (idx, msg_id, sig) in live {
+                        if let Some(bounds) = scroll.bounds_for_item(idx)
+                            && bounds.size.height > px(0.)
+                            && (f32::from(bounds.size.width) - rendered_width).abs() <= 2.0
+                        {
+                            heights.insert(
+                                msg_id,
+                                CachedRowHeight {
+                                    sig,
+                                    height: bounds.size.height,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    cache.rendered_live.clear();
+                }
+                let can_use_scroll_bounds = !side
+                    && cache.last_child_count > 0
+                    && cache.last_first_child_idx == first_child_idx
+                    && scroll.children_count() >= cache.last_child_count
+                    && cache.last_first_msg_id == messages.first().map(|m| m.id);
+                let messages_grew = messages.len() > cache.last_message_count;
+                (
+                    cache.transcript.clone(),
+                    cache.scroll_state.clone(),
+                    can_use_scroll_bounds,
+                    messages_grew,
+                )
+            });
+        let select_all = transcript.is_select_all(cx);
+        let scroll_offset = scroll.offset();
+        let visible_top = viewport_bounds.top() - scroll_offset.y - px(VIEWPORT_OVERSCAN);
+        let visible_bottom = viewport_bounds.bottom() - scroll_offset.y + px(VIEWPORT_OVERSCAN);
+        let can_cull = !side
+            && can_use_scroll_bounds
+            && viewport_bounds.size.height > px(0.)
+            && !self.finding_thread()
+            && highlight.is_none()
+            && !select_all
+            && self.edit_menu.is_none();
+        // On Frame 0 (before ScrollHandle has measured bounds), opening a long
+        // thread always scrolls to the bottom. Materialize only enough tail
+        // messages to comfortably cover the viewport so Frame 0 does not parse,
+        // highlight, and shape dozens of off-screen messages before reveal.
+        let initial_tail_cutoff = if !side
+            && !can_use_scroll_bounds
+            && messages.len() > 6
+            && !self.finding_thread()
+            && highlight.is_none()
+            && !select_all
+            && self.edit_menu.is_none()
+            && !thread.running
+        {
+            let target_h = (f32::from(window.viewport_size().height).max(600.) * 1.15).max(760.);
+            let mut acc = 0.0_f32;
+            let mut kept_rich = 0usize;
+            let mut cutoff = 0usize;
+            for idx in (0..messages.len()).rev() {
+                let msg = &messages[idx];
+                if matches!(
+                    msg.role,
+                    api::Role::User | api::Role::Assistant | api::Role::Plan
+                ) {
+                    acc += f32::from(estimate_row_height(msg, max_width, font)) * 0.85;
+                    kept_rich += 1;
+                    if kept_rich >= 2 && acc >= target_h {
+                        cutoff = idx;
+                        break;
+                    }
+                }
+            }
+            (cutoff > 0).then_some(cutoff)
+        } else {
+            None
+        };
+        let scroll_for_listener = scroll.clone();
+        let state_for_listener = scroll_state.clone();
         let mut timeline = col()
             .id(if side { "side-timeline" } else { "timeline" })
             .track_focus(if side {
@@ -421,12 +909,27 @@ impl Workspace {
                     }),
                 )
             })
-            .children(self.workflow_thread_marker(thread.id))
-            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()));
-        let font = match self.state.options.font_size {
-            0 => 14.,
-            v => v as f32,
-        };
+            .children(workflow_marker)
+            .on_scroll(cx.listener(move |_, _, _, cx| {
+                let prev = state_for_listener.get();
+                let max_y = scroll_for_listener.max_offset().y.max(px(0.));
+                let y = scroll_for_listener.offset().y.clamp(-max_y, px(0.));
+                let next = ScrollSnapshot::capture(
+                    &scroll_for_listener,
+                    prev.anchor_y,
+                    prev.has_culled,
+                    false,
+                );
+                let moved_window = prev.has_culled
+                    && (prev.initial_tail || (y - prev.anchor_y).abs() >= px(SCROLL_REBUILD_STEP));
+                if prev.needs_notify(&next) || moved_window {
+                    state_for_listener.set(ScrollSnapshot {
+                        anchor_y: if moved_window { y } else { prev.anchor_y },
+                        ..next
+                    });
+                    cx.notify();
+                }
+            }));
         let current_turn = messages
             .iter()
             .rposition(|m| matches!(m.role, api::Role::User) && m.steered_turn.is_none());
@@ -439,20 +942,14 @@ impl Workspace {
                 })
         };
         let pending = self.questions.get(&thread.id);
-        let streaming = self
-            .state
-            .options
-            .project_setting(
-                Some(thread.project.unwrap_or_else(Id::nil)),
-                "response-streaming",
-            )
-            .unwrap_or("Show finished paragraphs");
-        let activity = self.preference("activity", "Show all");
         let mut collapse_until = 0;
         let mut commands_end = 0;
         let mut after_status = None;
         let mut previous_selection = None;
         let agents = self.turn_agents(thread.id);
+        let mut child_idx = first_child_idx;
+        let mut next_rendered_live = Vec::new();
+        let mut any_culled = false;
         for (i, m) in messages.iter().enumerate() {
             if let Some(page) = &m.html {
                 let width = match self.preference("html-preview-width", "Match chat") {
@@ -461,6 +958,7 @@ impl Workspace {
                     _ => max_width,
                 };
                 timeline = timeline.child(self.html_row(m.id, page, width, cx));
+                child_idx += 1;
                 continue;
             }
             let user = matches!(m.role, api::Role::User);
@@ -515,6 +1013,7 @@ impl Workspace {
                 // Keep the same child indices for scroll_to_top_of_item when Find reveals a message.
                 if !self.state.options.hide_activity || !matches!(m.role, api::Role::Activity) {
                     timeline = timeline.child(item);
+                    child_idx += 1;
                 }
                 continue;
             }
@@ -548,14 +1047,196 @@ impl Workspace {
                     );
                 }
                 timeline = timeline.child(item);
+                child_idx += 1;
                 continue;
             }
             if matches!(m.role, api::Role::Divider) {
                 previous_selection = None;
             }
-            if let Some(selection) = m.selection.as_deref()
-                && let Some(old) = previous_selection.replace(selection)
-            {
+            let selection_transition = m
+                .selection
+                .as_deref()
+                .and_then(|selection| previous_selection.replace(selection).map(|old| (old, selection)));
+            let is_rich_body = matches!(
+                m.role,
+                api::Role::User | api::Role::Assistant | api::Role::Plan
+            ) && !(user
+                && m.agent_origin
+                && agents.notifications.contains_key(&m.id)
+                && highlight != Some(m.id))
+                && !(user && m.resumed_from.is_some());
+            let mut live_row_sig = None;
+            if is_rich_body {
+                let agent = user && m.agent_origin;
+                let collapsed =
+                    agent && !self.expanded_prompts.contains(&m.id) && highlight != Some(m.id);
+                let own_prompt = |n: &Message| {
+                    matches!(n.role, api::Role::User)
+                        && !n.agent_origin
+                        && n.resumed_from.is_none()
+                };
+                let grouped = own_prompt(m)
+                    && !(thread.running && current_turn == Some(i))
+                    && next.is_some_and(|next| own_prompt(next) && next.steered_turn.is_some());
+                let previous = i.checked_sub(1).and_then(|index| {
+                    messages.get(index).filter(|previous| {
+                        own_prompt(previous) && !(thread.running && current_turn == Some(index))
+                    })
+                });
+                let follows_prompt =
+                    own_prompt(m) && m.steered_turn.is_some() && previous.is_some();
+                let float_tools = grouped && max_width >= 592.;
+                let mid_run = !user
+                    && (next.is_some_and(|m| matches!(m.role, api::Role::Activity))
+                        || (thread.running && last));
+                let running_turn =
+                    user && m.steered_turn.is_none() && thread.running && current_turn == Some(i);
+                let mut turn_show_group = false;
+                let mut turn_expanded = false;
+                let mut turn_fold_end = 0;
+                if user && m.steered_turn.is_none() && !running_turn {
+                    let turn_end = messages[i + 1..]
+                        .iter()
+                        .take_while(|n| {
+                            matches!(
+                                n.role,
+                                api::Role::Assistant | api::Role::Activity | api::Role::Plan
+                            )
+                        })
+                        .count()
+                        + i
+                        + 1;
+                    let interruption = messages[turn_end..]
+                        .iter()
+                        .find(|n| n.steered_turn != Some(m.id))
+                        .filter(|n| {
+                            matches!(n.role, api::Role::Notice) && n.text == "Turn interrupted"
+                        });
+                    let last_message = &messages[turn_end - 1];
+                    let stop_group =
+                        interruption.is_some() && matches!(last_message.role, api::Role::Activity);
+                    let fold_end = if stop_group { turn_end } else { turn_end - 1 };
+                    let steps = &messages[i + 1..fold_end.max(i + 1)];
+                    turn_show_group = !self.state.options.hide_activity
+                        && activity == "Show all"
+                        && (interruption.is_none() || current_turn != Some(i))
+                        && (stop_group
+                            || matches!(
+                                last_message.role,
+                                api::Role::Assistant | api::Role::Plan
+                            ))
+                        && steps.iter().any(|n| matches!(n.role, api::Role::Activity));
+                    if turn_show_group {
+                        turn_expanded = self.expanded.contains(&m.id)
+                            || steps.iter().any(|s| highlight == Some(s.id));
+                        turn_fold_end = fold_end;
+                    }
+                }
+                let mut flags: u16 = 0;
+                if user {
+                    flags |= 1 << 0;
+                }
+                if agent {
+                    flags |= 1 << 1;
+                }
+                if collapsed {
+                    flags |= 1 << 2;
+                }
+                if self.tall_prompts.contains(&m.id) {
+                    flags |= 1 << 3;
+                }
+                if self.expanded_prompts.contains(&m.id) {
+                    flags |= 1 << 4;
+                }
+                if grouped {
+                    flags |= 1 << 5;
+                }
+                if follows_prompt {
+                    flags |= 1 << 6;
+                }
+                if float_tools {
+                    flags |= 1 << 7;
+                }
+                if mid_run {
+                    flags |= 1 << 8;
+                }
+                if selection_transition.is_some() {
+                    flags |= 1 << 9;
+                }
+                if after_status == Some(i) && m.steered_turn.is_none() {
+                    flags |= 1 << 10;
+                }
+                if turn_show_group {
+                    flags |= 1 << 11;
+                }
+                if turn_expanded {
+                    flags |= 1 << 12;
+                }
+                if m.steered_turn.is_some() {
+                    flags |= 1 << 13;
+                }
+                if matches!(m.role, api::Role::Plan) {
+                    flags |= 1 << 14;
+                }
+                let sig = RowSignature {
+                    text_len: text.len(),
+                    files_len: m.files.len(),
+                    flags,
+                };
+                let near_new_tail = messages_grew && i + 2 >= messages.len();
+                let cullable_common = !streaming_reply
+                    && !running_turn
+                    && !near_new_tail
+                    && !agents.launches.contains_key(&m.id)
+                    && self.reply_highlight.as_ref().is_none_or(|hit| hit.0 != m.id)
+                    && self.quote_highlight(m.id).is_none()
+                    && !self.copied_messages.contains_key(&(m.id, "copy"))
+                    && !self.copied_messages.contains_key(&(m.id, "link"));
+                let culled_height = if cullable_common
+                    && initial_tail_cutoff.is_some_and(|cutoff| i < cutoff)
+                {
+                    Some(estimate_row_height(m, max_width, font))
+                } else if can_cull
+                    && cullable_common
+                    && let Some(bounds) = scroll.bounds_for_item(child_idx)
+                    && (bounds.bottom() < visible_top || bounds.top() > visible_bottom)
+                {
+                    Some(
+                        TIMELINE_CACHES
+                            .with(|caches| {
+                                caches
+                                    .borrow()
+                                    .get(&cache_key)
+                                    .and_then(|c| c.lookup_height(layout_key, m.id, sig))
+                            })
+                            .unwrap_or_else(|| estimate_row_height(m, max_width, font)),
+                    )
+                } else {
+                    None
+                };
+                if let Some(cached_height) = culled_height {
+                    if turn_show_group {
+                        after_status = Some(i + 1);
+                        if !turn_expanded {
+                            collapse_until = turn_fold_end;
+                            after_status = Some(collapse_until);
+                        }
+                    }
+                    timeline = timeline.child(
+                        div()
+                            .w_full()
+                            .max_w(px(max_width))
+                            .min_w_0()
+                            .flex_none()
+                            .h(cached_height),
+                    );
+                    child_idx += 1;
+                    any_culled = true;
+                    continue;
+                }
+                live_row_sig = Some(sig);
+            }
+            if let Some((old, selection)) = selection_transition {
                 let handoff = m.resumed_from.is_some_and(|notice| {
                     i > 0
                         && messages[i - 1].id == notice
@@ -589,6 +1270,7 @@ impl Workspace {
                             || (activity == "Hide successful" && !(thread.running && last)))
                     {
                         timeline = timeline.child(item);
+                        child_idx += 1;
                         continue;
                     }
                     let in_active_turn =
@@ -660,6 +1342,7 @@ impl Workspace {
                                 item = item.pt(px(8.));
                             }
                             timeline = timeline.child(item);
+                            child_idx += 1;
                             continue;
                         }
                         let gap = if !grouped {
@@ -1164,6 +1847,7 @@ impl Workspace {
                                 self.math(matches!(m.role, api::Role::Assistant | api::Role::Plan));
                             let owner = m.id.to_string();
                             let view = reply::ChatText {
+                                order: i,
                                 find,
                                 transcript: transcript.clone(),
                                 source: text.to_owned().into(),
@@ -1184,7 +1868,7 @@ impl Workspace {
                                             code_outline: None,
                                         }
                                     }),
-                                    wrap: self.pref_on("word-wrap", true),
+                                    wrap: word_wrap,
                                     math: math.enabled(),
                                     flash: self
                                         .reply_highlight
@@ -1357,8 +2041,32 @@ impl Workspace {
                     item = item.child(self.subagent_group(group, cx));
                 }
             }
+            if let Some(sig) = live_row_sig {
+                next_rendered_live.push((child_idx, m.id, sig));
+            }
             timeline = timeline.child(item);
+            child_idx += 1;
         }
+        TIMELINE_CACHES.with(|caches| {
+            let mut caches = caches.borrow_mut();
+            if let Some(cache) = caches.get_mut(&cache_key) {
+                cache.rendered_live = next_rendered_live;
+                cache.rendered_layout_key = Some(layout_key);
+                cache.rendered_max_width = max_width;
+                cache.last_first_child_idx = first_child_idx;
+                cache.last_child_count = child_idx;
+                cache.last_message_count = messages.len();
+                cache.last_first_msg_id = messages.first().map(|m| m.id);
+                let max_y = scroll.max_offset().y.max(px(0.));
+                let current_y = scroll_offset.y.clamp(-max_y, px(0.));
+                cache.scroll_state.set(ScrollSnapshot::capture(
+                    scroll,
+                    current_y,
+                    any_culled,
+                    initial_tail_cutoff.is_some() && any_culled,
+                ));
+            }
+        });
         if side && pending.is_some() && thread.delegation.is_none() {
             timeline = timeline.child(
                 self.border_button("side-open-to-answer", Act::Open(thread.id), cx)
@@ -1578,44 +2286,10 @@ impl Workspace {
         id: Id,
         timestamp: i64,
     ) -> Stateful<Div> {
-        use chrono::Datelike;
         static TABULAR: std::sync::LazyLock<FontFeatures> =
             std::sync::LazyLock::new(|| FontFeatures(vec![("tnum".into(), 1)].into()));
-        let (clock, tooltip) = chrono::DateTime::from_timestamp(timestamp, 0)
-            .map(|date| {
-                let local = date.with_timezone(&chrono::Local);
-                let when = local.date_naive();
-                let today = chrono::Local::now().date_naive();
-                let time = local
-                    .format(
-                        if self.preference("time-format", "System default") == "24-hour" {
-                            "%H:%M"
-                        } else {
-                            "%-I:%M %p"
-                        },
-                    )
-                    .to_string();
-                let label = match (today - when).num_days() {
-                    ..=0 => time.clone(),
-                    1 => format!("yesterday at {time}"),
-                    _ if when.year() == today.year() => {
-                        format!("{} {time}", when.format("%-m/%-d"))
-                    }
-                    _ => format!("{} {time}", when.format("%-m/%-d/%Y")),
-                };
-                let suffix = match (when.day() % 100, when.day() % 10) {
-                    (11..=13, _) => "th",
-                    (_, 1) => "st",
-                    (_, 2) => "nd",
-                    (_, 3) => "rd",
-                    _ => "th",
-                };
-                (
-                    label,
-                    format!("{time}, {}{suffix} {}", when.day(), when.format("%B %Y")),
-                )
-            })
-            .unwrap_or_default();
+        let is_24h = self.preference("time-format", "System default") == "24-hour";
+        let (clock, tooltip) = cached_timestamp(timestamp, is_24h);
         small()
             .id(format!("clock-{scope}-{id}"))
             .text_color(self.dim())

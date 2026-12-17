@@ -46,16 +46,41 @@ fn main() -> Result<()> {
             anyhow::bail!("Open G3 Code on this machine or use --connect with a running server.");
         }
     }
-    let client = if args.command.is_none()
-        && args.connect.is_none()
-        && base.join("remote-only").try_exists()?
-    {
-        client::Client::chooser(base)
-    } else {
-        client::Client::start(base, args.connect, args.command.is_none())?
-    };
+    if args.command.is_none() && args.connect.is_none() {
+        if base.join("remote-only").try_exists()? {
+            return ui::launch(client::Client::chooser(base), args.path);
+        }
+        #[cfg(target_os = "macos")]
+        prewarm_metal_device(&runtime);
+        let pending = client::Client::start_desktop_async(base);
+        return ui::launch_pending(pending, args.path);
+    }
+    let client = client::Client::start(base, args.connect, args.command.is_none())?;
     match args.command {
         Some(cmd) => runtime.block_on(cli::run(client, cmd)),
         None => ui::launch(client, args.path),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn prewarm_metal_device(runtime: &tokio::runtime::Runtime) {
+    // Initialize the default Metal device on a worker thread while the main
+    // thread sets up AppKit and HIToolbox, overlapping IOKit/Metal driver
+    // discovery with `MacPlatform::new()`.
+    runtime.spawn_blocking(|| {
+        #[link(name = "Metal", kind = "framework")]
+        unsafe extern "C" {
+            fn MTLCreateSystemDefaultDevice() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFRelease(cf: *const std::ffi::c_void);
+        }
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice();
+            if !dev.is_null() {
+                CFRelease(dev);
+            }
+        }
+    });
 }

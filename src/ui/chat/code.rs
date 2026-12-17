@@ -32,6 +32,8 @@ struct ExampleState {
     copied: Option<std::time::Instant>,
     highlighter: Option<(HighlightKey, Arc<CodeHighlighter>)>,
     revealed: Option<Range<usize>>,
+    cached_text: SharedString,
+    longest_line: usize,
 }
 
 fn scroll_line(scroll: &ScrollHandle, direction: f32, window: &mut Window) {
@@ -97,19 +99,19 @@ fn code_scrollbar(scroll: &ScrollHandle) -> Div {
 type CodeHighlighter =
     dyn Fn(&kit::base::text::CodeBlock) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct HighlightKey {
     dark: bool,
-    file: String,
-    rust_macros: bool,
+    theme: Arc<kit::component::highlighter::HighlightTheme>,
+    file: SharedString,
     selection: Option<Range<usize>>,
     quoted: Option<Range<usize>>,
     matches: Vec<(Range<usize>, bool)>,
 }
 
-// Keep syntax outside selections, search matches and the Rust macro correction.
+// Keep syntax outside selections and search matches.
 fn code_highlighter(key: HighlightKey, theme: &Theme) -> Arc<CodeHighlighter> {
-    let colors = theme.highlight_theme.clone();
+    let colors = key.theme.clone();
     let foreground = if key.dark || cfg!(target_os = "linux") {
         gpui::white()
     } else {
@@ -117,30 +119,14 @@ fn code_highlighter(key: HighlightKey, theme: &Theme) -> Arc<CodeHighlighter> {
     };
     Arc::new(move |block| {
         let text = block.code();
-        let mut spans = source::spans(Path::new(&key.file), &text);
-        let marks = if key.rust_macros {
-            source::rust_macros(&text)
-        } else {
-            Vec::new()
-        };
-        let mut overlaps = marks.iter().peekable();
-        spans.retain(|(range, _)| {
-            while overlaps
-                .peek()
-                .is_some_and(|(mark, _)| mark.end <= range.start)
-            {
-                overlaps.next();
-            }
-            overlaps
-                .peek()
-                .is_none_or(|(mark, _)| mark.start >= range.end)
-        });
-        spans.extend(marks);
-        spans.sort_unstable_by_key(|(range, _)| range.start);
+        let spans = source::spans(Path::new(key.file.as_ref()), &text);
         let mut styles: Vec<_> = spans
             .into_iter()
             .filter_map(|(range, name)| colors.style.syntax.style(name).map(|style| (range, style)))
             .collect();
+        if key.matches.is_empty() && key.selection.is_none() {
+            return styles;
+        }
         let hits = key.matches.iter().map(|(range, active)| {
             let quoted = key
                 .quoted
@@ -170,18 +156,18 @@ fn code_highlighter(key: HighlightKey, theme: &Theme) -> Arc<CodeHighlighter> {
             // the original style on both sides, including the end token.
             let first = styles.partition_point(|(span, _)| span.end <= range.start);
             let last = styles.partition_point(|(span, _)| span.start < range.end);
-            let mut replacement = Vec::with_capacity(3);
+            let mut replacement: [Option<(Range<usize>, HighlightStyle)>; 3] = [None, None, None];
             if let Some((span, style)) = styles.get(first)
                 && span.start < range.start
             {
-                replacement.push((span.start..range.start, *style));
+                replacement[0] = Some((span.start..range.start, *style));
             }
-            replacement.push((range.clone(), style));
+            replacement[1] = Some((range.clone(), style));
             if first < last && styles[last - 1].0.end > range.end {
                 let (span, style) = &styles[last - 1];
-                replacement.push((range.end..span.end, *style));
+                replacement[2] = Some((range.end..span.end, *style));
             }
-            styles.splice(first..last, replacement);
+            styles.splice(first..last, replacement.into_iter().flatten());
         }
         styles
     })
@@ -189,6 +175,7 @@ fn code_highlighter(key: HighlightKey, theme: &Theme) -> Arc<CodeHighlighter> {
 
 struct Fence {
     lang: String,
+    file: SharedString,
     title: Option<String>,
 }
 
@@ -197,7 +184,7 @@ pub(super) fn caption(code: &markdown_ast::Code) -> Option<String> {
     if fence.title.is_some() {
         return fence.title;
     }
-    specific_file_icon(Path::new(&fence.file_name()), 14., true)
+    specific_file_icon(Path::new(fence.file.as_ref()), 14., true)
         .is_none()
         .then_some(fence.lang)
 }
@@ -246,14 +233,13 @@ impl Fence {
                 })
                 .or_else(|| meta.split_whitespace().find(|word| PATH.is_match(word)))
         });
+        let lang = code.lang.clone().unwrap_or_else(|| "text".into());
+        let file = SharedString::from(code_file(&lang));
         Self {
-            lang: code.lang.clone().unwrap_or_else(|| "text".into()),
+            lang,
+            file,
             title: title.map(String::from),
         }
-    }
-
-    fn file_name(&self) -> String {
-        code_file(&self.lang)
     }
 
     // Only a fully visible, completed single line is eligible for an
@@ -324,26 +310,46 @@ impl MarkdownPlugin for CodeExamples {
         let id = format!("example-{}-{original}", self.owner);
         let state = window.use_keyed_state(id.clone(), cx, |_, _| ExampleState::default());
         let wraps = self.chat.as_ref().and_then(|chat| chat.wraps.clone());
-        let wrap = wraps
-            .as_ref()
-            .and_then(|all| all.read(cx).get(&original).copied())
-            .or(state.read(cx).wrap)
-            .unwrap_or(self.wrap);
-        let copied = state.read(cx).copied.is_some();
+        let raw_text = node.as_text();
+        let (wrap, copied, scroll, cached_match) = {
+            let current = state.read(cx);
+            let wrap = wraps
+                .as_ref()
+                .and_then(|all| all.read(cx).get(&original).copied())
+                .or(current.wrap)
+                .unwrap_or(self.wrap);
+            let cached_match = (current.cached_text.as_ref() == raw_text)
+                .then(|| (current.cached_text.clone(), current.longest_line));
+            (
+                wrap,
+                current.copied.is_some(),
+                current.scroll.clone(),
+                cached_match,
+            )
+        };
         let toggle = state.clone();
         let info = node.data::<Fence>().expect("code fence");
-        let scroll = state.read(cx).scroll.clone();
         let shell = self.shell.as_ref().filter(|_| info.runnable(node)).cloned();
-        let text = node.as_text().to_owned();
-        let longest = text
-            .lines()
-            .map(|l| {
-                l.chars()
-                    .map(|c| if c == '\t' { 4 } else { 1 })
-                    .sum::<usize>()
-            })
-            .max()
-            .unwrap_or(0);
+        let (copy_text, longest) = match cached_match {
+            Some(pair) => pair,
+            None => {
+                let longest = raw_text
+                    .lines()
+                    .map(|l| {
+                        l.chars()
+                            .map(|c| if c == '\t' { 4 } else { 1 })
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let cached = SharedString::from(raw_text.to_owned());
+                state.update(cx, |s, _| {
+                    s.cached_text = cached.clone();
+                    s.longest_line = longest;
+                });
+                (cached, longest)
+            }
+        };
         let selected = self.chat.as_ref().is_some_and(|chat| chat.selected);
         let flash = self.chat.as_ref().and_then(|chat| chat.flash);
         let text_outline = window.use_keyed_state(format!("{id}-text-outline"), cx, |_, _| false);
@@ -428,15 +434,12 @@ impl MarkdownPlugin for CodeExamples {
                 .iter()
                 .any(|(hit, _)| hit.start <= range.start && hit.end >= range.end)
         });
-        let rust_macros = matches!(info.lang.as_str(), "rust" | "rs")
-            && text.len() <= 64 * 1024
-            && text.contains('!');
         let code = if selected {
             // Use a single high-contrast foreground on the selection.
             code.code_block_highlighter(|_| Vec::new())
-        } else if self.chat.is_some() || rust_macros || selection.is_some() {
-            // Theme changes cache the toolkit's default syntax colors before
-            // the workspace installs its palette. Use the same colors as Find.
+        } else {
+            // Keep syntax colors synchronized with the workspace palette,
+            // Find highlights, and active selections.
             let quoted = self
                 .chat
                 .as_ref()
@@ -444,17 +447,26 @@ impl MarkdownPlugin for CodeExamples {
                 .and_then(|chat| chat.workspace.upgrade())
                 .and_then(|owner| owner.read(cx).citations.pending_quote(&view))
                 .and_then(|source| view.read(cx).rendered_text().range_for_source(source));
-            let key = HighlightKey {
-                dark,
-                file: info.file_name(),
-                rust_macros,
-                selection,
-                quoted,
-                matches,
-            };
-            let highlighter = match &state.read(cx).highlighter {
-                Some((old, highlighter)) if *old == key => highlighter.clone(),
-                _ => {
+            let cached = state.read(cx).highlighter.as_ref().and_then(|(old, highlighter)| {
+                (old.dark == dark
+                    && Arc::ptr_eq(&old.theme, &theme.highlight_theme)
+                    && old.file == info.file
+                    && old.selection == selection
+                    && old.quoted == quoted
+                    && old.matches == matches)
+                    .then(|| highlighter.clone())
+            });
+            let highlighter = match cached {
+                Some(highlighter) => highlighter,
+                None => {
+                    let key = HighlightKey {
+                        dark,
+                        theme: theme.highlight_theme.clone(),
+                        file: info.file.clone(),
+                        selection,
+                        quoted,
+                        matches,
+                    };
                     let highlighter = code_highlighter(key.clone(), theme);
                     state.update(cx, |state, _| {
                         state.highlighter = Some((key, highlighter.clone()))
@@ -463,8 +475,6 @@ impl MarkdownPlugin for CodeExamples {
                 }
             };
             code.shared_code_block_highlighter(highlighter)
-        } else {
-            code
         };
         let theme = Theme::global(cx);
         let bg = rgb(if dark { 0x090909 } else { 0xfafafa });
@@ -483,7 +493,7 @@ impl MarkdownPlugin for CodeExamples {
             .advance(font_id, font_size, 'M')
             .map_or(font_size * 0.6, |size| size.width);
         let scrollbar = !wrap && scroll.max_offset().x > px(0.);
-        let run = shell.map(|(view, thread)| (view, thread, text.trim().to_owned()));
+        let run = shell.map(|(view, thread)| (view, thread, copy_text.clone()));
         let label = if dark {
             theme.muted_foreground
         } else {
@@ -544,7 +554,7 @@ impl MarkdownPlugin for CodeExamples {
             header
                 .child(file_icon(Path::new(title), 14., dark))
                 .child(caption(title))
-        } else if let Some(icon) = specific_file_icon(Path::new(&info.file_name()), 14., dark) {
+        } else if let Some(icon) = specific_file_icon(Path::new(info.file.as_ref()), 14., dark) {
             let name = info.lang.clone();
             header.child(
                 icon.id("language")
@@ -669,7 +679,7 @@ impl MarkdownPlugin for CodeExamples {
                                                 workspace.timeline.scroll_to_bottom();
                                             }
                                             workspace.write_terminal(
-                                                format!("{command}\r").into_bytes(),
+                                                format!("{}\r", command.trim()).into_bytes(),
                                             );
                                         }
                                         cx.notify();
@@ -681,7 +691,9 @@ impl MarkdownPlugin for CodeExamples {
                     .child(
                         action("copy")
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.to_string(),
+                                ));
                                 let now = std::time::Instant::now();
                                 state.update(cx, |s, cx| {
                                     s.copied = Some(now);

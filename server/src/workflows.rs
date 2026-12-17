@@ -48,6 +48,7 @@ pub(super) struct State {
     checking: HashMap<String, Id>,
     last_scan: i64,
     problem: Option<String>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 fn valid(file: &str) -> bool {
@@ -104,6 +105,7 @@ impl State {
             checking: Default::default(),
             last_scan: 0,
             problem: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -353,6 +355,7 @@ impl Engine {
                 self.workflows.files.clear();
             }
             self.workflows.last_scan = 0;
+            self.workflows.wake.notify_one();
             return Ok(Event::Ok);
         }
         ensure!(
@@ -362,7 +365,12 @@ impl Engine {
         let state = &mut self.workflows;
         let result = match action {
             Configure { .. } => unreachable!(),
-            List => return Ok(state.page()),
+            List => {
+                if state.last_scan == 0 {
+                    state.wake.notify_one();
+                }
+                return Ok(state.page());
+            }
             Read(file) => {
                 let source = state.read(&file)?.context("This file no longer exists.")?;
                 return Ok(Event::WorkflowFile { file, source });
@@ -447,6 +455,7 @@ impl Engine {
                 return Ok(Event::WorkflowResult(json!(state.durable.store)));
             }
         };
+        self.workflows.wake.notify_one();
         self.emit(Event::WorkflowChanged);
         Ok(result)
     }
@@ -454,11 +463,29 @@ impl Engine {
 
 pub(super) fn watch(inner: Shared) {
     tokio::spawn(async move {
+        let (wake, mut delay) = {
+            let Some(server) = inner.upgrade() else { return };
+            let engine = server.lock().unwrap();
+            let delay = if engine.state.options.workflows_enabled() {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_secs(30)
+            };
+            (engine.workflows.wake.clone(), delay)
+        };
         loop {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = wake.notified() => {}
+            }
             let Some(server) = inner.upgrade() else { break };
             let mut engine = server.lock().unwrap();
-            if !engine.scheduling || !engine.state.options.workflows_enabled() {
+            if !engine.state.options.workflows_enabled() {
+                delay = Duration::from_secs(30);
+                continue;
+            }
+            if !engine.scheduling {
+                delay = Duration::from_secs(2);
                 continue;
             }
             let old = engine.workflows.problem.take();
@@ -478,6 +505,14 @@ pub(super) fn watch(inner: Shared) {
                     }
                 }
             }
+            let active = !engine.workflows.workers.is_empty()
+                || !engine.workflows.checking.is_empty()
+                || engine.workflows.durable.runs.iter().any(WorkflowRun::open);
+            delay = if active {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_secs(30)
+            };
         }
     });
 }
@@ -518,11 +553,13 @@ impl Engine {
         let keep = self.state.options.workflow_keep();
         match op {
             "start" => {
-                return Ok(Some(state.start(
+                let started = state.start(
                     msg["workflow"].as_str().context("No workflow")?.into(),
                     key.into(),
                     msg["payload"].clone(),
-                )?));
+                )?;
+                state.wake.notify_one();
+                return Ok(Some(started));
             }
             "get" => {
                 return Ok(Some(
@@ -543,7 +580,7 @@ impl Engine {
             }
             _ => {}
         }
-        state.change(|data| {
+        let result = state.change(|data| {
             match op {
                 "set" | "remove" | "compare" => {
                     if op == "compare"
@@ -648,7 +685,11 @@ impl Engine {
                 _ => bail!("Unknown operation {op}"),
             }
             Ok(Some(Value::Null))
-        })
+        })?;
+        if op == "signal" {
+            state.wake.notify_one();
+        }
+        Ok(result)
     }
 }
 impl State {

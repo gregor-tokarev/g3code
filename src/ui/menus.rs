@@ -36,6 +36,96 @@ pub(super) struct Item {
     pub(super) hint: String,
     pub action: Act,
 }
+
+struct FastHash(u64);
+
+impl FastHash {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::K);
+    }
+
+    #[inline]
+    fn u128(&mut self, v: u128) {
+        self.u64(v as u64);
+        self.u64((v >> 64) as u64);
+    }
+
+    #[inline]
+    fn i64(&mut self, v: i64) {
+        self.u64(v as u64);
+    }
+
+    #[inline]
+    fn usize(&mut self, v: usize) {
+        self.u64(v as u64);
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.u64(u64::from(v));
+    }
+
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.u64(u64::from(v));
+    }
+
+    #[inline]
+    fn bytes(&mut self, data: &[u8]) {
+        self.usize(data.len());
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.u64(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+struct PaletteCache {
+    host_id: EntityId,
+    query: SharedString,
+    bucket: i64,
+    fingerprint: u64,
+    items: Vec<Item>,
+}
+
+thread_local! {
+    static PALETTE_CACHE: std::cell::RefCell<Option<PaletteCache>> =
+        const { std::cell::RefCell::new(None) };
+}
 impl Workspace {
     pub(super) fn disabled_result(&self, action: &Act) -> bool {
         (matches!(self.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
@@ -304,15 +394,20 @@ impl Workspace {
                 self.act(Act::New(Some(id)), window, cx);
                 return true;
             }
-            let choice = self.items(cx).into_iter().find(|item| match item.action {
-                Act::Menu(Menu::NewThread) => command == Some("chat.new"),
-                Act::New(_) if item.icon == "square-pen" => command == Some("chat.newLocal"),
-                Act::New(None) => command == Some("chat.newWithoutProject"),
-                _ => false,
-            });
-            if let Some(item) = choice {
-                self.activate(item.action, window, cx);
-                return true;
+            if matches!(
+                command,
+                Some("chat.new" | "chat.newLocal" | "chat.newWithoutProject")
+            ) {
+                let choice = self.items(cx).into_iter().find(|item| match item.action {
+                    Act::Menu(Menu::NewThread) => command == Some("chat.new"),
+                    Act::New(_) if item.icon == "square-pen" => command == Some("chat.newLocal"),
+                    Act::New(None) => command == Some("chat.newWithoutProject"),
+                    _ => false,
+                });
+                if let Some(item) = choice {
+                    self.activate(item.action, window, cx);
+                    return true;
+                }
             }
             if command == Some("chat.copy") {
                 self.act(Act::CopyReference, window, cx);
@@ -830,6 +925,192 @@ impl Workspace {
             usize::from(self.current().is_some_and(|t| t.planned_worktree.is_some()))
         }
     }
+    #[inline]
+    fn project_name_str(&self, id: Option<Id>) -> &str {
+        id.and_then(|id| self.state.projects.iter().find(|p| p.id == id))
+            .map_or("No project", |p| p.name.as_str())
+    }
+
+    fn palette_fingerprint(&self, cx: &App) -> u64 {
+        let mut h = FastHash::new();
+        if let Some(id) = self.selected {
+            h.u8(1);
+            h.u128(id.as_u128());
+        } else {
+            h.u8(0);
+        }
+        h.bool(self.client.remote);
+        h.bool(self.state.scratch_workspace_root.is_some());
+        h.bool(self.state.options.light);
+        h.bool(self.state.options.sort_projects_by_name);
+        h.bool(self.state.options.workflows_enabled());
+        h.u64(self.palette_search.generation());
+        h.usize(self.state.links.len());
+
+        h.usize(self.state.options.preferences.len());
+        for (k, v) in &self.state.options.preferences {
+            h.str(k);
+            h.str(v);
+        }
+
+        for cmd in [
+            "chat.newLocal",
+            "chat.newWithoutProject",
+            "chat.find",
+            "files.open",
+            "files.search",
+            "theme.choose",
+            "appearance.choose",
+            "theme.editor",
+            "usage.open",
+            "workspace.focusNextAlternate",
+            "workspace.focusPreviousAlternate",
+            "sidebar.toggle",
+            "terminal.toggle",
+            "thread.settle",
+            "thread.regenerateTitle",
+            "thread.pin",
+        ] {
+            h.str(self.binding(cmd));
+        }
+        for key in [
+            "workspace.focusNextAlternate",
+            "workspace.focusPreviousAlternate",
+        ] {
+            let ext = shortcuts::external_command(key);
+            let has_ext = self.primary_rule(ext).is_some()
+                || self.state.options.keybindings.contains_key(ext);
+            h.bool(has_ext);
+            if has_ext {
+                h.str(self.binding(ext));
+            }
+        }
+
+        h.usize(self.recovery.len());
+        for data in &self.recovery {
+            h.str(data);
+        }
+
+        h.str(self.composer.read(cx).value().as_ref());
+        if let Some(gh) = &self.status.github {
+            h.u8(1);
+            h.str(gh);
+        } else {
+            h.u8(0);
+        }
+        h.str(&self.selection.provider);
+        h.str(&self.selection.model);
+        h.str(&self.selection.effort);
+        h.str(self.selection.permission.label());
+        h.u8(
+            u8::from(self.selection.plan)
+                | (u8::from(self.selection.fast) << 1)
+                | (u8::from(self.selection.ultrafast) << 2)
+                | (u8::from(self.selection.ultracode) << 3),
+        );
+        h.usize(self.selection.model_options.len());
+
+        h.usize(self.state.providers.len());
+        for p in &self.state.providers {
+            h.str(&p.name);
+            if let Some(d) = &p.driver {
+                h.str(d);
+            }
+            h.bool(p.installed);
+            h.bool(p.ready);
+            h.usize(p.models.len());
+        }
+
+        if let Some(target) = self.active_reference() {
+            h.u8(1);
+            h.str(target.title);
+            h.str(&target.description);
+        } else {
+            h.u8(0);
+        }
+
+        h.usize(self.custom_snooze.preset_times.len());
+        for (label, time) in &self.custom_snooze.preset_times {
+            h.str(label);
+            h.str(time);
+        }
+
+        h.usize(self.checkout_branches.len());
+        let mut branch_acc = 0u64;
+        for (path, branch) in &self.checkout_branches {
+            let mut eh = FastHash::new();
+            eh.bytes(path.as_os_str().as_encoded_bytes());
+            eh.str(branch);
+            branch_acc = branch_acc.wrapping_add(eh.0);
+        }
+        h.u64(branch_acc);
+
+        let hosts = self.other_hosts(cx);
+        h.usize(hosts.len());
+        for (id, owner) in hosts {
+            h.u64(id.as_u64());
+            h.str(owner.machine_glyph());
+            h.str(&owner.desktop_host_name(cx));
+        }
+
+        h.usize(self.state.projects.len());
+        for p in &self.state.projects {
+            h.u128(p.id.as_u128());
+            h.str(&p.name);
+            h.bytes(p.path.as_os_str().as_encoded_bytes());
+            h.i64(p.updated);
+            if let Some(repo) = &p.repository {
+                h.u8(1);
+                h.str(&repo.key);
+                h.str(&repo.label);
+                h.str(&repo.relative_path);
+            } else {
+                h.u8(0);
+            }
+        }
+
+        h.usize(self.state.threads.len());
+        for t in &self.state.threads {
+            h.u128(t.id.as_u128());
+            h.u64(t.revision);
+            h.i64(t.updated);
+            h.u8(t.section as u8);
+            h.u8(t.snoozed_from.map_or(255, |s| s as u8));
+            h.u8(
+                u8::from(t.unsent)
+                    | (u8::from(t.side_chat) << 1)
+                    | (u8::from(t.running) << 2)
+                    | (u8::from(t.never_settle) << 3)
+                    | (u8::from(t.has_checkout_selection()) << 4)
+                    | (match t.has_completed_run {
+                        None => 0,
+                        Some(false) => 1 << 5,
+                        Some(true) => 2 << 5,
+                    }),
+            );
+            if let Some(proj) = t.project {
+                h.u128(proj.as_u128());
+            } else {
+                h.u64(0);
+            }
+            h.str(&t.title);
+            h.bytes(t.cwd.as_os_str().as_encoded_bytes());
+            h.usize(t.labels.len());
+            for label in &t.labels {
+                h.str(label);
+            }
+            h.usize(t.linked_pulls.len());
+            for link in &t.linked_pulls {
+                h.u64(link.number);
+                h.str(&link.title);
+                h.str(&link.head_ref_name);
+            }
+            h.i64(self.thread_search.usage.recent_use(t));
+        }
+
+        h.0
+    }
+
     pub(super) fn items(&self, cx: &App) -> Vec<Item> {
         match self.menu {
             Some(menu @ (Menu::AddProject | Menu::PaletteThread(..))) => {
@@ -840,9 +1121,33 @@ impl Workspace {
         }
     }
     pub(super) fn items_for(&self, menu: Menu, cx: &App) -> Vec<Item> {
-        use Menu as M;
-        const APPEARANCE_MODES: [(&str, &str); 3] =
-            [("monitor", "System"), ("sun", "Light"), ("moon", "Dark")];
+        if menu == Menu::Palette {
+            let raw_query = self.query.read(cx).value();
+            let bucket = now() / 15;
+            let fingerprint = self.palette_fingerprint(cx);
+            if let Some(hit) = PALETTE_CACHE.with(|cache| {
+                let borrow = cache.borrow();
+                let entry = borrow.as_ref()?;
+                (entry.host_id == self.host_id
+                    && entry.query == raw_query
+                    && entry.bucket == bucket
+                    && entry.fingerprint == fingerprint)
+                    .then(|| entry.items.clone())
+            }) {
+                return hit;
+            }
+            let result = self.build_items_for(menu, raw_query.to_lowercase(), cx);
+            PALETTE_CACHE.with(|cache| {
+                *cache.borrow_mut() = Some(PaletteCache {
+                    host_id: self.host_id,
+                    query: raw_query,
+                    bucket,
+                    fingerprint,
+                    items: result.clone(),
+                });
+            });
+            return result;
+        }
         // Context menus are also the source of the palette's thread commands.
         // Filter the resulting palette rows, never their source menu.
         let query = match menu {
@@ -851,6 +1156,14 @@ impl Workspace {
             }
             _ => self.query.read(cx).value().to_lowercase(),
         };
+        self.build_items_for(menu, query, cx)
+    }
+    fn build_items_for(&self, menu: Menu, query: String, cx: &App) -> Vec<Item> {
+        use Menu as M;
+        const APPEARANCE_MODES: [(&str, &str); 3] =
+            [("monitor", "System"), ("sun", "Light"), ("moon", "Dark")];
+        let trimmed_query = query.trim_start_matches('>').trim();
+        let trimmed_has_space = trimmed_query.contains(' ');
         let mut items = Vec::new();
         let mut candidates = Vec::new();
         let mut add = |icon: &'static str, title: &str, hint: &str, action: Act| {
@@ -921,26 +1234,34 @@ impl Workspace {
                 ));
                 return;
             }
-            if matches!(
-                menu,
-                M::Field(_)
-                    | M::Attachments
-                    | M::DraftWorkspace
-                    | M::DraftHost
-                    | M::ConfirmRewind(..)
-                    | M::ConfirmOrganize(..)
-                    | M::ConfirmTerminal(_)
-                    | M::ConfirmQuit
-                    | M::ConfirmReload(_)
-                    | M::ConfirmDelete(_)
-                    | M::ConfirmSelection(_)
-                    | M::ConfirmPush
-                    | M::ConfirmScript(_)
-            ) || matches!(action, Act::FindPage(_) | Act::Setting(..))
-                || matches!(&action,Act::Choose(sel) if sel.model.to_lowercase().contains(&query))
-                || format!("{title} {hint} {aliases}")
-                    .to_lowercase()
-                    .contains(query.trim_start_matches('>').trim())
+            if trimmed_query.is_empty()
+                || matches!(
+                    menu,
+                    M::Field(_)
+                        | M::Attachments
+                        | M::DraftWorkspace
+                        | M::DraftHost
+                        | M::ConfirmRewind(..)
+                        | M::ConfirmOrganize(..)
+                        | M::ConfirmTerminal(_)
+                        | M::ConfirmQuit
+                        | M::ConfirmReload(_)
+                        | M::ConfirmDelete(_)
+                        | M::ConfirmSelection(_)
+                        | M::ConfirmPush
+                        | M::ConfirmScript(_)
+                )
+                || matches!(action, Act::FindPage(_) | Act::Setting(..))
+                || matches!(&action, Act::Choose(sel) if contains_case_insensitive(&sel.model, &query))
+                || if trimmed_has_space {
+                    format!("{title} {hint} {aliases}")
+                        .to_lowercase()
+                        .contains(trimmed_query)
+                } else {
+                    contains_case_insensitive(title, trimmed_query)
+                        || contains_case_insensitive(hint, trimmed_query)
+                        || contains_case_insensitive(aliases, trimmed_query)
+                }
             {
                 items.push(Item {
                     icon,
@@ -1086,6 +1407,7 @@ impl Workspace {
                 }
             }
             M::Palette => {
+                let current = self.current();
                 for (id, host) in self.other_hosts(cx) {
                     add(
                         host.machine_glyph(),
@@ -1102,10 +1424,10 @@ impl Workspace {
                         Act::Copy(data.clone()),
                     );
                 }
-                if let Some(t) = self.current() {
+                if let Some(t) = current {
                     add(
                         "square-pen",
-                        &format!("New thread in {}", self.project_name(t.project)),
+                        &format!("New thread in {}", self.project_name_str(t.project)),
                         &shortcuts::label(self.binding("chat.newLocal")),
                         Act::New(t.project),
                     );
@@ -1132,7 +1454,7 @@ impl Workspace {
                     "An agent investigates a T3 Code problem and helps file an issue",
                     Act::Triage,
                 );
-                if self.current().is_some_and(|t| !t.unsent) {
+                if current.is_some_and(|t| !t.unsent) {
                     add(
                         "text-search",
                         "Find in current thread",
@@ -1140,7 +1462,7 @@ impl Workspace {
                         Act::Menu(Menu::FindHere),
                     );
                 }
-                if let Some(t) = self.current()
+                if let Some(t) = current
                     && let Some(prompt) =
                         chat::link_prompt(&api::prompt_label(&self.composer.read(cx).value()))
                 {
@@ -1191,7 +1513,7 @@ impl Workspace {
                         Act::CopyReference,
                     );
                 }
-                if let Some(t) = self.current().filter(|t| !t.unsent) {
+                if let Some(t) = current.filter(|t| !t.unsent) {
                     add(
                         "link-2",
                         "Link pull request to thread",
@@ -1294,12 +1616,13 @@ impl Workspace {
                     );
                 }
                 add("settings", "Open settings", "", Act::Settings("General"));
-                if let Some(project) = self.current().and_then(|t| t.project) {
+                if let Some(project) = current.and_then(|t| t.project) {
+                    let project_name = self.project_name_str(Some(project));
                     if query.contains("rename") {
                         add(
                             "pencil",
                             "Rename project",
-                            &self.project_name(Some(project)),
+                            project_name,
                             Act::Menu(M::Field(Field::ProjectName(project))),
                         );
                     }
@@ -1311,11 +1634,11 @@ impl Workspace {
                         } else {
                             "Pin project"
                         },
-                        &self.project_name(Some(project)),
+                        project_name,
                         Act::PinProject(project),
                     );
                 }
-                if let Some(project) = self.current().map(|t| t.project).or_else(|| {
+                if let Some(project) = current.map(|t| t.project).or_else(|| {
                     self.active_projects()
                         .first()
                         .map(|project| Some(project.id))
@@ -1323,7 +1646,7 @@ impl Workspace {
                     add(
                         "folder",
                         "Project settings",
-                        &self.project_name(project),
+                        self.project_name_str(project),
                         Act::ProjectSettings(project),
                     );
                 }
@@ -1341,13 +1664,14 @@ impl Workspace {
                                 && Some(t.id) != self.selected
                         })
                         .collect();
-                    recent
-                        .sort_by_key(|t| std::cmp::Reverse(self.thread_search.usage.recent_use(t)));
+                    recent.sort_by_cached_key(|t| {
+                        std::cmp::Reverse(self.thread_search.usage.recent_use(t))
+                    });
                     for t in recent.into_iter().take(12) {
                         add(
                             "message-square",
                             &t.title,
-                            &self.project_name(t.project),
+                            self.project_name_str(t.project),
                             Act::Open(t.id),
                         );
                     }
@@ -1373,7 +1697,7 @@ impl Workspace {
                         &shortcuts::label(self.binding("sidebar.toggle")),
                         Act::Sidebar,
                     );
-                    if self.current().is_some() {
+                    if current.is_some() {
                         add(
                             "terminal",
                             "Toggle terminal",
@@ -1382,11 +1706,10 @@ impl Workspace {
                         );
                     }
                 }
-                if self.current().is_some() {
-                    if let Some(t) = self.current()
-                        && (query.starts_with('>')
-                            || query.contains("labels")
-                            || query.starts_with("edit lab"))
+                if let Some(t) = current {
+                    if query.starts_with('>')
+                        || query.contains("labels")
+                        || query.starts_with("edit lab")
                     {
                         add(
                             "tags",
@@ -1619,7 +1942,7 @@ impl Workspace {
                         if !header {
                             add(
                                 "funnel",
-                                &format!("Filter by {}", self.project_name(t.project)),
+                                &format!("Filter by {}", self.project_name_str(t.project)),
                                 "",
                                 Act::Filter(Some(t.project.unwrap_or_default())),
                             );

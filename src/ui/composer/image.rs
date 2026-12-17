@@ -172,6 +172,9 @@ impl Workspace {
             state.set_selected_range(cursor..cursor, cx);
             let _ = state.set_tokens(content, cx);
         });
+        if input == self.composer {
+            self.sync_composer_text_state(cx);
+        }
         if self.queue.input(owner).is_none() {
             self.drafts.insert(owner, LocalDraft { text, saving: None });
         }

@@ -470,7 +470,120 @@ impl Workspace {
         scrolled_up
     }
 
-    pub(super) fn chat(&self, window: &Window, cx: &Context<Self>) -> Div {
+    fn timeline_fingerprint(
+        &self,
+        thread: &api::Thread,
+        lane: f32,
+        pad: f32,
+        max_width: f32,
+        window: &Window,
+        cx: &App,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn hash_selection(sel: &api::Selection, h: &mut impl Hasher) {
+            sel.provider.hash(h);
+            sel.model.hash(h);
+            sel.effort.hash(h);
+            sel.permission.label().hash(h);
+            sel.plan.hash(h);
+            sel.fast.hash(h);
+            sel.ultrafast.hash(h);
+            sel.ultracode.hash(h);
+            sel.model_options.len().hash(h);
+            for (k, v) in &sel.model_options {
+                k.hash(h);
+                v.hash(h);
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        thread.id.hash(&mut h);
+        thread.running.hash(&mut h);
+        thread.active_turn.hash(&mut h);
+        self.disconnected.hash(&mut h);
+        thread.side_chat.hash(&mut h);
+        std::mem::discriminant(&thread.section).hash(&mut h);
+        thread.project.hash(&mut h);
+        hash_selection(&thread.selection, &mut h);
+        thread.queue.len().hash(&mut h);
+        for item in &thread.queue {
+            item.id.hash(&mut h);
+            item.text.hash(&mut h);
+            item.files.len().hash(&mut h);
+            for path in &item.files {
+                path.hash(&mut h);
+            }
+            hash_selection(&item.selection, &mut h);
+        }
+        self.queue.fingerprint(thread.id, cx).hash(&mut h);
+        thread.sessions.len().hash(&mut h);
+        thread.goal.is_some().hash(&mut h);
+        thread.delegation.is_some().hash(&mut h);
+        self.messages.len().hash(&mut h);
+        for m in &self.messages {
+            m.id.hash(&mut h);
+            std::mem::discriminant(&m.role).hash(&mut h);
+            m.text.len().hash(&mut h);
+            m.text.as_bytes().last().hash(&mut h);
+            m.files.len().hash(&mut h);
+            m.timestamp.hash(&mut h);
+            m.steered_turn.hash(&mut h);
+            m.resumed_from.hash(&mut h);
+            m.agent_origin.hash(&mut h);
+            if let Some(sel) = m.selection.as_ref() {
+                sel.provider.hash(&mut h);
+                sel.model.hash(&mut h);
+                sel.effort.hash(&mut h);
+                sel.plan.hash(&mut h);
+            }
+        }
+        lane.to_bits().hash(&mut h);
+        pad.to_bits().hash(&mut h);
+        max_width.to_bits().hash(&mut h);
+        let vp = window.viewport_size();
+        f32::from(vp.height).to_bits().hash(&mut h);
+        (vp.width < px(640.)).hash(&mut h);
+        Theme::global(cx).mode.is_dark().hash(&mut h);
+        if self.state.options.show_timestamps {
+            (now() / 60).hash(&mut h);
+        }
+        self.highlight.hash(&mut h);
+        self.highlight_line.hash(&mut h);
+        self.reply_highlight.as_ref().map(|hit| hit.0).hash(&mut h);
+        self.citations.fingerprint().hash(&mut h);
+        self.expanded.len().hash(&mut h);
+        self.expanded_prompts.len().hash(&mut h);
+        self.tall_prompts.len().hash(&mut h);
+        self.copied_messages.len().hash(&mut h);
+        self.questions.contains_key(&thread.id).hash(&mut h);
+        self.edit_menu.is_some().hash(&mut h);
+        self.in_workflow_transcript().hash(&mut h);
+        let term_below = self.console.is_some() && !self.terminal_in_panel();
+        term_below.hash(&mut h);
+        if term_below {
+            f32::from(self.composer_bounds.get().size.height)
+                .to_bits()
+                .hash(&mut h);
+        }
+        self.state.options.light.hash(&mut h);
+        self.state.options.font_size.hash(&mut h);
+        self.state.options.show_timestamps.hash(&mut h);
+        self.state.options.hide_activity.hash(&mut h);
+        self.state.options.preferences.len().hash(&mut h);
+        for (k, v) in &self.state.options.preferences {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        self.setup_banner_provider().is_some().hash(&mut h);
+        self.thread_failure(thread).is_some().hash(&mut h);
+        self.failed_provider().is_some().hash(&mut h);
+        self.dismissed_provider_failures.len().hash(&mut h);
+        self.dismissed_thread_errors.len().hash(&mut h);
+        self.area_focus.keyboard_hint.hash(&mut h);
+        self.timeline_scroll_fingerprint(window).hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn chat(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let thread = self.current().unwrap();
         let setup = self.setting_up.get(&thread.id).and_then(|job| {
             self.submissions
@@ -523,6 +636,9 @@ impl Workspace {
             .min_w_0()
             .flex_none();
         if let Some((job, text)) = setup.filter(|_| self.messages.is_empty() && !thread.running) {
+            if let Some((handle, _)) = self.timeline_pane.borrow().as_ref() {
+                handle.mark_unmounted();
+            }
             view = view.child(
                 col()
                     .id("worktree-setup")
@@ -535,6 +651,9 @@ impl Workspace {
                     .child(self.setup_card(thread, job, text, available.max(0.), cx)),
             );
         } else if fresh {
+            if let Some((handle, _)) = self.timeline_pane.borrow().as_ref() {
+                handle.mark_unmounted();
+            }
             // The top edge of the draft stays still when the prompt or attachments grow.
             let short = f32::from(viewport.height) <= 544.;
             // Chromium rounds a half-pixel top edge up. GPUI floors it.
@@ -554,25 +673,93 @@ impl Workspace {
                 size(px(available.max(0.)), viewport.height),
                 width < 640.,
             );
-            let timeline = self.message_timeline(thread, pad, available.max(0.), window, None, cx);
-            #[cfg(target_os = "linux")]
-            let timeline = timeline.on_scroll(cx.listener(|this, event, _, _| {
-                adjust_wheel_step(&this.timeline, event);
-            }));
-            view = view.child(timeline).child(
-                Scrollbar::vertical(&self.timeline)
-                    .mode(ScrollbarMode::Always)
-                    .styles(|styles| {
-                        styles
-                            .track(|s| s.width(px(6.)).bg(transparent_black()))
-                            .thumb(|s| {
-                                s.width(px(6.))
-                                    .radius(px(3.))
-                                    .inset(px(0.))
-                                    .bg(rgba(0x99999999))
+            let timeline_el = if self.finding_thread() {
+                if let Some((handle, _)) = self.timeline_pane.borrow().as_ref() {
+                    handle.mark_unmounted();
+                }
+                let tl = self.message_timeline(thread, pad, available.max(0.), window, None, cx);
+                #[cfg(target_os = "linux")]
+                let tl = tl.on_scroll(cx.listener(|this, event, _, _| {
+                    adjust_wheel_step(&this.timeline, event);
+                }));
+                tl.into_any_element()
+            } else {
+                let max_w = available.max(0.);
+                let key = self.timeline_fingerprint(thread, lane, pad, max_w, window, cx);
+                if self.timeline_pane.borrow().is_none() {
+                    let dims = std::rc::Rc::new(std::cell::Cell::new((pad, max_w)));
+                    let fb_dims = dims.clone();
+                    let ws = cx.weak_entity();
+                    let handle = RetainedPaneHandle::new(cx, move |window, cx| {
+                        let (p, mw) = fb_dims.get();
+                        ws.upgrade()
+                            .map(|ws| {
+                                ws.update(cx, |this, cx| {
+                                    let Some(t) = this.current() else {
+                                        return div().into_any_element();
+                                    };
+                                    let tl = this
+                                        .message_timeline(t, p, mw, window, None, cx)
+                                        .h_full();
+                                    #[cfg(target_os = "linux")]
+                                    let tl = tl.on_scroll(cx.listener(|this, event, _, _| {
+                                        adjust_wheel_step(&this.timeline, event);
+                                    }));
+                                    tl.into_any_element()
+                                })
                             })
-                    }),
-            );
+                            .unwrap_or_else(|| div().into_any_element())
+                    });
+                    *self.timeline_pane.borrow_mut() = Some((handle, dims));
+                }
+                let rebuild = if let Some((handle, dims)) = self.timeline_pane.borrow().as_ref() {
+                    dims.set((pad, max_w));
+                    handle.needs_rebuild(key)
+                } else {
+                    false
+                };
+                if rebuild {
+                    let tl = self
+                        .message_timeline(thread, pad, max_w, window, None, cx)
+                        .h_full();
+                    #[cfg(target_os = "linux")]
+                    let tl = tl.on_scroll(cx.listener(|this, event, _, _| {
+                        adjust_wheel_step(&this.timeline, event);
+                    }));
+                    if let Some((handle, _)) = self.timeline_pane.borrow().as_ref() {
+                        handle.replace_built(key, tl.into_any_element(), cx);
+                    }
+                }
+                let mut style = StyleRefinement::default();
+                style.flex_grow = Some(1.);
+                style.flex_shrink = Some(1.);
+                style.flex_basis = Some(relative(0.).into());
+                style.size.width = Some(relative(1.).into());
+                style.min_size.height = Some(px(0.).into());
+                self.timeline_pane
+                    .borrow()
+                    .as_ref()
+                    .expect("timeline pane initialized")
+                    .0
+                    .element(style)
+            };
+            view = view
+                .child(timeline_el)
+                .child(
+                    Scrollbar::vertical(&self.timeline)
+                        .mode(ScrollbarMode::Always)
+                        .styles(|styles| {
+                            styles
+                                .track(|s| s.width(px(6.)).bg(transparent_black()))
+                                .thumb(|s| {
+                                    s.width(px(6.))
+                                        .radius(px(3.))
+                                        .inset(px(0.))
+                                        .bg(rgba(0x99999999))
+                                })
+                        }),
+                )
+                .child(self.timeline_scroll_guard(window, cx));
             if self.timeline.offset().y < px(0.) && !self.in_workflow_transcript() {
                 let background = self.bg();
                 view = view.child(
@@ -644,6 +831,12 @@ impl Workspace {
                                         this.focus_composer(window, cx);
                                     }
                                     this.timeline_layout.set(None);
+                                    let max_y = this.timeline.max_offset().y;
+                                    if max_y > px(0.) {
+                                        let mut offset = this.timeline.offset();
+                                        offset.y = -max_y;
+                                        this.timeline.set_offset(offset);
+                                    }
                                     this.timeline.scroll_to_bottom();
                                     cx.notify();
                                 }))

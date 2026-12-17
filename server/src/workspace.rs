@@ -7,16 +7,21 @@ pub(super) mod pull_requests;
 mod search;
 pub(crate) mod skills;
 use crate::protocol::{
-    Change, GitStatus, Id, LinkedPull, WorkspaceAction as A, WorkspaceResult as R,
+    Change, GitStatus, Id, LinkedPull, PushTarget, WorkspaceAction as A, WorkspaceResult as R,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 pub(crate) fn run(root: &Path, exe: &str, args: &[&str]) -> Result<String> {
@@ -53,6 +58,11 @@ fn execute_command(
     use tokio::io::AsyncReadExt;
 
     let mut command = tokio::process::Command::new(exe);
+    if exe == "git" && matches!(args.first().copied(), Some("status" | "diff")) {
+        // Prevent read-only status/diff commands from rewriting `.git/index`
+        // stat caches and triggering spurious worktree watcher invalidations.
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     if let Some(index) = index {
         command
             .env("GIT_INDEX_FILE", index)
@@ -340,6 +350,7 @@ fn save(root: &Path, home: &Path, path: &Path, text: &str, expected: &str) -> Re
         let _guard = REPLACE.lock().unwrap();
         ensure!(read(root, path)?.2 == expected, "File changed on disk");
         fs::rename(&temp, &target)?;
+        invalidate_repo_cache(root);
         Ok(revision(&target, text))
     })();
     if result.is_err() {
@@ -361,137 +372,750 @@ pub(super) fn has_checkout(path: &Path) -> Result<bool> {
     Ok(run(path, "git", &["rev-parse", "--is-inside-work-tree"])?.trim() == "true")
 }
 
+struct GitDirs {
+    worktree_root: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+fn locate_git_dirs(cwd: &Path) -> Option<GitDirs> {
+    for dir in cwd.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() && dot_git.join("HEAD").is_file() {
+            let common_dir = dot_git.canonicalize().unwrap_or_else(|_| dot_git.clone());
+            return Some(GitDirs {
+                worktree_root: dir.to_path_buf(),
+                git_dir: dot_git,
+                common_dir,
+            });
+        }
+        if meta.is_file() {
+            let content = fs::read_to_string(&dot_git).ok()?;
+            let raw = content.trim().strip_prefix("gitdir:")?.trim();
+            let git_dir = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                dir.join(raw)
+            };
+            if !git_dir.join("HEAD").is_file() {
+                return None;
+            }
+            let common_dir = fs::read_to_string(git_dir.join("commondir"))
+                .ok()
+                .map(|s| {
+                    let c = s.trim();
+                    if Path::new(c).is_absolute() {
+                        PathBuf::from(c)
+                    } else {
+                        git_dir.join(c)
+                    }
+                })
+                .unwrap_or_else(|| git_dir.clone());
+            let common_dir = common_dir.canonicalize().unwrap_or(common_dir);
+            return Some(GitDirs {
+                worktree_root: dir.to_path_buf(),
+                git_dir,
+                common_dir,
+            });
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn stamp_path(path: &Path) -> FileStamp {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            FileStamp {
+                exists: true,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+                #[cfg(unix)]
+                ctime: meta.ctime(),
+                #[cfg(unix)]
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        Err(_) => FileStamp {
+            exists: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime: 0,
+            #[cfg(unix)]
+            ctime_nsec: 0,
+        },
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RepoStamp {
+    head_content: Vec<u8>,
+    head_ref_stamp: Option<FileStamp>,
+    index: FileStamp,
+    packed_refs: FileStamp,
+    config: FileStamp,
+    worktree_config: FileStamp,
+    refs_heads: FileStamp,
+    refs_remotes: FileStamp,
+    refs_origin: FileStamp,
+    merge_head: FileStamp,
+    rebase_head: FileStamp,
+    cwd_dir: FileStamp,
+}
+
+fn repo_stamp(cwd: &Path, dirs: &GitDirs) -> Option<RepoStamp> {
+    if dirs.common_dir.join("reftable").is_dir() {
+        return None;
+    }
+    let head_content = fs::read(dirs.git_dir.join("HEAD")).ok()?;
+    let head_ref_stamp = std::str::from_utf8(&head_content)
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("ref: "))
+        .map(|ref_name| stamp_path(&dirs.common_dir.join(ref_name)));
+    Some(RepoStamp {
+        head_content,
+        head_ref_stamp,
+        index: stamp_path(&dirs.git_dir.join("index")),
+        packed_refs: stamp_path(&dirs.common_dir.join("packed-refs")),
+        config: stamp_path(&dirs.common_dir.join("config")),
+        worktree_config: stamp_path(&dirs.git_dir.join("config.worktree")),
+        refs_heads: stamp_path(&dirs.common_dir.join("refs/heads")),
+        refs_remotes: stamp_path(&dirs.common_dir.join("refs/remotes")),
+        refs_origin: stamp_path(&dirs.common_dir.join("refs/remotes/origin")),
+        merge_head: stamp_path(&dirs.git_dir.join("MERGE_HEAD")),
+        rebase_head: stamp_path(&dirs.git_dir.join("REBASE_HEAD")),
+        cwd_dir: stamp_path(cwd),
+    })
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RepoCacheKey {
+    Status(PathBuf),
+    BranchSummary(PathBuf, Option<String>, bool, bool),
+    Compare(PathBuf, Option<String>, bool, bool),
+    Review(PathBuf, PathBuf, Option<bool>, bool),
+    ComparisonRefs(PathBuf),
+    CommitList(PathBuf, Option<String>),
+    Branches(PathBuf),
+}
+
+impl RepoCacheKey {
+    fn cwd(&self) -> &Path {
+        match self {
+            Self::Status(p)
+            | Self::BranchSummary(p, ..)
+            | Self::Compare(p, ..)
+            | Self::Review(p, ..)
+            | Self::ComparisonRefs(p)
+            | Self::CommitList(p, _)
+            | Self::Branches(p) => p,
+        }
+    }
+
+    fn depends_on_worktree(&self) -> bool {
+        matches!(
+            self,
+            Self::Status(_)
+                | Self::BranchSummary(..)
+                | Self::Compare(..)
+                | Self::Review(..)
+        )
+    }
+}
+
+struct WatchedWorktree {
+    id: u64,
+    rev: Arc<AtomicU64>,
+    last_used: Instant,
+    _watcher: notify::RecommendedWatcher,
+}
+
+static NEXT_WATCHER_ID: AtomicU64 = AtomicU64::new(1);
+
+static WORKTREE_WATCHERS: LazyLock<Mutex<HashMap<PathBuf, WatchedWorktree>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn worktree_revision(worktree_root: &Path) -> Option<(u64, u64)> {
+    use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+    let canonical = worktree_root.canonicalize().ok()?;
+    let mut guard = WORKTREE_WATCHERS.lock().ok()?;
+    if let Some(entry) = guard.get_mut(&canonical) {
+        entry.last_used = Instant::now();
+        return Some((entry.id, entry.rev.load(Ordering::Acquire)));
+    }
+    if guard.len() >= 16
+        && let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(path, _)| path.clone())
+    {
+        guard.remove(&oldest);
+    }
+    let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
+    let rev = Arc::new(AtomicU64::new(1));
+    let cb_rev = rev.clone();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| match res {
+            Ok(event) => {
+                if !matches!(event.kind, EventKind::Access(_)) {
+                    cb_rev.fetch_add(1, Ordering::Release);
+                }
+            }
+            Err(_) => {
+                cb_rev.fetch_add(1, Ordering::Release);
+            }
+        },
+        Config::default(),
+    )
+    .ok()?;
+    watcher.watch(&canonical, RecursiveMode::Recursive).ok()?;
+    let initial = rev.load(Ordering::Acquire);
+    guard.insert(
+        canonical,
+        WatchedWorktree {
+            id,
+            rev,
+            last_used: Instant::now(),
+            _watcher: watcher,
+        },
+    );
+    Some((id, initial))
+}
+
+fn bump_worktree_revision(worktree_root: &Path) {
+    let canonical = worktree_root
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_root.to_path_buf());
+    if let Ok(guard) = WORKTREE_WATCHERS.lock()
+        && let Some(entry) = guard.get(&canonical)
+    {
+        entry.rev.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct CachedRepoEntry {
+    created: Instant,
+    ttl: Duration,
+    common_dir: PathBuf,
+    repo: RepoStamp,
+    worktree_rev: Option<(u64, u64)>,
+    watched: Vec<(PathBuf, FileStamp)>,
+    result: R,
+}
+
+static REPO_CACHE: LazyLock<Mutex<HashMap<RepoCacheKey, CachedRepoEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_lookup(
+    key: &RepoCacheKey,
+    cwd: &Path,
+) -> Option<(GitDirs, RepoStamp, Option<(u64, u64)>, Option<R>)> {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return None;
+    }
+    let dirs = locate_git_dirs(cwd)?;
+    let worktree_rev = if key.depends_on_worktree() {
+        Some(worktree_revision(&dirs.worktree_root)?)
+    } else {
+        None
+    };
+    let stamp = repo_stamp(cwd, &dirs)?;
+    let hit = {
+        let guard = REPO_CACHE.lock().ok()?;
+        guard.get(key).and_then(|entry| {
+            if entry.created.elapsed() <= entry.ttl
+                && entry.repo == stamp
+                && entry.worktree_rev == worktree_rev
+                && entry
+                    .watched
+                    .iter()
+                    .all(|(path, expected)| stamp_path(path) == *expected)
+            {
+                Some(entry.result.clone())
+            } else {
+                None
+            }
+        })
+    };
+    Some((dirs, stamp, worktree_rev, hit))
+}
+
+fn cache_store(
+    key: RepoCacheKey,
+    cwd: &Path,
+    dirs: &GitDirs,
+    repo: RepoStamp,
+    worktree_rev: Option<(u64, u64)>,
+    watched: Vec<(PathBuf, FileStamp)>,
+    ttl: Duration,
+    result: R,
+) {
+    if let Some(expected_rev) = worktree_rev
+        && worktree_revision(&dirs.worktree_root) != Some(expected_rev)
+    {
+        return;
+    }
+    if repo_stamp(cwd, dirs).as_ref() != Some(&repo) {
+        return;
+    }
+    let Ok(mut guard) = REPO_CACHE.lock() else {
+        return;
+    };
+    if guard.len() >= 64 {
+        guard.retain(|_, entry| entry.created.elapsed() <= entry.ttl);
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+    }
+    guard.insert(
+        key,
+        CachedRepoEntry {
+            created: Instant::now(),
+            ttl,
+            common_dir: dirs.common_dir.clone(),
+            repo,
+            worktree_rev,
+            watched,
+            result,
+        },
+    );
+}
+
+fn invalidate_repo_cache(cwd: &Path) {
+    let canonical = cwd.canonicalize().ok();
+    let target = canonical.as_deref().unwrap_or(cwd);
+    let dirs = locate_git_dirs(target);
+    if let Some(dirs) = &dirs {
+        bump_worktree_revision(&dirs.worktree_root);
+    }
+    let common = dirs.map(|d| d.common_dir);
+    let Ok(mut guard) = REPO_CACHE.lock() else {
+        return;
+    };
+    guard.retain(|key, entry| {
+        if key.cwd() == target || key.cwd() == cwd {
+            return false;
+        }
+        if let Some(common) = &common
+            && entry.common_dir == *common
+        {
+            return false;
+        }
+        true
+    });
+}
+
+fn build_watched_stamps(
+    cwd: &Path,
+    rel_paths: &[PathBuf],
+    extra_paths: impl IntoIterator<Item = PathBuf>,
+) -> Vec<(PathBuf, FileStamp)> {
+    let mut watched = Vec::with_capacity(rel_paths.len() + 4);
+    let mut seen_dirs = HashSet::new();
+    for rel in rel_paths {
+        let full = cwd.join(rel);
+        watched.push((full.clone(), stamp_path(&full)));
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+            && seen_dirs.insert(parent.to_path_buf())
+        {
+            let dir = cwd.join(parent);
+            watched.push((dir.clone(), stamp_path(&dir)));
+        }
+    }
+    for extra in extra_paths {
+        watched.push((extra.clone(), stamp_path(&extra)));
+    }
+    watched
+}
+
+fn ref_watch_paths(dirs: &GitDirs, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
+    if name.starts_with("refs/") {
+        out.push(dirs.common_dir.join(name));
+    } else {
+        out.push(dirs.common_dir.join("refs/remotes").join(name));
+        out.push(dirs.common_dir.join("refs/heads").join(name));
+    }
+    out
+}
+
+fn v2_xy(xy: &str) -> String {
+    let mut out = String::with_capacity(2);
+    for c in xy.chars().take(2) {
+        out.push(if c == '.' { ' ' } else { c });
+    }
+    out
+}
+
+fn rev_list_count(root: &Path, base: &str) -> Option<u64> {
+    let range = format!("{base}..HEAD");
+    run(
+        root,
+        "git",
+        &["rev-list", "--count", "--end-of-options", &range],
+    )
+    .ok()?
+    .trim()
+    .parse()
+    .ok()
+}
+
 fn status(root: &Path) -> Result<GitStatus> {
+    let git_dirs = locate_git_dirs(root);
+    if git_dirs.is_none() && std::env::var_os("GIT_DIR").is_none() {
+        bail!("Not a Git repository");
+    }
     let raw = run(
         root,
         "git",
         &[
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
             "--branch",
             "--no-renames",
             "-z",
             "-uall",
         ],
     )?;
-    let prefix = run(root, "git", &["rev-parse", "--show-prefix"])?;
-    let mut entries = raw.split('\0');
-    let header = entries.next().unwrap_or_default().trim_start_matches("## ");
-    let (line, tracking) = header.split_once(" [").unwrap_or((header, ""));
-    let distance = |prefix: &str| {
-        tracking
-            .trim_end_matches(']')
-            .split(", ")
-            .find_map(|entry| entry.strip_prefix(prefix)?.parse().ok())
-            .unwrap_or(0)
+    let prefix = if git_dirs.as_ref().is_some_and(|d| d.worktree_root == root) {
+        String::new()
+    } else {
+        run(root, "git", &["rev-parse", "--show-prefix"])?
     };
-    let (branch, upstream) = line.split_once("...").unwrap_or((line, ""));
-    let remotes = run(root, "git", &["remote"])?;
-    let primary = branches::primary(&remotes);
-    let has_origin = primary == Some("origin");
-    let has_remote = primary.is_some();
-    let origin = primary.and_then(|r| run(root, "git", &["remote", "get-url", r]).ok());
-    let branch = branch.trim_start_matches("No commits yet on ");
-    let (push_target, head) = branches::push_target(root, &remotes, branch)
-        .map(|(target, head)| (Some(target), head))
-        .unwrap_or_default();
+    let prefix_trimmed = prefix.trim_end_matches('\n');
+
+    let mut head_oid = "";
+    let mut unborn = false;
+    let mut branch = "";
+    let mut raw_upstream = "";
+    let mut has_ab = false;
+    let mut ahead = 0u64;
+    let mut behind = 0u64;
+    let mut changes = Vec::new();
+
+    let mut entries = raw.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(val) = entry.strip_prefix("# branch.oid ") {
+            if val == "(initial)" {
+                unborn = true;
+                head_oid = "";
+            } else {
+                head_oid = val;
+            }
+        } else if let Some(val) = entry.strip_prefix("# branch.head ") {
+            branch = if val == "(detached)" {
+                "HEAD (no branch)"
+            } else {
+                val
+            };
+        } else if let Some(val) = entry.strip_prefix("# branch.upstream ") {
+            raw_upstream = val;
+        } else if let Some(val) = entry.strip_prefix("# branch.ab ") {
+            has_ab = true;
+            if let Some((a, b)) = val.split_once(' ') {
+                ahead = a
+                    .strip_prefix('+')
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                behind = b
+                    .strip_prefix('-')
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+        } else if entry.starts_with("# ") {
+            continue;
+        } else if entry.starts_with("1 ") {
+            let mut parts = entry.splitn(9, ' ');
+            let _ = parts.next();
+            if let (Some(xy), Some(raw_path)) = (parts.next(), parts.nth(6))
+                && let Some(path) = raw_path.strip_prefix(prefix_trimmed)
+            {
+                changes.push(Change {
+                    added: 0,
+                    removed: 0,
+                    path: path.into(),
+                    status: v2_xy(xy),
+                });
+            }
+        } else if entry.starts_with("u ") {
+            let mut parts = entry.splitn(11, ' ');
+            let _ = parts.next();
+            if let (Some(xy), Some(raw_path)) = (parts.next(), parts.nth(8))
+                && let Some(path) = raw_path.strip_prefix(prefix_trimmed)
+            {
+                changes.push(Change {
+                    added: 0,
+                    removed: 0,
+                    path: path.into(),
+                    status: v2_xy(xy),
+                });
+            }
+        } else if entry.starts_with("2 ") {
+            let mut parts = entry.splitn(10, ' ');
+            let _ = parts.next();
+            if let (Some(xy), Some(raw_path)) = (parts.next(), parts.nth(7))
+                && let Some(path) = raw_path.strip_prefix(prefix_trimmed)
+            {
+                changes.push(Change {
+                    added: 0,
+                    removed: 0,
+                    path: path.into(),
+                    status: v2_xy(xy),
+                });
+            }
+            let _ = entries.next();
+        } else if let Some(raw_path) = entry.strip_prefix("? ")
+            && let Some(path) = raw_path.strip_prefix(prefix_trimmed)
+        {
+            changes.push(Change {
+                added: 0,
+                removed: 0,
+                path: path.into(),
+                status: "??".to_owned(),
+            });
+        }
+    }
+
     // Git keeps a configured tracking name after the remote ref disappears.
     // A missing ref cannot supply a push distance or a pull target.
-    let upstream = if tracking == "gone]" { "" } else { upstream };
-    let mut result = GitStatus {
-        head,
-        has_remote,
-        has_origin,
-        push_target,
-        github: origin.as_deref().and_then(github_remote),
-        ahead: distance("ahead "),
-        behind: distance("behind "),
-        branch: branch.to_owned(),
-        upstream: upstream.to_owned(),
-        ..Default::default()
-    };
-    if has_remote && upstream.is_empty() && !branch.starts_with("HEAD ") {
-        result.ahead = comparison::ahead_of_base(root).unwrap_or_default();
-    }
-    for entry in entries.filter(|e| e.len() > 3) {
-        let Some(path) = entry[3..].strip_prefix(prefix.trim_end_matches('\n')) else {
-            continue;
-        };
-        result.changes.push(Change {
-            added: 0,
-            removed: 0,
-            path: path.into(),
-            status: entry[..2].to_owned(),
-        });
-    }
-    // A small, bounded scan includes new files without following symlinks or
-    // reading arbitrary amounts of data when a directory is first opened.
-    let mut remaining = 8_000_000u64;
-    for change in result
-        .changes
-        .iter_mut()
-        .filter(|c| c.status == "??")
-        .take(256)
+    let upstream = if raw_upstream.is_empty() {
+        ""
+    } else if has_ab
+        || (unborn
+            && git_dirs
+                .as_ref()
+                .is_some_and(|d| d.common_dir.join("refs/remotes").join(raw_upstream).is_file()))
     {
-        if let Ok(meta) = root.join(&change.path).symlink_metadata()
-            && meta.is_file()
-            && meta.len() <= remaining.min(2_000_000)
-        {
-            remaining = remaining.saturating_sub(meta.len());
-            if let Ok((_, text, _)) = read(root, &change.path) {
-                change.added = text.lines().count() as u64;
-                result.added += change.added;
+        raw_upstream
+    } else {
+        ""
+    };
+
+    // Read all remote & branch config in ONE `git config --list -z` invocation
+    // instead of spawning `git remote`, `git remote get-url`, and 6 separate
+    // `git config` / `git rev-parse` calls inside `branches::push_target`.
+    let has_legacy_remotes = git_dirs.as_ref().is_none_or(|d| {
+        ["remotes", "branches"].into_iter().any(|sub| {
+            fs::read_dir(d.common_dir.join(sub))
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+        })
+    });
+    let config_raw = run(root, "git", &["config", "--list", "-z"]).ok();
+
+    let mut remote_names: Vec<String> = Vec::new();
+    let mut remote_urls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut remote_pushurls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut push_default: Option<String> = None;
+    let mut branch_push_remote: Option<String> = None;
+    let mut branch_remote: Option<String> = None;
+    let mut branch_merge: Option<String> = None;
+    let mut t3_merge_base_ref: Option<String> = None;
+    let mut t3_merge_base: Option<String> = None;
+    let mut gh_merge_base: Option<String> = None;
+    let mut has_url_rewrite = false;
+
+    if let Some(cfg) = &config_raw {
+        for record in cfg.split('\0') {
+            if record.is_empty() {
+                continue;
+            }
+            let (key, val) = record.split_once('\n').unwrap_or((record, ""));
+            if key == "remote.pushdefault" {
+                let trimmed = val.trim_end();
+                push_default = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            } else if let Some(rest) = key.strip_prefix("remote.") {
+                if let Some((name, var)) = rest.rsplit_once('.')
+                    && !name.is_empty()
+                {
+                    if matches!(var, "url" | "pushurl" | "fetch" | "vcs")
+                        && !remote_names.iter().any(|r| r == name)
+                    {
+                        remote_names.push(name.to_owned());
+                    }
+                    if var == "url" {
+                        if val.is_empty() {
+                            has_url_rewrite = true;
+                        } else {
+                            remote_urls
+                                .entry(name.to_owned())
+                                .or_default()
+                                .push(val.to_owned());
+                        }
+                    } else if var == "pushurl" {
+                        if val.is_empty() {
+                            has_url_rewrite = true;
+                        } else {
+                            remote_pushurls
+                                .entry(name.to_owned())
+                                .or_default()
+                                .push(val.to_owned());
+                        }
+                    }
+                }
+            } else if let Some(rest) = key.strip_prefix("branch.") {
+                if let Some((bname, var)) = rest.rsplit_once('.')
+                    && bname == branch
+                {
+                    let trimmed = val.trim_end();
+                    let opt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    match var {
+                        "pushremote" => branch_push_remote = opt,
+                        "remote" => branch_remote = opt,
+                        "merge" => branch_merge = opt,
+                        "t3-merge-base-ref" => {
+                            let v = val.trim_end_matches('\n');
+                            t3_merge_base_ref = (!v.is_empty()).then(|| v.to_owned());
+                        }
+                        "t3-merge-base" => {
+                            let v = val.trim_end_matches('\n');
+                            t3_merge_base = (!v.is_empty()).then(|| v.to_owned());
+                        }
+                        "gh-merge-base" => {
+                            let v = val.trim_end_matches('\n');
+                            gh_merge_base = (!v.is_empty()).then(|| v.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+            } else if key.starts_with("url.")
+                && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+            {
+                has_url_rewrite = true;
             }
         }
     }
-    let stats = run(
-        root,
-        "git",
-        &["diff", "--no-renames", "--numstat", "-z", "HEAD", "--", "."],
-    )
-    .or_else(|_| {
-        run(
-            root,
-            "git",
-            &[
-                "diff",
-                "--cached",
-                "--no-renames",
-                "--numstat",
-                "-z",
-                "--",
-                ".",
-            ],
-        )
-    })
-    .unwrap_or_default();
-    let mut entries = result
-        .changes
-        .iter_mut()
-        .filter_map(|c| Some((c.path.to_str()?.to_owned(), c)))
-        .collect::<std::collections::HashMap<_, _>>();
-    for line in stats.split('\0') {
-        let mut fields = line.splitn(3, '\t');
-        let added = fields
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let removed = fields
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        if let Some(path) = fields
-            .next()
-            .and_then(|p| p.strip_prefix(prefix.trim_end_matches('\n')))
-            && let Some(change) = entries.get_mut(path)
-        {
-            change.added = added;
-            change.removed = removed;
-        }
-        result.added += added;
-        result.removed += removed;
-    }
+
+    let use_fast_config = config_raw.is_some() && !has_legacy_remotes && !has_url_rewrite;
+    let fallback_remotes: String;
+    let (primary, origin, push_target, head) = if use_fast_config {
+        let primary = remote_names
+            .iter()
+            .find(|r| r.as_str() == "origin")
+            .or_else(|| remote_names.first())
+            .map(String::as_str);
+        let origin = primary
+            .and_then(|r| remote_urls.get(r)?.first())
+            .cloned();
+        let computed = (|| -> Option<(PushTarget, String)> {
+            let primary_remote = primary?;
+            if branch.starts_with("HEAD ") || branch.is_empty() {
+                return None;
+            }
+            let override_remote = branch_push_remote.as_deref().or(push_default.as_deref());
+            let tracks = branch_remote.as_deref();
+            let merge = branch_merge.as_deref();
+            let tracked_upstream = tracks
+                .filter(|r| *r != ".")
+                .zip(merge.and_then(|s| s.strip_prefix("refs/heads/")))
+                .filter(|(r, b)| branch == *b || branch == format!("{r}/{b}"));
+            let remote = override_remote
+                .or_else(|| tracked_upstream.map(|(r, _)| r))
+                .unwrap_or(primary_remote);
+            if !remote_names.iter().any(|r| r == remote) || remote.starts_with('-') {
+                return None;
+            }
+            let dest = tracked_upstream.map(|(_, b)| b).unwrap_or_else(|| {
+                if tracks == Some(".") {
+                    branch
+                } else {
+                    branch.strip_prefix(&format!("{remote}/")).unwrap_or(branch)
+                }
+            });
+            let url_list = remote_pushurls
+                .get(remote)
+                .filter(|v| !v.is_empty())
+                .or_else(|| remote_urls.get(remote).filter(|v| !v.is_empty()))?;
+            let mut urls = String::new();
+            for u in url_list {
+                urls.push_str(u);
+                urls.push('\n');
+            }
+            if urls.trim().is_empty() {
+                return None;
+            }
+            let head_raw = if head_oid.is_empty() {
+                String::new()
+            } else {
+                format!("{head_oid}\n")
+            };
+            let revision = format!(
+                "{:x}",
+                Sha256::digest(format!(
+                    "{head_raw}\0{urls}\0{branch_remote:?}\0{branch_merge:?}"
+                ))
+            );
+            Some((
+                PushTarget {
+                    remote: remote.into(),
+                    local: branch.into(),
+                    branch: dest.into(),
+                    revision,
+                },
+                head_oid.to_owned(),
+            ))
+        })();
+        let (push_target, head) = computed
+            .map(|(target, head)| (Some(target), head))
+            .unwrap_or_default();
+        (primary, origin, push_target, head)
+    } else {
+        fallback_remotes = run(root, "git", &["remote"])?;
+        let primary = branches::primary(&fallback_remotes);
+        let origin = primary.and_then(|r| run(root, "git", &["remote", "get-url", r]).ok());
+        let (push_target, head) = branches::push_target(root, &fallback_remotes, branch)
+            .map(|(target, head)| (Some(target), head))
+            .unwrap_or_default();
+        (primary, origin, push_target, head)
+    };
+
+    let has_origin = primary == Some("origin");
+    let has_remote = primary.is_some();
+
     let default = primary.and_then(|remote| {
+        if let Some(dirs) = &git_dirs
+            && !dirs.common_dir.join("reftable").is_dir()
+        {
+            let head_path = dirs
+                .common_dir
+                .join("refs/remotes")
+                .join(remote)
+                .join("HEAD");
+            return fs::read_to_string(head_path).ok().and_then(|content| {
+                content
+                    .trim()
+                    .strip_prefix("ref: ")?
+                    .strip_prefix(&format!("refs/remotes/{remote}/"))
+                    .map(str::to_owned)
+            });
+        }
         run(
             root,
             "git",
@@ -509,10 +1133,135 @@ fn status(root: &Path) -> Result<GitStatus> {
                 .map(str::to_owned)
         })
     });
-    result.default_branch = default.as_deref().map_or_else(
-        || matches!(result.branch.as_str(), "main" | "master"),
-        |name| name == result.branch,
-    );
+
+    let mut result = GitStatus {
+        head,
+        has_remote,
+        has_origin,
+        push_target,
+        github: origin.as_deref().and_then(github_remote),
+        ahead,
+        behind,
+        branch: branch.to_owned(),
+        upstream: upstream.to_owned(),
+        changes,
+        default_branch: default.as_deref().map_or_else(
+            || matches!(branch, "main" | "master"),
+            |name| name == branch,
+        ),
+        ..Default::default()
+    };
+
+    if has_remote && upstream.is_empty() && !branch.starts_with("HEAD ") && !unborn {
+        let fast_ahead = if let Some(full) = t3_merge_base_ref.as_deref()
+            && (full.starts_with("refs/heads/") || full.starts_with("refs/remotes/"))
+            && !full.ends_with("/HEAD")
+        {
+            rev_list_count(root, full)
+        } else if t3_merge_base_ref.is_none()
+            && t3_merge_base.is_none()
+            && gh_merge_base.is_none()
+            && let (Some(prim), Some(def)) = (primary, default.as_deref())
+            && def != branch
+            && def != "HEAD"
+            && !def.starts_with(&format!("{prim}/"))
+            && !def.starts_with("origin/")
+        {
+            rev_list_count(root, &format!("refs/remotes/{prim}/{def}"))
+        } else {
+            None
+        };
+        result.ahead = fast_ahead.unwrap_or_else(|| comparison::ahead_of_base(root).unwrap_or_default());
+    }
+
+    // A small, bounded scan includes new files without following symlinks or
+    // reading arbitrary amounts of data when a directory is first opened.
+    let mut remaining = 8_000_000u64;
+    for change in result
+        .changes
+        .iter_mut()
+        .filter(|c| c.status == "??")
+        .take(256)
+    {
+        if let Ok(meta) = root.join(&change.path).symlink_metadata()
+            && meta.is_file()
+            && meta.len() <= remaining.min(2_000_000)
+        {
+            remaining = remaining.saturating_sub(meta.len());
+            if let Ok((_, text)) = read_text(root, &change.path) {
+                change.added = text.lines().count() as u64;
+                result.added += change.added;
+            }
+        }
+    }
+
+    if result.changes.iter().any(|c| c.status != "??") {
+        let stats = if unborn {
+            run(
+                root,
+                "git",
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--numstat",
+                    "-z",
+                    "--",
+                    ".",
+                ],
+            )
+            .unwrap_or_default()
+        } else {
+            run(
+                root,
+                "git",
+                &["diff", "--no-renames", "--numstat", "-z", "HEAD", "--", "."],
+            )
+            .or_else(|_| {
+                run(
+                    root,
+                    "git",
+                    &[
+                        "diff",
+                        "--cached",
+                        "--no-renames",
+                        "--numstat",
+                        "-z",
+                        "--",
+                        ".",
+                    ],
+                )
+            })
+            .unwrap_or_default()
+        };
+        let mut by_path = result
+            .changes
+            .iter_mut()
+            .filter_map(|c| Some((c.path.to_str()?.to_owned(), c)))
+            .collect::<HashMap<_, _>>();
+        for line in stats.split('\0') {
+            let mut fields = line.splitn(3, '\t');
+            let added = fields
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let removed = fields
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if let Some(path) = fields
+                .next()
+                .and_then(|p| p.strip_prefix(prefix_trimmed))
+                && let Some(change) = by_path.get_mut(path)
+            {
+                change.added = added;
+                change.removed = removed;
+            }
+            result.added += added;
+            result.removed += removed;
+        }
+    }
+
     Ok(result)
 }
 
@@ -843,6 +1592,7 @@ pub(super) fn create_worktree(
         let _ = fs::remove_dir(&path);
         return Err(error);
     }
+    invalidate_repo_cache(root);
     if let Some(job) = &mut progress {
         job.details.path = Some(path.clone());
         job.complete(None);
@@ -933,7 +1683,7 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                     continue;
                 }
                 let path = entry.path().strip_prefix(&cwd)?;
-                let Ok((_, text, _)) = read(&cwd, path) else {
+                let Ok((_, text)) = read_text(&cwd, path) else {
                     continue;
                 };
                 for (i, line) in text.lines().enumerate() {
@@ -1000,16 +1750,68 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
         }
         A::Save(path, text, expected) => {
             let hash = save(&cwd, home, &path, &text, &expected)?;
+            invalidate_repo_cache(&cwd);
             Ok(R::Saved(path, hash))
         }
-        A::Status => Ok(R::Status(status(&cwd).unwrap_or_default())),
+        A::Status => {
+            let key = RepoCacheKey::Status(cwd.clone());
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let raw = status(&cwd);
+            let ok = raw.is_ok();
+            let result = raw.unwrap_or_default();
+            if ok && let Some((dirs, stamp, rev)) = cache_ctx {
+                let paths: Vec<PathBuf> = result.changes.iter().map(|c| c.path.clone()).collect();
+                let watched = build_watched_stamps(&cwd, &paths, std::iter::empty());
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    watched,
+                    Duration::from_secs(15),
+                    R::Status(result.clone()),
+                );
+            }
+            Ok(R::Status(result))
+        }
         A::BranchSummary {
             base,
             ignore_space,
             untracked,
-        } => Ok(R::BranchSummary(
-            comparison::summary(&cwd, base.as_deref(), ignore_space, untracked).ok(),
-        )),
+        } => {
+            let key = RepoCacheKey::BranchSummary(cwd.clone(), base.clone(), ignore_space, untracked);
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let raw = comparison::summary(&cwd, base.as_deref(), ignore_space, untracked);
+            let ok = raw.is_ok();
+            let result = R::BranchSummary(raw.ok());
+            if ok && let Some((dirs, stamp, rev)) = cache_ctx {
+                let extra = base
+                    .as_deref()
+                    .map(|b| ref_watch_paths(&dirs, b))
+                    .unwrap_or_default();
+                let watched = build_watched_stamps(&cwd, &[], extra);
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    watched,
+                    Duration::from_secs(15),
+                    result.clone(),
+                );
+            }
+            Ok(result)
+        }
         A::LinkPull(text) => {
             // A complete URL identifies its repository even on No project.
             // A bare number must never inherit a parent checkout's remote.
@@ -1023,16 +1825,104 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             Ok(R::Linked(pull_requests::lookup(&cwd, &repo, number)?))
         }
         A::BranchPull => Ok(R::BranchPull(pull_requests::branch(&cwd)?)),
-        A::ChangePull { url, head, action } => pull_requests::change(&cwd, &url, &head, action),
-        A::Compare(branch, ignore_space) => {
-            comparison::review(&cwd, Some(&branch), false, ignore_space)
+        A::ChangePull { url, head, action } => {
+            let res = pull_requests::change(&cwd, &url, &head, action);
+            invalidate_repo_cache(&cwd);
+            res
         }
-        A::ComparisonRefs => comparison::choices(&cwd),
-        A::Diff(None) => comparison::review(&cwd, None, false, false),
-        A::DiffIgnoringSpace(None) => comparison::review(&cwd, None, false, true),
-        A::Uncommitted(ignore) => comparison::review(&cwd, None, true, ignore),
-        A::CommitList => comparison::commits(&cwd, None),
-        A::CommitsSince(branch) => comparison::commits(&cwd, Some(&branch)),
+        A::Compare(..) | A::Diff(None) | A::DiffIgnoringSpace(None) | A::Uncommitted(_) => {
+            let (selected, uncommitted, ignore_space) = match action {
+                A::Compare(branch, ignore_space) => (Some(branch), false, ignore_space),
+                A::Diff(None) => (None, false, false),
+                A::DiffIgnoringSpace(None) => (None, false, true),
+                A::Uncommitted(ignore_space) => (None, true, ignore_space),
+                _ => unreachable!(),
+            };
+            let key = RepoCacheKey::Compare(
+                cwd.clone(),
+                selected.clone(),
+                uncommitted,
+                ignore_space,
+            );
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let result =
+                comparison::review(&cwd, selected.as_deref(), uncommitted, ignore_space)?;
+            if let Some((dirs, stamp, rev)) = cache_ctx {
+                let extra = selected
+                    .as_deref()
+                    .map(|b| ref_watch_paths(&dirs, b))
+                    .unwrap_or_default();
+                let watched = build_watched_stamps(&cwd, &[], extra);
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    watched,
+                    Duration::from_secs(15),
+                    result.clone(),
+                );
+            }
+            Ok(result)
+        }
+        A::ComparisonRefs => {
+            let key = RepoCacheKey::ComparisonRefs(cwd.clone());
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let result = comparison::choices(&cwd)?;
+            if let Some((dirs, stamp, rev)) = cache_ctx {
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    Vec::new(),
+                    Duration::from_secs(15),
+                    result.clone(),
+                );
+            }
+            Ok(result)
+        }
+        A::CommitList | A::CommitsSince(_) => {
+            let branch = match action {
+                A::CommitsSince(b) => Some(b),
+                _ => None,
+            };
+            let key = RepoCacheKey::CommitList(cwd.clone(), branch.clone());
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let result = comparison::commits(&cwd, branch.as_deref())?;
+            if let Some((dirs, stamp, rev)) = cache_ctx {
+                let extra = branch
+                    .as_deref()
+                    .map(|b| ref_watch_paths(&dirs, b))
+                    .unwrap_or_default();
+                let watched = build_watched_stamps(&cwd, &[], extra);
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    watched,
+                    Duration::from_secs(15),
+                    result.clone(),
+                );
+            }
+            Ok(result)
+        }
         A::ShowCommit(commit) => {
             ensure!(
                 commit.len() >= 4 && commit.chars().all(|c| c.is_ascii_hexdigit()),
@@ -1067,16 +1957,23 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
         }
         A::TurnDiff(..) => bail!("Choose a turn from the thread to view its changes."),
         A::Diff(Some(_)) | A::DiffIgnoringSpace(Some(_)) | A::Review { .. } => {
-            let (path, side, ignore_space) = match action {
-                A::Diff(p) => (p, None, false),
-                A::DiffIgnoringSpace(p) => (p, None, true),
+            let (path_buf, side, ignore_space) = match action {
+                A::Diff(Some(p)) => (p, None, false),
+                A::DiffIgnoringSpace(Some(p)) => (p, None, true),
                 A::Review {
                     path,
                     staged,
                     ignore_space,
-                } => (Some(path), Some(staged), ignore_space),
+                } => (path, Some(staged), ignore_space),
                 _ => unreachable!(),
             };
+            let key = RepoCacheKey::Review(cwd.clone(), path_buf.clone(), side, ignore_space);
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let target = relative(&path_buf)?;
             let mut args = vec![
                 "diff",
                 "--no-color",
@@ -1090,7 +1987,6 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             }
             // --cached compares against the empty tree on an unborn branch.
             // A working copy can exactly undo a staged change. Show both sides.
-            let target = path.as_deref().map(relative).transpose()?.unwrap_or(".");
             let mut staged_args = args.clone();
             staged_args.extend(["--cached", "--", target]);
             args.extend(["--", target]);
@@ -1105,7 +2001,7 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                 && changes.iter().any(|change| {
                     change.status != "??"
                         && !change.status.contains(' ')
-                        && path.as_ref().is_none_or(|p| p == &change.path)
+                        && path_buf == change.path
                 });
             let review = |args: &[&str]| if mixed { git(args) } else { patch(&cwd, args) };
             let staged = if side == Some(false) {
@@ -1113,40 +2009,79 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             } else {
                 review(&staged_args)?
             };
-            if side == Some(true) {
-                return Ok(R::Diff(format!("Staged for commit\n\n{staged}")));
-            }
-            let mut diff = review(&args)?;
-            for change in changes {
-                if change.status != "??" || path.as_ref().is_some_and(|p| p != &change.path) {
-                    continue;
-                }
-                if diff.len() > 2_000_000 {
-                    diff.push_str("\nDiff truncated\n");
-                    break;
-                }
-                diff.push_str(&format!("\n+++ b/{}\n", change.path.display()));
-                if let Ok((_, text, _)) = read(&cwd, &change.path) {
-                    for line in text.lines() {
-                        diff.push('+');
-                        diff.push_str(line);
-                        diff.push('\n');
+            let result = if side == Some(true) {
+                R::Diff(format!("Staged for commit\n\n{staged}"))
+            } else {
+                let mut diff = review(&args)?;
+                for change in changes {
+                    if change.status != "??" || path_buf != change.path {
+                        continue;
                     }
-                } else {
-                    diff.push_str("Binary or too large to display\n");
+                    if diff.len() > 2_000_000 {
+                        diff.push_str("\nDiff truncated\n");
+                        break;
+                    }
+                    diff.push_str(&format!("\n+++ b/{}\n", change.path.display()));
+                    if let Ok((_, text)) = read_text(&cwd, &change.path) {
+                        for line in text.lines() {
+                            diff.push('+');
+                            diff.push_str(line);
+                            diff.push('\n');
+                        }
+                    } else {
+                        diff.push_str("Binary or too large to display\n");
+                    }
                 }
+                if !diff.is_empty() {
+                    diff.insert_str(0, "Unstaged changes\n\n");
+                }
+                if !staged.is_empty() {
+                    diff.insert_str(0, &format!("Staged for commit\n\n{staged}\n"));
+                }
+                R::Diff(diff)
+            };
+            if let Some((dirs, stamp, rev)) = cache_ctx {
+                let watched = build_watched_stamps(&cwd, std::slice::from_ref(&path_buf), std::iter::empty());
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    watched,
+                    Duration::from_secs(15),
+                    result.clone(),
+                );
             }
-            if !diff.is_empty() {
-                diff.insert_str(0, "Unstaged changes\n\n");
-            }
-            if !staged.is_empty() {
-                diff.insert_str(0, &format!("Staged for commit\n\n{staged}\n"));
-            }
-            Ok(R::Diff(diff))
+            Ok(result)
         }
-        A::Branches => Ok(R::Branches(branches::list(&cwd)?)),
+        A::Branches => {
+            let key = RepoCacheKey::Branches(cwd.clone());
+            let cache_ctx = match cache_lookup(&key, &cwd) {
+                Some((_, _, _, Some(cached))) => return Ok(cached),
+                Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
+                None => None,
+            };
+            let result = R::Branches(branches::list(&cwd)?);
+            if let Some((dirs, stamp, rev)) = cache_ctx {
+                let watched = build_watched_stamps(&cwd, &[], [dirs.common_dir.join("worktrees")]);
+                cache_store(
+                    key,
+                    &cwd,
+                    &dirs,
+                    stamp,
+                    rev,
+                    watched,
+                    Duration::from_secs(15),
+                    result.clone(),
+                );
+            }
+            Ok(result)
+        }
         A::SwitchRemote(branch) => {
-            branches::switch_remote(&cwd, &branch)?;
+            let res = branches::switch_remote(&cwd, &branch);
+            invalidate_repo_cache(&cwd);
+            res?;
             Ok(R::Status(status(&cwd)?))
         }
         A::UsePreviousCheckout(path) => {
@@ -1182,7 +2117,9 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             Ok(R::SelectedCheckout(path))
         }
         A::Switch(branch) => {
-            git(&["switch", "--", &branch])?;
+            let res = git(&["switch", "--", &branch]);
+            invalidate_repo_cache(&cwd);
+            res?;
             Ok(R::Status(status(&cwd)?))
         }
         A::Branch(branch) => {
@@ -1190,7 +2127,9 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                 git(&["check-ref-format", "--branch", &branch])?.trim_end() == branch,
                 "Enter a literal branch name"
             );
-            git(&["switch", "-c", &branch])?;
+            let res = git(&["switch", "-c", &branch]);
+            invalidate_repo_cache(&cwd);
+            res?;
             Ok(R::Status(status(&cwd)?))
         }
         A::Worktree(request) => create_worktree(root, home, request, None),
@@ -1200,33 +2139,61 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             message,
             feature,
             generated_revision,
-        } => commit::changes(&cwd, branch, files, message, feature, generated_revision),
+        } => {
+            let res = commit::changes(&cwd, branch, files, message, feature, generated_revision);
+            invalidate_repo_cache(&cwd);
+            res
+        }
         A::Commit(message) => {
             ensure!(
                 git(&["rev-parse", "--show-prefix"])?.trim().is_empty(),
                 "Open the repository root before committing all staged changes"
             );
             ensure!(!message.trim().is_empty(), "Enter a commit message");
-            Ok(output("Commit", git(&["commit", "-m", &message])?))
+            let res = git(&["commit", "-m", &message]);
+            invalidate_repo_cache(&cwd);
+            Ok(output("Commit", res?))
         }
         A::Stage(path) => {
-            git(&["add", "--", relative(&path)?])?;
+            let res = git(&["add", "--", relative(&path)?]);
+            invalidate_repo_cache(&cwd);
+            res?;
             Ok(R::Status(status(&cwd)?))
         }
         A::Unstage(path) => {
-            git(&["reset", "--", relative(&path)?])?;
+            let res = git(&["reset", "--", relative(&path)?]);
+            invalidate_repo_cache(&cwd);
+            res?;
             Ok(R::Status(status(&cwd)?))
         }
         A::History => Ok(output(
             "Commit history",
             git(&["log", "-100", "--format=%h  %s  ·  %ar"])?,
         )),
-        A::Push => Ok(output("Push", git(&["push", "-u", "origin", "HEAD"])?)),
-        A::PushReviewed(target) => Ok(output("Push", branches::push_reviewed(root, target)?)),
-        A::Publish(plan) => publish::github(&cwd, home, plan),
-        A::Pull => Ok(output("Pull", git(&["pull", "--ff-only"])?)),
+        A::Push => {
+            let res = git(&["push", "-u", "origin", "HEAD"]);
+            invalidate_repo_cache(&cwd);
+            Ok(output("Push", res?))
+        }
+        A::PushReviewed(target) => {
+            let res = branches::push_reviewed(root, target);
+            invalidate_repo_cache(&cwd);
+            Ok(output("Push", res?))
+        }
+        A::Publish(plan) => {
+            let res = publish::github(&cwd, home, plan);
+            invalidate_repo_cache(&cwd);
+            res
+        }
+        A::Pull => {
+            let res = git(&["pull", "--ff-only"]);
+            invalidate_repo_cache(&cwd);
+            Ok(output("Pull", res?))
+        }
         A::Init => {
-            git(&["init"])?;
+            let res = git(&["init"]);
+            invalidate_repo_cache(&cwd);
+            res?;
             Ok(R::Status(status(&cwd)?))
         }
         A::PullRequests => Ok(output(
@@ -1243,6 +2210,7 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                 "gh",
                 &["pr", "create", "--title", &title, "--body", &body],
             )?;
+            invalidate_repo_cache(&cwd);
             // Creation has already succeeded. A failed metadata lookup must
             // never suggest that the user should submit the form a second time.
             for line in response.lines().rev() {
@@ -1277,7 +2245,7 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             let mut scripts = vec![];
             if cwd.join("t3.json").is_file() {
                 let config: serde_json::Value =
-                    serde_json::from_str(&read(&cwd, Path::new("t3.json"))?.1)?;
+                    serde_json::from_str(&read_text(&cwd, Path::new("t3.json"))?.1)?;
                 for entry in config["scripts"].as_array().into_iter().flatten() {
                     if let (Some(name), Some(cmd)) =
                         (entry["name"].as_str(), entry["command"].as_str())

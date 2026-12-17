@@ -365,6 +365,12 @@ impl Workspace {
             to: target,
             fraction: target,
         });
+        {
+            let motion = state.read(cx);
+            if motion.scope == scope && motion.to == target && motion.fraction == target {
+                return target;
+            }
+        }
         let fraction = state.update(cx, |motion, _| {
             // Never carry a partially visible drawer to another conversation.
             if motion.scope != scope {
@@ -375,7 +381,9 @@ impl Workspace {
             if motion.to != target {
                 motion.from = motion.fraction;
                 motion.to = target;
-                motion.start = now;
+                motion.start = now
+                    .checked_sub(std::time::Duration::from_millis(16))
+                    .unwrap_or(now);
             }
             if motion.fraction != target {
                 let elapsed = now.duration_since(motion.start).as_secs_f32() * 1000.;

@@ -1628,7 +1628,7 @@ impl Workspace {
         self.preferences.phone = width < 640.;
         self.preferences.row_width = content_width - if self.preferences.phone { 26. } else { 36. };
         self.preferences.stacked = self.preferences.row_width < 512.;
-        let pages = self.settings_pages(page, content_width, window, cx);
+        let pages = self.settings_pages(page, content_width, panel_height - 48., window, cx);
         let [group, end] = self
             .preferences
             .row_scope
@@ -1677,7 +1677,7 @@ impl Workspace {
                     .preferences
                     .confirmation_controls
                     .get_or_init(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
-                let enabled = !self.changed_settings().is_empty();
+                let enabled = self.has_changed_settings();
                 s.child(
                     self.settings_control("restore-defaults", cx, |this, window, cx| {
                         if !this.changed_settings().is_empty() {
@@ -1720,12 +1720,20 @@ impl Workspace {
                 .child(icon("x").text_color(self.dim())),
             );
         let padding = (panel_width - split - content_width) / 2.;
+        let general_folded = page == "General" && self.general_sections_deferred(panel_height - 48.);
         let content = col()
             .id(format!("settings-content-{page}"))
             .h_full()
             .overflow_y_scroll()
             .when(page == "Diagnostics", |s| s.restrict_scroll_to_axis())
             .track_scroll(&self.preferences.scroll)
+            .when(general_folded, |s| {
+                s.on_scroll(cx.listener(|this, _, _, cx| {
+                    if this.preferences.scroll.offset().y <= px(-20.) {
+                        cx.notify();
+                    }
+                }))
+            })
             .gap(px(32.))
             .px(px(padding))
             .pt(px(24.))

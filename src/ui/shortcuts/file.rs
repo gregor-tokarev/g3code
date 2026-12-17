@@ -7,11 +7,13 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
     path::Path,
+    time::{Duration, Instant, SystemTime},
 };
 
 mod rules;
 
 const MAX_BYTES: u64 = 256 * 1024;
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(in crate::ui) struct BindingFile {
@@ -22,6 +24,8 @@ pub(in crate::ui) struct BindingFile {
     hide_at: i64,
     legacy: BTreeMap<String, String>,
     rules: Vec<ShortcutRule>,
+    last_meta: Option<(u64, Option<SystemTime>)>,
+    last_poll: Option<Instant>,
 }
 
 struct Preview {
@@ -113,6 +117,7 @@ impl BindingFile {
         }
         self.accepted = Some(bytes);
         self.error = None;
+        self.last_meta = None;
         Ok(())
     }
 }
@@ -199,18 +204,61 @@ impl Workspace {
         }
     }
 
+    fn dismiss_expired_keybindings_toast(&mut self) -> bool {
+        if self.binding_file.error.is_some()
+            && self.toast == self.binding_file.error
+            && now() >= self.binding_file.hide_at
+        {
+            self.toast = None;
+            return true;
+        }
+        false
+    }
+
     pub(in crate::ui) fn poll_keybindings(&mut self) -> bool {
         let Some(path) = self.keybindings_path() else {
             return false;
         };
+        let expired = self.dismiss_expired_keybindings_toast();
+        if self.settings != Some("Keybindings")
+            && self
+                .binding_file
+                .last_poll
+                .is_some_and(|at| at.elapsed() < IDLE_POLL_INTERVAL)
+        {
+            return expired;
+        }
+        self.binding_file.last_poll = Some(Instant::now());
+        let current_meta = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.binding_file.last_meta = None;
+                if self.binding_file.accepted.is_none()
+                    && self.binding_file.preview.is_none()
+                    && self.binding_file.error.is_none()
+                {
+                    return expired;
+                }
+                None
+            }
+            Ok(info) if info.is_file() => {
+                let meta = (info.len(), info.modified().ok());
+                if self.binding_file.last_meta == Some(meta) {
+                    return expired;
+                }
+                Some(meta)
+            }
+            _ => {
+                self.binding_file.last_meta = None;
+                None
+            }
+        };
         let result = self.load_keybindings(&path);
+        self.binding_file.last_meta = current_meta.filter(|(len, _)| {
+            result.is_ok() || self.binding_file.preview.is_some() || *len > MAX_BYTES
+        });
         let error = result.as_ref().err().map(ToString::to_string);
         if error == self.binding_file.error {
-            if error.is_some() && self.toast == error && now() >= self.binding_file.hide_at {
-                self.toast = None;
-                return true;
-            }
-            return result.unwrap_or(false);
+            return expired || result.unwrap_or(false);
         }
         if error.is_some() || self.toast == self.binding_file.error {
             self.toast.clone_from(&error);
@@ -324,6 +372,8 @@ impl Workspace {
             return;
         };
         // Existing malformed files must still open so they can be repaired.
+        self.binding_file.last_meta = None;
+        self.binding_file.last_poll = None;
         let result = read(&path).and_then(|data| {
             if data.is_none() {
                 self.binding_file.accepted = None;

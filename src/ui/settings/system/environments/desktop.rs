@@ -11,6 +11,11 @@ impl Render for Desktop {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn notify_foreground(cx: &mut App) {
+        let fg = cx.global::<Routes>().foreground.clone();
+        fg.update(cx, |_, cx| cx.notify());
+    }
+
     pub(in crate::ui) fn new(
         client: Client,
         path: Option<PathBuf>,
@@ -51,17 +56,28 @@ impl Desktop {
         });
         cx.intercept_keystrokes(move |event, w, cx| {
             if w.window_handle() == handle {
-                cx.global::<Routes>()
-                    .foreground
-                    .clone()
-                    .update(cx, |view, cx| view.key(event, w, cx));
+                let foreground = cx.global::<Routes>().foreground.clone();
+                if foreground.read(cx).can_skip_key_intercept(event, w, cx) {
+                    return;
+                }
+                foreground.update(cx, |view, cx| view.key(event, w, cx));
             }
         })
         .detach();
         // Saved SSH destinations are independent of the Settings view. A direct
         // pairing code is single-use and is never stored or replayed here.
-        for target in saved {
-            Self::restore(target, window, cx);
+        if !saved.is_empty() {
+            cx.spawn_in(window, async move |desktop, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let _ = desktop.update_in(cx, |_, window, cx| {
+                    for target in saved {
+                        Self::restore(target, window, cx);
+                    }
+                });
+            })
+            .detach();
         }
         Self
     }

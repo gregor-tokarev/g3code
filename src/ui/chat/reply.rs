@@ -60,6 +60,15 @@ pub(super) fn reply_lines(source: &str) -> Vec<(std::ops::Range<usize>, bool)> {
     lines
 }
 
+struct MarkdownViewCache {
+    view: Entity<TextViewState>,
+    last_source: String,
+    has_fence: bool,
+    hit_testable: bool,
+    marked: Vec<RangeHighlight>,
+    offsets: Offsets,
+}
+
 // The outer Markdown view treats a code fence as one opaque object. During
 // Select All, highlight the individual glyphs in each view instead of painting
 // a solid selection on top of the already rendered code and toolbar.
@@ -71,24 +80,64 @@ pub(super) fn markdown_view(
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<TextViewState>, bool) {
+    let hit_testable = cfg!(target_os = "linux") || quote.is_some();
     let state = window.use_keyed_state(id, cx, |_, cx| {
-        let view = cx.new(|cx| TextViewState::markdown(source, cx));
+        let view = cx.new(|cx| TextViewState::markdown(source, cx).hit_testable(hit_testable));
         let offsets = Offsets::default();
         if let Some((source, base, _)) = quote {
             source.observe(&view, base, offsets.clone(), cx);
         }
-        (view, Vec::<RangeHighlight>::new(), offsets)
+        MarkdownViewCache {
+            view,
+            last_source: source.to_owned(),
+            has_fence: source.contains("```") || source.contains("~~~"),
+            hit_testable,
+            marked: Vec::new(),
+            offsets,
+        }
     });
-    let (view, marked, offsets) = state.read(cx).clone();
-    if let Some((_, _, inserted)) = quote {
-        *offsets.0.borrow_mut() = inserted.clone();
-    }
-    view.update(cx, |view, cx| {
-        view.set_text(source, cx);
-        view.set_hit_testable(cfg!(target_os = "linux") || quote.is_some(), cx);
-    });
-    let selected = (source.contains("```") || source.contains("~~~"))
-        && view.read(cx).selected_source_range() == Some(0..source.len());
+    let (view, text_changed, hit_changed, has_fence) = {
+        let cache = state.read(cx);
+        if let Some((_, _, inserted)) = quote {
+            let mut guard = cache.offsets.0.borrow_mut();
+            if !Arc::ptr_eq(&*guard, inserted) {
+                *guard = inserted.clone();
+            }
+        }
+        (
+            cache.view.clone(),
+            cache.last_source.as_str() != source,
+            cache.hit_testable != hit_testable,
+            cache.has_fence,
+        )
+    };
+    let has_fence = if text_changed || hit_changed {
+        let new_has_fence = if text_changed {
+            source.contains("```") || source.contains("~~~")
+        } else {
+            has_fence
+        };
+        view.update(cx, |view, cx| {
+            if text_changed {
+                view.set_text(source, cx);
+            }
+            if hit_changed {
+                view.set_hit_testable(hit_testable, cx);
+            }
+        });
+        state.update(cx, |cache, _| {
+            if text_changed {
+                cache.last_source.clear();
+                cache.last_source.push_str(source);
+                cache.has_fence = new_has_fence;
+            }
+            cache.hit_testable = hit_testable;
+        });
+        new_has_fence
+    } else {
+        has_fence
+    };
+    let selected = has_fence && view.read(cx).selected_source_range() == Some(0..source.len());
     let mut marks = Vec::new();
     if let Some((source, base, _)) = quote
         && let Some(span) = &source.flash
@@ -109,7 +158,7 @@ pub(super) fn markdown_view(
             marks = vec![RangeHighlight::new(0..rendered.len(), color)];
         }
     }
-    if marks != marked {
+    if state.read(cx).marked != marks {
         view.update(cx, |view, cx| {
             if marks.is_empty() {
                 view.clear_range_highlights(cx);
@@ -117,15 +166,21 @@ pub(super) fn markdown_view(
                 let _ = view.set_range_highlights(marks.clone(), cx);
             }
         });
-        state.update(cx, |state, _| state.1 = marks);
+        state.update(cx, |cache, _| cache.marked = marks);
     }
     (view, selected)
+}
+
+#[derive(Default)]
+struct TranscriptState {
+    views: Vec<(usize, WeakEntity<TextViewState>)>,
+    select_all: bool,
 }
 
 // Message bodies are independent TextViews. Keep a scope per rendered
 // timeline so Select All cannot pull in the composer, sidebar or other chat.
 #[derive(Clone, Default)]
-pub(super) struct Transcript(Rc<RefCell<Vec<WeakEntity<TextViewState>>>>);
+pub(super) struct Transcript(Rc<RefCell<TranscriptState>>);
 
 // Keep GPUI's rendered text (including inline formatting, links and code),
 // replacing only the separators supplied by the renderer. In a desktop copy
@@ -188,10 +243,50 @@ fn transcript_text(view: &TextViewState) -> String {
 }
 
 impl Transcript {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn is_select_all_flag(&self) -> bool {
+        self.0.borrow().select_all
+    }
+
+    pub(super) fn is_select_all(&self, cx: &App) -> bool {
+        let mut state = self.0.borrow_mut();
+        if !state.select_all {
+            return false;
+        }
+        let still_all = !state.views.is_empty()
+            && state.views.iter().all(|(_, weak)| {
+                weak.upgrade().is_none_or(|view| {
+                    let view = view.read(cx);
+                    view.selected_source_range() == Some(0..view.rendered_text().source().len())
+                })
+            });
+        if !still_all {
+            state.select_all = false;
+        }
+        state.select_all
+    }
+
+    fn register(&self, order: usize, view: &Entity<TextViewState>) {
+        let weak = view.downgrade();
+        let mut state = self.0.borrow_mut();
+        if state.views.iter().any(|(o, w)| *o == order && *w == weak) {
+            return;
+        }
+        state
+            .views
+            .retain(|(o, w)| *o != order && w.upgrade().is_some());
+        let pos = state.views.partition_point(|(o, _)| *o < order);
+        state.views.insert(pos, (order, weak));
+    }
+
     pub fn contains_selection(&self, view: &Entity<TextViewState>, cx: &App) -> bool {
-        let views = self.0.borrow();
-        views.contains(&view.downgrade())
-            && views.iter().all(|weak| {
+        let state = self.0.borrow();
+        let weak = view.downgrade();
+        state.views.iter().any(|(_, w)| *w == weak)
+            && state.views.iter().all(|(_, weak)| {
                 weak.upgrade().is_some_and(|view| {
                     let view = view.read(cx);
                     view.selected_source_range() == Some(0..view.rendered_text().source().len())
@@ -201,11 +296,12 @@ impl Transcript {
 
     fn actions(
         &self,
+        order: usize,
         body: Div,
         view: &Entity<TextViewState>,
         workspace: WeakEntity<Workspace>,
     ) -> Div {
-        self.0.borrow_mut().push(view.downgrade());
+        self.register(order, view);
         let transcript = self.clone();
         let focus = view.clone();
         let current = view.clone();
@@ -216,7 +312,17 @@ impl Transcript {
             }
             let _ = workspace.update(cx, |this, cx| {
                 this.citations.select_transcript(transcript.clone());
-                for entity in transcript.0.borrow().iter().filter_map(WeakEntity::upgrade) {
+                let entities: Vec<_> = {
+                    let mut state = transcript.0.borrow_mut();
+                    state.select_all = true;
+                    state.views.retain(|(_, w)| w.upgrade().is_some());
+                    state
+                        .views
+                        .iter()
+                        .filter_map(|(_, w)| w.upgrade())
+                        .collect()
+                };
+                for entity in entities {
                     entity.update(cx, |v, cx| v.select_all(cx));
                 }
                 cx.notify();
@@ -240,8 +346,9 @@ impl Transcript {
             let text = selected
                 .0
                 .borrow()
+                .views
                 .iter()
-                .filter_map(WeakEntity::upgrade)
+                .filter_map(|(_, w)| w.upgrade())
                 .map(|view| transcript_text(view.read(cx)))
                 .filter(|text| !text.is_empty())
                 .collect::<Vec<_>>()
@@ -256,6 +363,7 @@ impl Transcript {
 
 #[derive(gpui::IntoElement)]
 pub(super) struct ChatText {
+    pub order: usize,
     pub find: Option<find::FindMessage>,
     pub transcript: Transcript,
     pub source: SharedString,
@@ -622,149 +730,72 @@ fn quote_offsets(examples: &mut CodeExamples, inserted: &[usize]) {
     }
 }
 
-impl RenderOnce for ChatText {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let weak = self.weak.clone();
-        // Remember per-block choices on the message, outside both versions
-        // of the Markdown view. A query can switch between them every key.
-        let mut examples = self.examples;
-        // Inter's default 14px line centers one pixel lower in GPUI on
-        // Linux. Only move the prose, leaving independent code cards fixed.
-        let prose_offset = if cfg!(target_os = "linux")
-            && self.font == 14.
-            && window.text_style().font_family.as_str() == "Inter Variable"
-        {
-            px(-1.)
-        } else {
-            px(0.)
-        };
-        // Indented code has no fence. It still needs its toolbar when the
-        // only match is in surrounding prose.
-        let wraps = (self.source.contains("```")
-            || self.source.contains("~~~")
-            || self.source.contains("    ")
-            || self.source.contains('\t')
-            || self.find.as_ref().is_some_and(|find| !find.code.is_empty()))
-        .then(|| {
-            window.use_keyed_state(format!("chat-wrap-{}", examples.owner), cx, |_, _| {
-                HashMap::new()
-            })
-        });
-        if let Some(mut find) = self.find {
-            let source_len = self.source.trim_end().len();
-            quote_offsets(&mut examples, &find.inserted);
-            let quote = examples.quote.clone();
-            let inserted: Arc<[usize]> = std::mem::take(&mut find.inserted).into();
-            let examples = wraps.map(|wraps| {
-                examples.chat = Some(ChatSelection {
-                    workspace: weak,
-                    inserted: inserted.clone(),
-                    selected: false,
-                    flash: None,
-                    prose_offset,
-                    source_len,
-                    matches: std::mem::take(&mut find.code).into(),
-                    wraps: Some(wraps),
-                });
-                examples
-            });
-            let flash = quote.as_ref().and_then(|s| s.flash.clone());
-            let (view, mut body) = find.render(examples, flash, window, cx);
-            if let Some(quote) = quote {
-                // Observe the search view once. Its inserted mark tags move
-                // between queries, while citations refer to the original text.
-                let offsets =
-                    window.use_keyed_state(("find-quote", view.entity_id()), cx, |_, cx| {
-                        let offsets = Offsets::default();
-                        quote.observe(&view, 0, offsets.clone(), cx);
-                        offsets
-                    });
-                *offsets.read(cx).0.borrow_mut() = inserted.clone();
-                body = quote.word_actions(body, &view, inserted);
-            }
-            return body.top(prose_offset).into_any_element();
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ChatTextStyleKey {
+    dark: bool,
+    body: [u32; 4],
+    heading: u32,
+    selection: [u32; 4],
+    font_bits: u32,
+    rem_bits: u32,
+    starts_h2: bool,
+    marker_pb_bits: Option<u32>,
+}
+
+fn hsla_bits(color: Hsla) -> [u32; 4] {
+    [
+        color.h.to_bits(),
+        color.s.to_bits(),
+        color.l.to_bits(),
+        color.a.to_bits(),
+    ]
+}
+
+fn cached_text_view_style(
+    theme: &Theme,
+    body: Hsla,
+    heading: Rgba,
+    selection: Hsla,
+    font: f32,
+    rem: Pixels,
+    starts_h2: bool,
+    marker_pb: Option<f32>,
+) -> TextViewStyle {
+    thread_local! {
+        static CACHE: RefCell<HashMap<ChatTextStyleKey, TextViewStyle>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = ChatTextStyleKey {
+        dark: theme.is_dark(),
+        body: hsla_bits(body),
+        heading: u32::from(heading),
+        selection: hsla_bits(selection),
+        font_bits: font.to_bits(),
+        rem_bits: f32::from(rem).to_bits(),
+        starts_h2,
+        marker_pb_bits: marker_pb.map(f32::to_bits),
+    };
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(style) = cache.get(&key) {
+            return style.clone();
         }
-        let (source, inserted) = self.math.mapped_source(self.source);
-        let parse = || {
-            let links = links::Links::new(&source, self.math.enabled());
-            let lists = Rc::new(ListLayout::parse(&links.source));
-            (source.clone(), self.math.enabled(), links, lists)
-        };
-        let layout =
-            window.use_keyed_state(format!("chat-list-{}", examples.owner), cx, |_, _| parse());
-        if layout.read(cx).0 != source || layout.read(cx).1 != self.math.enabled() {
-            layout.update(cx, |state, _| *state = parse());
+        if cache.len() >= 32 {
+            cache.clear();
         }
-        let (_, _, links, lists) = layout.read(cx).clone();
-        let source = links.source.clone();
-        let starts_h2 = source.trim_start().starts_with("## ");
-        let inserted = links.offsets(inserted);
-        quote_offsets(&mut examples, &inserted);
-        let inserted = inserted.into();
-        let flash = examples.flash.then(|| {
-            let accent = weak
-                .upgrade()
-                .map_or(rgb(0x346bf1), |owner| owner.read(cx).settings_accent());
-            reply_highlight(&examples.owner, accent, window, cx)
-        });
-        let (view, selected) = markdown_view(
-            format!("chat-body-{}", examples.owner),
-            &source,
-            flash,
-            examples.quote.as_ref().map(|s| (s, 0, &inserted)),
-            window,
-            cx,
-        );
-        let chat = ChatSelection {
-            workspace: self.weak.clone(),
-            inserted,
-            selected,
-            flash,
-            prose_offset,
-            source_len: source.trim_end().len(),
-            matches: Default::default(),
-            wraps,
-        };
-        let quote = examples.quote.clone();
-        examples.chat = Some(chat.clone());
-        let theme = Theme::global(cx);
-        let span = view.read(cx).selected_source_range();
-        // The desktop's selection picks up the color of the prompt bubble.
-        // On light backgrounds the overlay also repaints the text in white.
-        let prompt = self.background.is_none();
-        let light_selection = span.clone().filter(|range| {
-            cfg!(target_os = "linux")
-                && !theme.is_dark()
-                && !selected
-                && !range.is_empty()
-                && source
-                    .get(range.clone())
-                    .is_some_and(|text| !text.contains('\n'))
-        });
-        let selected_links = links.selected(span.as_ref());
-        let globes = links.plugin(
-            self.weak.clone(),
-            view.downgrade(),
-            self.background.map(Into::into),
-            span,
-        );
-        let body = window.text_style().color;
-        let font = self.font;
-        let heading = self.foreground;
+        let mut marker = StyleRefinement::default().text_color(body);
+        if let Some(pb) = marker_pb {
+            marker = marker.pb(px(pb));
+        }
+        let link_color = links::color(theme);
         let style = TextViewStyle::default()
             .with_dark(theme.is_dark())
             .with_foreground(body)
-            .with_link(links::color(theme))
-            .with_link_hover(links::color(theme))
-            .with_selection(if selected {
-                transparent_black()
-            } else if cfg!(target_os = "linux") && theme.is_dark() && prompt {
-                rgba(0x0041c6cc).into()
-            } else {
-                theme.selection
-            })
+            .with_link(link_color)
+            .with_link_hover(link_color)
+            .with_selection(selection)
             .with_muted_foreground(body)
-            .with_paragraph_gap(rems(font * 0.75 / f32::from(window.rem_size())))
+            .with_paragraph_gap(rems(font * 0.75 / f32::from(rem)))
             .with_heading(move |level| {
                 let size = match level {
                     1 => 20.,
@@ -811,58 +842,291 @@ impl RenderOnce for ChatText {
                     .px(px(10.))
                     .mx(px(-10.))
                     .border_color(transparent_black()),
+            )
+            .with_list_style(marker)
+            .with_inline_code_style(
+                StyleRefinement::default()
+                    .bg(rgba(0x88888833))
+                    .px(px(5.))
+                    .py(px(2.))
+                    .rounded(px(3.))
+                    .text_size(px(font * 0.85)),
             );
+        cache.insert(key, style.clone());
+        style
+    })
+}
+
+struct ChatDerived {
+    raw: SharedString,
+    math_enabled: bool,
+    links: links::Links,
+    lists: Rc<ListLayout>,
+    inserted: Arc<[usize]>,
+    starts_h2: bool,
+    has_code: bool,
+}
+
+impl ChatDerived {
+    fn build(raw: SharedString, math: math::Math) -> Self {
+        let math_enabled = math.enabled();
+        let has_code = raw.contains("```")
+            || raw.contains("~~~")
+            || raw.contains("    ")
+            || raw.contains('\t');
+        let (mapped, math_inserted) = math.mapped_source(raw.clone());
+        let links = links::Links::new(&mapped, math_enabled);
+        let lists = Rc::new(ListLayout::parse(&links.source));
+        let starts_h2 = links.source.trim_start().starts_with("## ");
+        let inserted: Arc<[usize]> = links.offsets(math_inserted).into();
+        Self {
+            raw,
+            math_enabled,
+            links,
+            lists,
+            inserted,
+            starts_h2,
+            has_code,
+        }
+    }
+}
+
+struct ChatTextProps {
+    order: usize,
+    transcript: Transcript,
+    source: SharedString,
+    owner: String,
+    quote: Option<citation::Source>,
+    wrap: bool,
+    math: math::Math,
+    flash: bool,
+    shell: Option<(WeakEntity<Workspace>, Id)>,
+    weak: WeakEntity<Workspace>,
+    font: f32,
+    foreground: Rgba,
+    background: Option<Rgba>,
+}
+
+impl ChatTextProps {
+    fn from_chat_text(text: ChatText) -> Self {
+        Self {
+            order: text.order,
+            transcript: text.transcript,
+            source: text.source,
+            owner: text.examples.owner,
+            quote: text.examples.quote,
+            wrap: text.examples.wrap,
+            math: text.math,
+            flash: text.examples.flash,
+            shell: text.examples.shell,
+            weak: text.weak,
+            font: text.font,
+            foreground: text.foreground,
+            background: text.background,
+        }
+    }
+
+    fn matches(&self, other: &ChatText) -> bool {
+        self.order == other.order
+            && self.transcript.ptr_eq(&other.transcript)
+            && self.font.to_bits() == other.font.to_bits()
+            && self.foreground == other.foreground
+            && self.background == other.background
+            && self.math.enabled() == other.math.enabled()
+            && self.wrap == other.examples.wrap
+            && self.flash == other.examples.flash
+            && self.shell.as_ref().map(|(_, id)| *id)
+                == other.examples.shell.as_ref().map(|(_, id)| *id)
+            && match (&self.quote, &other.examples.quote) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.thread == b.thread && a.message == b.message && a.flash == b.flash
+                }
+                _ => false,
+            }
+            && ((self.source.as_ptr() == other.source.as_ptr()
+                && self.source.len() == other.source.len())
+                || self.source == other.source)
+    }
+}
+
+struct ChatTextView {
+    props: ChatTextProps,
+    derived: ChatDerived,
+    wraps: Option<Entity<HashMap<usize, bool>>>,
+}
+
+impl ChatTextView {
+    fn new(text: ChatText) -> Self {
+        let derived = ChatDerived::build(text.source.clone(), text.math);
+        Self {
+            props: ChatTextProps::from_chat_text(text),
+            derived,
+            wraps: None,
+        }
+    }
+
+    fn matches(&self, other: &ChatText) -> bool {
+        self.props.matches(other)
+    }
+
+    fn update_props(&mut self, text: ChatText) {
+        let raw_changed = self.derived.math_enabled != text.math.enabled()
+            || !((self.derived.raw.as_ptr() == text.source.as_ptr()
+                && self.derived.raw.len() == text.source.len())
+                || self.derived.raw == text.source);
+        if raw_changed {
+            self.derived = ChatDerived::build(text.source.clone(), text.math);
+        }
+        self.props = ChatTextProps::from_chat_text(text);
+    }
+}
+
+impl Render for ChatTextView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = self.props.weak.clone();
+        // Inter's default 14px line centers one pixel lower in GPUI on
+        // Linux. Only move the prose, leaving independent code cards fixed.
+        let prose_offset = if cfg!(target_os = "linux")
+            && self.props.font == 14.
+            && window.text_style().font_family.as_str() == "Inter Variable"
+        {
+            px(-1.)
+        } else {
+            px(0.)
+        };
+        let mut examples = CodeExamples {
+            chat: None,
+            quote: self.props.quote.clone(),
+            owner: self.props.owner.clone(),
+            wrap: self.props.wrap,
+            math: self.props.math.enabled(),
+            flash: self.props.flash,
+            shell: self.props.shell.clone(),
+        };
+        let links = &self.derived.links;
+        let lists = self.derived.lists.clone();
+        let source = links.source.clone();
+        let starts_h2 = self.derived.starts_h2;
+        let inserted = self.derived.inserted.clone();
+        quote_offsets(&mut examples, &inserted);
+        let flash = examples.flash.then(|| {
+            let accent = weak
+                .upgrade()
+                .map_or(rgb(0x346bf1), |owner| owner.read(cx).settings_accent());
+            reply_highlight(&examples.owner, accent, window, cx)
+        });
+        let (view, mut selected) = markdown_view(
+            format!("chat-body-{}", examples.owner),
+            &source,
+            flash,
+            examples.quote.as_ref().map(|s| (s, 0, &inserted)),
+            window,
+            cx,
+        );
+        if self.props.transcript.is_select_all_flag()
+            && !source.is_empty()
+            && view.read(cx).selected_source_range() != Some(0..source.len())
+        {
+            view.update(cx, |v, cx| v.select_all(cx));
+            selected = source.contains("```") || source.contains("~~~");
+        }
+        let chat = ChatSelection {
+            workspace: weak.clone(),
+            inserted,
+            selected,
+            flash,
+            prose_offset,
+            source_len: source.trim_end().len(),
+            matches: Default::default(),
+            wraps: self.wraps.clone(),
+        };
+        let quote = examples.quote.clone();
+        examples.chat = Some(chat.clone());
+        let theme = Theme::global(cx);
+        let span = view.read(cx).selected_source_range();
+        // The desktop's selection picks up the color of the prompt bubble.
+        // On light backgrounds the overlay also repaints the text in white.
+        let prompt = self.props.background.is_none();
+        let light_selection = span.clone().filter(|range| {
+            cfg!(target_os = "linux")
+                && !theme.is_dark()
+                && !selected
+                && !range.is_empty()
+                && source
+                    .get(range.clone())
+                    .is_some_and(|text| !text.contains('\n'))
+        });
+        let selected_links = links.selected(span.as_ref());
+        let globes = links.plugin(
+            weak.clone(),
+            view.downgrade(),
+            self.props.background.map(Into::into),
+            span,
+        );
+        let body = window.text_style().color;
+        let font = self.props.font;
+        let heading = self.props.foreground;
+        let selection_color = if selected {
+            transparent_black()
+        } else if cfg!(target_os = "linux") && theme.is_dark() && prompt {
+            rgba(0x0041c6cc).into()
+        } else {
+            theme.selection
+        };
         let show_markers = !lists.markers.is_empty() && examples.quote.is_some();
-        let mut marker = StyleRefinement::default().text_color(body);
-        if !lists.nested.is_empty() {
+        let marker_pb = (!lists.nested.is_empty()).then(|| {
             // TextView uses a single marker style for every level. Share the
             // space above and below each sublist among the marker rows.
             let gap = (lists.nested.len() as f32 * 1.5 / lists.prefixes.max(1) as f32).min(0.375);
-            marker = marker.pb(px(font * gap));
-        }
+            font * gap
+        });
+        let style = cached_text_view_style(
+            theme,
+            body,
+            heading,
+            selection_color,
+            font,
+            window.rem_size(),
+            starts_h2,
+            marker_pb,
+        );
         let decoration = globes.clone();
         let text = TextView::new(&view)
-        .style(style)
-        .selection_format(SelectionFormat::SourceAcrossStyles)
-        .table_actions(table::actions)
-        .markdown_extensions(
-            self.math.extensions(
-                kit::component::text::MarkdownExtensions::default()
-                    .plugin(globes.clone())
-                    .plugin(examples),
-            ),
-        )
-        .markdown_block_parser(|node, context| {
-            matches!(node, markdown::mdast::Node::ThematicBreak(_)).then(|| {
-                kit::component::text::MarkdownNode::new("chat-rule", ())
-                    .markdown(context.node_source(node).unwrap_or("---").to_owned())
+            .style(style)
+            .selection_format(SelectionFormat::SourceAcrossStyles)
+            .table_actions(table::actions)
+            .markdown_extensions(
+                self.props.math.extensions(
+                    kit::component::text::MarkdownExtensions::default()
+                        .plugin(globes.clone())
+                        .plugin(examples),
+                ),
+            )
+            .markdown_block_parser(|node, context| {
+                matches!(node, markdown::mdast::Node::ThematicBreak(_)).then(|| {
+                    kit::component::text::MarkdownNode::new("chat-rule", ())
+                        .markdown(context.node_source(node).unwrap_or("---").to_owned())
+                })
             })
-        })
-        .markdown_block_renderer("chat-rule", move |_, _, _| {
-            div().h(px(1.)).w_full().bg(body.opacity(0.75))
-        })
-        .list_style(marker)
-        .inline_code_style(
-            StyleRefinement::default()
-                .bg(rgba(0x88888833))
-                .px(px(5.))
-                .py(px(2.))
-                .rounded(px(3.))
-                .text_size(px(self.font * 0.85)),
-        )
-        .link(move |link, _| (!selected_links.contains(&link.url)).then(|| link.clone()))
-        .link_tooltip(move |url, window, cx| globes.hint(url, window, cx))
-        .on_link_click(move |url, event, window, cx| {
-            if matches!(event, ClickEvent::Mouse(click) if click.up.button == MouseButton::Right) {
-                return;
-            }
-            let _ = weak.update(cx, |this, cx| this.open_content_url(url, window, cx));
-        })
-        .selectable(true);
-        let workspace = self.weak;
+            .markdown_block_renderer("chat-rule", move |_, _, _| {
+                div().h(px(1.)).w_full().bg(body.opacity(0.75))
+            })
+            .link(move |link, _| (!selected_links.contains(&link.url)).then(|| link.clone()))
+            .link_tooltip(move |url, window, cx| globes.hint(url, window, cx))
+            .on_link_click(move |url, event, window, cx| {
+                if matches!(event, ClickEvent::Mouse(click) if click.up.button == MouseButton::Right)
+                {
+                    return;
+                }
+                let _ = weak.update(cx, |this, cx| this.open_content_url(url, window, cx));
+            })
+            .selectable(true);
+        let workspace = self.props.weak.clone();
         // Select All belongs to the whole conversation. Let it handle
         // Copy before one message normalizes selected Markdown links.
-        let body_view = self.transcript.actions(
+        let body_view = self.props.transcript.actions(
+            self.props.order,
             div()
                 .relative()
                 .top(prose_offset)
@@ -879,7 +1143,7 @@ impl RenderOnce for ChatText {
                     ))
                 })
                 .when_some(
-                    self.background.filter(|_| flash.is_some() && !selected),
+                    self.props.background.filter(|_| flash.is_some() && !selected),
                     |s, bg| {
                         s.child(find::mark_overlay(
                             &view,
@@ -892,7 +1156,7 @@ impl RenderOnce for ChatText {
                     },
                 ),
             &view,
-            workspace.clone(),
+            workspace,
         );
         let body_view = chat.menu(body_view, &view, None, window, cx);
         let body_view = decoration
@@ -905,6 +1169,7 @@ impl RenderOnce for ChatText {
         }
         let selection = view.clone();
         let copy = lists.clone();
+        let list_bg = self.props.background;
         body_view
             .capture_action(move |_: &kit::base::input::Copy, window, cx| {
                 let view = selection.read(cx);
@@ -919,8 +1184,8 @@ impl RenderOnce for ChatText {
                 canvas(
                     |_, _, _| (),
                     move |_, _, window, cx| {
-                        if let Some(workspace) = workspace.upgrade() {
-                            lists.paint(view.read(cx), body, workspace.read(cx).bg(), font, window);
+                        if let Some(bg) = list_bg {
+                            lists.paint(view.read(cx), body, bg, font, window);
                         }
                     },
                 )
@@ -928,6 +1193,105 @@ impl RenderOnce for ChatText {
                 .inset_0(),
             )
             .into_any_element()
+    }
+}
+
+impl RenderOnce for ChatText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(mut find) = self.find {
+            let weak = self.weak.clone();
+            // Remember per-block choices on the message, outside both versions
+            // of the Markdown view. A query can switch between them every key.
+            let mut examples = self.examples;
+            // Inter's default 14px line centers one pixel lower in GPUI on
+            // Linux. Only move the prose, leaving independent code cards fixed.
+            let prose_offset = if cfg!(target_os = "linux")
+                && self.font == 14.
+                && window.text_style().font_family.as_str() == "Inter Variable"
+            {
+                px(-1.)
+            } else {
+                px(0.)
+            };
+            // Indented code has no fence. It still needs its toolbar when the
+            // only match is in surrounding prose.
+            let wraps = (self.source.contains("```")
+                || self.source.contains("~~~")
+                || self.source.contains("    ")
+                || self.source.contains('\t')
+                || !find.code.is_empty())
+            .then(|| {
+                window.use_keyed_state(format!("chat-wrap-{}", examples.owner), cx, |_, _| {
+                    HashMap::new()
+                })
+            });
+            let source_len = self.source.trim_end().len();
+            quote_offsets(&mut examples, &find.inserted);
+            let quote = examples.quote.clone();
+            let inserted: Arc<[usize]> = std::mem::take(&mut find.inserted).into();
+            let examples = wraps.map(|wraps| {
+                examples.chat = Some(ChatSelection {
+                    workspace: weak,
+                    inserted: inserted.clone(),
+                    selected: false,
+                    flash: None,
+                    prose_offset,
+                    source_len,
+                    matches: std::mem::take(&mut find.code).into(),
+                    wraps: Some(wraps),
+                });
+                examples
+            });
+            let flash = quote.as_ref().and_then(|s| s.flash.clone());
+            let (view, mut body) = find.render(examples, flash, window, cx);
+            if let Some(quote) = quote {
+                // Observe the search view once. Its inserted mark tags move
+                // between queries, while citations refer to the original text.
+                let offsets =
+                    window.use_keyed_state(("find-quote", view.entity_id()), cx, |_, cx| {
+                        let offsets = Offsets::default();
+                        quote.observe(&view, 0, offsets.clone(), cx);
+                        offsets
+                    });
+                *offsets.read(cx).0.borrow_mut() = inserted.clone();
+                body = quote.word_actions(body, &view, inserted);
+            }
+            return body.top(prose_offset).into_any_element();
+        }
+        let owner = self.examples.owner.clone();
+        let mut incoming = Some(self);
+        let mut created = false;
+        let view_entity = window.use_keyed_state(format!("chat-text-view-{owner}"), cx, |_, _| {
+            created = true;
+            ChatTextView::new(incoming.take().unwrap())
+        });
+        let mut changed = false;
+        if let Some(text) = incoming
+            && !view_entity.read(cx).matches(&text)
+        {
+            changed = true;
+            view_entity.update(cx, |view, cx| {
+                view.update_props(text);
+                cx.notify();
+            });
+        }
+        // Keep per-block wrap choices outside both versions of the Markdown
+        // view so Find queries preserve local wrap toggles.
+        let has_code = view_entity.read(cx).derived.has_code;
+        let wraps = has_code.then(|| {
+            window.use_keyed_state(format!("chat-wrap-{owner}"), cx, |_, _| HashMap::new())
+        });
+        if view_entity.read(cx).wraps.as_ref().map(Entity::entity_id)
+            != wraps.as_ref().map(Entity::entity_id)
+        {
+            view_entity.update(cx, |view, cx| {
+                view.wraps = wraps;
+                if !created && !changed {
+                    cx.notify();
+                }
+            });
+        }
+        view_entity.into_any_element()
     }
 }
 

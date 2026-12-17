@@ -16,6 +16,18 @@ pub(in crate::ui) struct Citations {
 }
 
 impl Citations {
+    pub(in crate::ui) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.selection.is_some().hash(&mut h);
+        self.editor.is_some().hash(&mut h);
+        self.flash
+            .as_ref()
+            .map(|(id, r, _)| (*id, r.start, r.end))
+            .hash(&mut h);
+        h.finish()
+    }
+
     // Only a pencil edit anchors the popover to a visible draft token.
     // A new citation stays anchored to the source text in the reply.
     pub(in crate::ui) fn edited_token_span(&self, thread: Id) -> Option<Range<usize>> {

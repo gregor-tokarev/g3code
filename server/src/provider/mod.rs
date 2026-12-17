@@ -31,57 +31,61 @@ const PROVIDERS: &[(&str, &str, &str, &[&str])] = &[
     ("fx", "fx", "fx", &["acp"]),
 ];
 
-pub fn discover(mut custom: Vec<Provider>, db: &crate::store::Store) -> Result<Vec<Provider>> {
-    for provider in &mut custom {
-        provider.installed = which::which(&provider.executable).is_ok();
-    }
-    // The bundled catalog is derived from T3's provider/model-manifest.json.
-    // Include only options the local adapters can actually send.
-    #[derive(serde::Deserialize)]
-    struct Model {
-        id: String,
-        label: Option<String>,
-        efforts: Option<Vec<String>>,
-        default_effort: Option<String>,
-    }
-    let mut models: std::collections::BTreeMap<String, Vec<Model>> =
-        serde_json::from_str(include_str!("models.json")).expect("model manifest");
-    let mut providers: Vec<_> = PROVIDERS
-        .iter()
-        .map(|&(name, executable, key, args)| {
-            let mut provider = Provider {
-                health: Default::default(),
-                arguments: args.iter().map(|v| v.to_string()).collect(),
-                custom: false,
-                driver: None,
-                auth_method: None,
-                name: name.into(),
-                executable: executable.into(),
-                installed: which::which(executable).is_ok(),
-                ready: false,
-                version: None,
-                efforts: Default::default(),
-                default_efforts: Default::default(),
-                model_labels: Default::default(),
-                controls: Default::default(),
-                effort_descriptions: Default::default(),
-                models: vec![],
-            };
-            for model in models.remove(key).unwrap_or_default() {
-                if let Some(label) = model.label {
-                    provider.model_labels.insert(model.id.clone(), label);
+fn bundled_providers() -> &'static [Provider] {
+    static BUNDLED: OnceLock<Vec<Provider>> = OnceLock::new();
+    BUNDLED.get_or_init(|| {
+        // The bundled catalog is derived from T3's provider/model-manifest.json.
+        // Include only options the local adapters can actually send.
+        #[derive(serde::Deserialize)]
+        struct Model {
+            id: String,
+            label: Option<String>,
+            efforts: Option<Vec<String>>,
+            default_effort: Option<String>,
+        }
+        let mut models: std::collections::BTreeMap<String, Vec<Model>> =
+            serde_json::from_str(include_str!("models.json")).expect("model manifest");
+        PROVIDERS
+            .iter()
+            .map(|&(name, executable, key, args)| {
+                let mut provider = Provider {
+                    health: Default::default(),
+                    arguments: args.iter().map(|v| v.to_string()).collect(),
+                    custom: false,
+                    driver: None,
+                    auth_method: None,
+                    name: name.into(),
+                    executable: executable.into(),
+                    installed: false,
+                    ready: false,
+                    version: None,
+                    efforts: Default::default(),
+                    default_efforts: Default::default(),
+                    model_labels: Default::default(),
+                    controls: Default::default(),
+                    effort_descriptions: Default::default(),
+                    models: vec![],
+                };
+                for model in models.remove(key).unwrap_or_default() {
+                    if let Some(label) = model.label {
+                        provider.model_labels.insert(model.id.clone(), label);
+                    }
+                    if let Some(levels) = model.efforts {
+                        provider.efforts.insert(model.id.clone(), levels);
+                    }
+                    if let Some(level) = model.default_effort {
+                        provider.default_efforts.insert(model.id.clone(), level);
+                    }
+                    provider.models.push(model.id);
                 }
-                if let Some(levels) = model.efforts {
-                    provider.efforts.insert(model.id.clone(), levels);
-                }
-                if let Some(level) = model.default_effort {
-                    provider.default_efforts.insert(model.id.clone(), level);
-                }
-                provider.models.push(model.id);
-            }
-            provider
-        })
-        .collect();
+                provider
+            })
+            .collect()
+    })
+}
+
+fn assemble_providers(mut custom: Vec<Provider>) -> Vec<Provider> {
+    let mut providers = bundled_providers().to_vec();
     // Additional instances inherit the bundled catalog, never the live cache
     // of the account that happened to be active when they were created.
     for instance in &mut custom {
@@ -100,6 +104,11 @@ pub fn discover(mut custom: Vec<Provider>, db: &crate::store::Store) -> Result<V
         }
     }
     providers.extend(custom);
+    providers
+}
+
+pub fn discover(custom: Vec<Provider>, db: &crate::store::Store) -> Result<Vec<Provider>> {
+    let mut providers = assemble_providers(custom);
     for p in &mut providers {
         if matches!(p.driver_name(), "Codex" | "Claude") {
             let runtime = Runtime::load(db, p)?;
@@ -107,6 +116,8 @@ pub fn discover(mut custom: Vec<Provider>, db: &crate::store::Store) -> Result<V
             if p.installed && p.driver_name() == "Codex" {
                 load_codex_catalog(p, &runtime);
             }
+        } else {
+            p.installed = which::which(&p.executable).is_ok();
         }
     }
     Ok(providers)
@@ -147,7 +158,7 @@ pub(super) async fn installed_version(runtime: &Runtime) -> Option<String> {
 
 // Use only the public model and reasoning metadata. The CLI refreshes this
 // cache on its own schedule. Missing caches fall back to the bundled manifest.
-fn load_codex_catalog(provider: &mut Provider, runtime: &Runtime) {
+pub(super) fn load_codex_catalog(provider: &mut Provider, runtime: &Runtime) -> bool {
     use std::path::PathBuf;
     let Some(home) = runtime
         .env
@@ -163,14 +174,14 @@ fn load_codex_catalog(provider: &mut Provider, runtime: &Runtime) {
                 .map(|p| p.join(".codex"))
         })
     else {
-        return;
+        return false;
     };
     let path = home.join("models_cache.json");
     if !path
         .metadata()
         .is_ok_and(|m| m.is_file() && m.len() < 16 * 1024 * 1024)
     {
-        return;
+        return false;
     }
     #[derive(serde::Deserialize)]
     struct Catalog {
@@ -180,9 +191,9 @@ fn load_codex_catalog(provider: &mut Provider, runtime: &Runtime) {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Catalog>(&bytes).ok())
     else {
-        return;
+        return false;
     };
-    apply_codex_models(provider, catalog.models);
+    apply_codex_models(provider, catalog.models)
 }
 
 // The on-disk cache and app-server list use different spellings for the
@@ -226,7 +237,7 @@ struct Reasoning {
     description: Option<String>,
 }
 
-fn apply_codex_models(provider: &mut Provider, catalog: Vec<CodexModel>) {
+fn apply_codex_models(provider: &mut Provider, catalog: Vec<CodexModel>) -> bool {
     let mut models = std::collections::HashSet::new();
     let mut entries = catalog
         .into_iter()
@@ -239,7 +250,7 @@ fn apply_codex_models(provider: &mut Provider, catalog: Vec<CodexModel>) {
         })
         .peekable();
     if entries.peek().is_none() {
-        return;
+        return false;
     }
     provider.models.clear();
     provider.controls.clear();
@@ -314,6 +325,7 @@ fn apply_codex_models(provider: &mut Provider, catalog: Vec<CodexModel>) {
         );
         provider.models.push(model.slug);
     }
+    true
 }
 
 pub enum Update {

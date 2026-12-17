@@ -11,7 +11,7 @@ mod restore;
 mod side;
 mod surfaces;
 mod syntax;
-pub(super) use syntax::search_spans;
+pub(super) use syntax::{diff_highlighter, search_spans};
 
 // Preserve the actual path for file operations. Desktop labels collapse
 // line breaks and tabs so a filename cannot occupy the following row.
@@ -808,8 +808,13 @@ impl Workspace {
                 } else {
                     editor.update(cx, |s, cx| s.focus(window, cx));
                 }
+                let initial_marks = if syntax::needs_async_highlight(&path, &text) {
+                    Vec::new()
+                } else {
+                    syntax::supplement(&path, &text, cx)
+                };
                 let syntax = editor.update(cx, |state, cx| {
-                    state.create_decorations_collection(syntax::supplement(&path, &text, cx), cx)
+                    state.create_decorations_collection(initial_marks, cx)
                 });
                 let mut reveal = if self.jump.take().as_ref() == Some(&path) {
                     let row = self
@@ -846,19 +851,22 @@ impl Workspace {
                     cx.notify();
                 })
                 .detach();
-                let previous = self.docs.insert(
-                    id,
-                    Document {
-                        path,
-                        editor,
-                        syntax,
-                        hash,
-                        saved: text,
-                        saving: None,
-                        autosave: Autosave::default(),
-                        review: None,
-                    },
-                );
+                let needs_async = syntax::needs_async_highlight(&path, &text);
+                let doc = Document {
+                    path,
+                    editor,
+                    syntax,
+                    syntax_task: std::cell::RefCell::new(None),
+                    hash,
+                    saved: text,
+                    saving: None,
+                    autosave: Autosave::default(),
+                    review: None,
+                };
+                if needs_async {
+                    doc.refresh_syntax(cx);
+                }
+                let previous = self.docs.insert(id, doc);
                 let files = &mut self.panel_state.files;
                 if !self.client.remote
                     && let Some(doc) = previous

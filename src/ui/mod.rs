@@ -43,45 +43,80 @@ use std::{
 };
 use terminal::Console;
 
-pub fn launch(client: Client, path: Option<PathBuf>) -> anyhow::Result<()> {
-    let path = if client.remote
+fn canonicalize_startup_path(
+    remote: bool,
+    path: Option<PathBuf>,
+) -> anyhow::Result<Option<PathBuf>> {
+    if remote
         || path
             .as_deref()
             .and_then(|p| p.to_str())
             .is_some_and(|p| p.starts_with("g3code://"))
     {
-        path
+        Ok(path)
     } else {
-        path.map(|p| p.canonicalize()).transpose()?
-    };
+        path.map(|p| p.canonicalize()).transpose().map_err(Into::into)
+    }
+}
+
+fn init_app(cx: &mut App) {
+    kit::init(cx);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new(
+        "ctrl-shift-z",
+        kit::base::input::Redo,
+        Some("Input"),
+    )]);
+    #[cfg(target_os = "linux")]
+    cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+    // Linux font selection needs a face for each weight to resolve bold text.
+    #[cfg(not(target_os = "macos"))]
+    let _ = cx.text_system().add_fonts(vec![
+        std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-400.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-500.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-600.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-700.ttf")),
+    ]);
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
+pub fn launch(client: Client, path: Option<PathBuf>) -> anyhow::Result<()> {
+    let path = canonicalize_startup_path(client.remote, path)?;
     kit::application().with_assets(ChromeAssets).run(move |cx| {
-        kit::init(cx);
-        #[cfg(not(target_os = "macos"))]
-        cx.bind_keys([KeyBinding::new(
-            "ctrl-shift-z",
-            kit::base::input::Redo,
-            Some("Input"),
-        )]);
-        #[cfg(target_os = "linux")]
-        cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
-        // Linux font selection needs a face for each weight to resolve bold text.
-        #[cfg(not(target_os = "macos"))]
-        let _ = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-400.ttf")),
-            std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-500.ttf")),
-            std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-600.ttf")),
-            std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-700.ttf")),
-        ]);
-        Theme::change(ThemeMode::Dark, None, cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        init_app(cx);
         open_workspace(client, path, cx).detach_and_log_err(cx);
-        cx.activate(true);
     });
+    Ok(())
+}
+
+pub fn launch_pending(
+    pending: crate::client::PendingDesktopClient,
+    path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let path = canonicalize_startup_path(false, path)?;
+    let startup_error: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let err_slot = startup_error.clone();
+    kit::application().with_assets(ChromeAssets).run(move |cx| {
+        init_app(cx);
+        let client = match pending.wait() {
+            Ok(client) => client,
+            Err(err) => {
+                *err_slot.lock().unwrap() = Some(err);
+                cx.quit();
+                return;
+            }
+        };
+        open_workspace(client, path, cx).detach_and_log_err(cx);
+    });
+    if let Some(err) = startup_error.lock().unwrap().take() {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -103,18 +138,167 @@ fn open_workspace(
         app_id: Some("dev.g3code.Desktop".into()),
         ..Default::default()
     };
-    kit::open_window(options, cx, move |window, cx| {
+    let task = kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
             placement.observe(window, cx);
             settings::Desktop::new(client, path, window, cx)
         })
+    });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        if res.is_ok() {
+            let _ = cx.update(|cx| cx.activate(true));
+        }
+        res
     })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::ui) struct ComposerTextSummary {
+    pub is_empty: bool,
+    pub is_blank: bool,
+    pub starts_slash: bool,
+    pub has_newline: bool,
+    pub has_inline_refs: bool,
+    pub code_only: bool,
+    pub height_tier: u8,
+    pub slash_text: Option<SharedString>,
+}
+
+impl Default for ComposerTextSummary {
+    fn default() -> Self {
+        Self {
+            is_empty: true,
+            is_blank: true,
+            starts_slash: false,
+            has_newline: false,
+            has_inline_refs: false,
+            code_only: false,
+            height_tier: 0,
+            slash_text: None,
+        }
+    }
+}
+
+impl ComposerTextSummary {
+    pub(in crate::ui) fn from_state(state: &TextareaState, prompt_size: f32) -> Self {
+        let value = state.value();
+        let is_empty = value.is_empty();
+        let trimmed = value.trim();
+        let is_blank = trimmed.is_empty();
+        let starts_slash = trimmed.starts_with('/');
+        let has_newline = value.contains('\n');
+        let has_inline_refs = !is_empty
+            && value.contains("[[")
+            && (api::side_links(&value).next().is_some() || api::reviews(&value).next().is_some());
+        let code_only = !is_empty && composer::rich::solo(state).is_some();
+        let height_tier = if value.lines().nth(8).is_some()
+            || (!is_empty && state.content_height_f64() > f64::from(prompt_size * 1.625 * 8.))
+        {
+            2
+        } else if value.lines().nth(2).is_some() {
+            1
+        } else {
+            0
+        };
+        let slash_text = starts_slash.then(|| value.clone());
+        Self {
+            is_empty,
+            is_blank,
+            starts_slash,
+            has_newline,
+            has_inline_refs,
+            code_only,
+            height_tier,
+            slash_text,
+        }
+    }
+}
+
+struct RetainedPaneSlot {
+    key: std::cell::Cell<u64>,
+    fallback_ran: std::cell::Cell<bool>,
+    built: std::cell::RefCell<Option<AnyElement>>,
+}
+
+/// View wrapper that lets GPUI Fast retain heavy subtrees (sidebar, chat
+/// timeline) across `Workspace::notify()` frames when their own inputs have
+/// not changed, without creating mutual dependencies between `Workspace` and
+/// the pane entity.
+pub(in crate::ui) struct RetainedPane {
+    token: Entity<u64>,
+    slot: std::rc::Rc<RetainedPaneSlot>,
+    fallback: Box<dyn Fn(&mut Window, &mut App) -> AnyElement>,
+}
+
+pub(in crate::ui) struct RetainedPaneHandle {
+    view: Entity<RetainedPane>,
+    token: Entity<u64>,
+    slot: std::rc::Rc<RetainedPaneSlot>,
+}
+
+impl RetainedPaneHandle {
+    pub(in crate::ui) fn new(
+        cx: &mut App,
+        fallback: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        let token = cx.new(|_| 0u64);
+        let slot = std::rc::Rc::new(RetainedPaneSlot {
+            key: std::cell::Cell::new(u64::MAX),
+            fallback_ran: std::cell::Cell::new(false),
+            built: std::cell::RefCell::new(None),
+        });
+        let view_token = token.clone();
+        let view_slot = slot.clone();
+        let view = cx.new(move |_| RetainedPane {
+            token: view_token,
+            slot: view_slot,
+            fallback: Box::new(fallback),
+        });
+        Self { view, token, slot }
+    }
+
+    pub(in crate::ui) fn needs_rebuild(&self, key: u64) -> bool {
+        self.slot.key.get() != key || self.slot.fallback_ran.get()
+    }
+
+    pub(in crate::ui) fn mark_unmounted(&self) {
+        self.slot.key.set(u64::MAX);
+        self.slot.fallback_ran.set(false);
+        *self.slot.built.borrow_mut() = None;
+    }
+
+    pub(in crate::ui) fn replace_built(&self, key: u64, element: AnyElement, cx: &mut App) {
+        self.slot.key.set(key);
+        self.slot.fallback_ran.set(false);
+        *self.slot.built.borrow_mut() = Some(element);
+        // Stamp `token` as changed during draw without reading it in the
+        // caller's dependency recording or scheduling an extra frame.
+        cx.notify(self.token.entity_id());
+    }
+
+    pub(in crate::ui) fn element(&self, style: StyleRefinement) -> AnyElement {
+        self.view.clone().cached(style).into_any_element()
+    }
+}
+
+impl Render for RetainedPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = *self.token.read(cx);
+        if let Some(el) = self.slot.built.borrow_mut().take() {
+            el
+        } else {
+            self.slot.fallback_ran.set(true);
+            (self.fallback)(window, cx)
+        }
+    }
 }
 
 struct Document {
     path: PathBuf,
     editor: Entity<EditorState>,
     syntax: kit::component::input::TextDecorationCollection,
+    syntax_task: std::cell::RefCell<Option<Task<()>>>,
     hash: String,
     saved: String,
     saving: Option<(u64, String)>,
@@ -211,6 +395,9 @@ struct Workspace {
     submissions: HashMap<u64, (Id, String, Vec<PathBuf>, actions::AfterSend)>,
     state: Snapshot,
     loaded: bool,
+    recovered_drafts: bool,
+    composer_text_state: ComposerTextSummary,
+    composer_focus: FocusHandle,
     selected: Option<Id>,
     pending: Option<Id>,
     // A remote client can open a different draft in the same checkout.
@@ -309,6 +496,10 @@ struct Workspace {
     area_focus: shortcuts::AreaFocus,
     timeline: ScrollHandle,
     timeline_layout: std::cell::Cell<Option<chat::TimelineLayout>>,
+    sidebar_pane: Option<RetainedPaneHandle>,
+    timeline_pane: std::cell::RefCell<
+        Option<(RetainedPaneHandle, std::rc::Rc<std::cell::Cell<(f32, f32)>>)>,
+    >,
     diff_scroll: ScrollHandle,
     recording: Option<shortcuts::BindingId>,
     highlight: Option<Id>,
@@ -332,6 +523,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let composer = cx.new(|cx| Self::composer_input(window, cx));
+        let composer_focus = composer.read(cx).focus_handle(cx);
         let query = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search commands, projects, and threads…")
         });
@@ -363,9 +555,6 @@ impl Workspace {
         })
         .detach();
         let focus = cx.focus_handle();
-        if foreground {
-            focus.focus(window, cx);
-        }
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.preference("scheme", "") == "System" {
                 let light = settings::system_light(window);
@@ -477,96 +666,196 @@ impl Workspace {
         )
         .detach();
         composer::rich::observe(&composer, window, cx);
-        cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, win, cx| {
-            if matches!(event, InputEvent::Focus | InputEvent::Blur)
-                && win.viewport_size().width < px(640.)
-            {
-                cx.notify();
-            }
-            if matches!(event, InputEvent::Change) {
-                if this.near_bottom() && !this.finding_thread() {
-                    this.timeline.scroll_to_bottom();
+        let composer_ws = cx.weak_entity();
+        let draft_timer: std::rc::Rc<std::cell::RefCell<Option<Task<()>>>> = Default::default();
+        window
+            .subscribe(&composer, cx, move |_composer, event: &InputEvent, win, cx| {
+                let Some(ws_entity) = composer_ws.upgrade() else {
+                    return;
+                };
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    if win.viewport_size().width < px(640.) {
+                        ws_entity.update(cx, |_, cx| cx.notify());
+                    }
+                    return;
                 }
-                if this.recall > 0
-                    && this
-                        .messages
-                        .iter()
-                        .rev()
-                        .filter(|m| matches!(m.role, api::Role::User) && m.resumed_from.is_none())
-                        .nth(this.recall - 1)
-                        .is_none_or(|m| m.text != this.composer.read(cx).value().as_ref())
-                {
-                    this.recall = 0;
+                if !matches!(event, InputEvent::Change) {
+                    return;
                 }
-                this.suggest(true, cx);
-                this.edited_draft(cx);
-                let generation = this.draft_generation;
-                cx.spawn_in(win, async move |weak, cx| {
+                let generation = ws_entity.update(cx, |this, cx| {
+                    let prompt_size = this
+                        .preference("prompt-size", "14")
+                        .parse::<f32>()
+                        .unwrap_or(14.)
+                        .clamp(10., 28.);
+                    let input = this.composer.read(cx);
+                    let next = ComposerTextSummary::from_state(input, prompt_size);
+                    let value = input.value();
+                    let can_fast = next == this.composer_text_state
+                        && this.recall == 0
+                        && this.completion.is_none()
+                        && this.completion_dismissed.is_none()
+                        && this.review_preview.is_none()
+                        && this.model_preview.is_none()
+                        && this.skill_preview.is_none()
+                        && !composer::trigger::has_symbol(&value)
+                        && !(this.sidebar
+                            && this.selected_draft_preview.is_none()
+                            && this.current().is_some_and(|t| t.unsent));
+                    if can_fast
+                        && let Some(id) = this.selected
+                        && !this.replies.contains_key(&id)
+                    {
+                        this.edited_draft(cx);
+                        return this.draft_generation;
+                    }
+                    let prev_recall = this.recall;
+                    let had_completion = this.completion.is_some();
+                    let had_preview = this.review_preview.is_some()
+                        || this.model_preview.is_some()
+                        || this.skill_preview.is_some();
+                    if (next.height_tier != this.composer_text_state.height_tier
+                        || next.has_newline != this.composer_text_state.has_newline
+                        || next.code_only != this.composer_text_state.code_only)
+                        && this.near_bottom()
+                        && !this.finding_thread()
+                    {
+                        this.timeline.scroll_to_bottom();
+                    }
+                    let prev_unsent_preview = (this.sidebar && this.selected_draft_preview.is_none())
+                        .then(|| {
+                            this.current()
+                                .filter(|t| t.unsent)
+                                .and_then(|t| this.draft_preview(t))
+                        })
+                        .flatten();
+                    if this.recall > 0
+                        && this
+                            .messages
+                            .iter()
+                            .rev()
+                            .filter(|m| {
+                                matches!(m.role, api::Role::User) && m.resumed_from.is_none()
+                            })
+                            .nth(this.recall - 1)
+                            .is_none_or(|m| m.text != this.composer.read(cx).value().as_ref())
+                    {
+                        this.recall = 0;
+                    }
+                    this.suggest(true, cx);
+                    this.edited_draft(cx);
+                    let generation = this.draft_generation;
+                    let prev = std::mem::replace(&mut this.composer_text_state, next);
+                    let unsent_preview_changed = this.sidebar
+                        && this.selected_draft_preview.is_none()
+                        && this.current().is_some_and(|t| t.unsent)
+                        && prev_unsent_preview != this.current().and_then(|t| this.draft_preview(t));
+                    if prev != this.composer_text_state
+                        || had_completion
+                        || this.completion.is_some()
+                        || had_preview
+                        || this.recall != prev_recall
+                        || unsent_preview_changed
+                    {
+                        cx.notify();
+                    }
+                    generation
+                });
+                let weak = composer_ws.clone();
+                *draft_timer.borrow_mut() = Some(win.spawn(cx, async move |cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(400))
                         .await;
-                    let _ = weak.update_in(cx, |this, _, _| {
+                    let _ = weak.update(cx, |this, _| {
                         if this.draft_generation == generation {
                             this.save_draft();
                         }
                     });
-                })
-                .detach();
-                cx.notify();
-            }
-        })
-        .detach();
+                }));
+            })
+            .detach();
         cx.spawn_in(window, async move |weak, cx| {
             let mut minute = now() / 60;
+            let mut delay = std::time::Duration::from_secs(5);
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
-                    .await;
+                cx.background_executor().timer(delay).await;
                 let next_minute = now() / 60;
                 let minute_changed = next_minute != minute;
                 minute = next_minute;
-                if weak
-                    .update_in(cx, |this, window, cx| {
-                        if this.client.chooser || !this.is_foreground(cx) {
-                            return;
-                        }
-                        this.poll_resources(window);
-                        this.refresh_visible_git(window, cx);
-                        this.poll_turn_review(window);
-                        if this.loaded && this.poll_keybindings() {
-                            cx.notify();
-                        }
-                        this.maintain(window);
-                        this.check_github_prompt(window, cx);
-                        if this.settings == Some("Sharing & access")
-                            || (this.sidebar && this.consoles.iter().any(|c| c.process.is_some()))
-                            || (minute_changed
-                                && (this.sidebar
-                                    || this
-                                        .current()
-                                        .is_some_and(|t| t.section == Section::Snoozed)
-                                    || matches!(this.menu, Some(Menu::Snooze(_)))))
-                            || !this.setting_up.is_empty()
-                            || this.state.threads.iter().any(|t| t.running)
-                            || (this.sidebar
-                                && this
-                                    .other_hosts(cx)
-                                    .iter()
-                                    .any(|(_, view)| view.state.threads.iter().any(|t| t.running)))
-                            || (matches!(this.menu, Some(Menu::Field(Field::Wake(_))))
-                                && this.custom_snooze.calendar_changed())
-                        {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
+                let Ok(next_delay) = weak.update_in(cx, |this, window, cx| {
+                    if this.client.chooser || !this.is_foreground(cx) {
+                        return std::time::Duration::from_secs(5);
+                    }
+                    this.poll_resources(window);
+                    this.refresh_visible_git(window, cx);
+                    this.poll_turn_review(window);
+                    if this.loaded && this.poll_keybindings() {
+                        cx.notify();
+                    }
+                    this.maintain(window);
+                    this.check_github_prompt(window, cx);
+                    let active_tick = this.settings == Some("Sharing & access")
+                        || this.settings == Some("Diagnostics")
+                        || this.settings == Some("Keybindings")
+                        || this.details_open()
+                        || (this.sidebar && this.consoles.iter().any(|c| c.process.is_some()))
+                        || !this.setting_up.is_empty()
+                        || this.state.threads.iter().any(|t| t.running)
+                        || (this.sidebar
+                            && this
+                                .other_hosts(cx)
+                                .iter()
+                                .any(|(_, view)| view.state.threads.iter().any(|t| t.running)))
+                        || matches!(this.menu, Some(Menu::Field(Field::Wake(_))));
+                    if this.settings == Some("Sharing & access")
+                        || (this.sidebar && this.consoles.iter().any(|c| c.process.is_some()))
+                        || (minute_changed
+                            && (this.sidebar
+                                || this
+                                    .current()
+                                    .is_some_and(|t| t.section == Section::Snoozed)
+                                || matches!(this.menu, Some(Menu::Snooze(_)))))
+                        || !this.setting_up.is_empty()
+                        || this.state.threads.iter().any(|t| t.running)
+                        || (this.sidebar
+                            && this
+                                .other_hosts(cx)
+                                .iter()
+                                .any(|(_, view)| view.state.threads.iter().any(|t| t.running)))
+                        || (matches!(this.menu, Some(Menu::Field(Field::Wake(_))))
+                            && this.custom_snooze.calendar_changed())
+                    {
+                        cx.notify();
+                    }
+                    if active_tick {
+                        std::time::Duration::from_secs(1)
+                    } else {
+                        std::time::Duration::from_secs(5)
+                    }
+                }) else {
                     break;
-                }
+                };
+                delay = next_delay;
             }
         })
         .detach();
-        if !client.chooser {
+        let target_thread = if foreground && !client.chooser {
+            path.as_deref()
+                .and_then(|p| p.to_str())
+                .filter(|s| s.starts_with("g3code://"))
+                .and_then(composer::thread::link_id)
+        } else {
+            None
+        };
+        let initial = (!client.chooser)
+            .then(|| {
+                client
+                    .local
+                    .as_ref()
+                    .map(|server| server.initial_snapshot_and_history(target_thread))
+            })
+            .flatten();
+        if !client.chooser && initial.is_none() {
             let _ = client.send(Request::Snapshot);
         }
         let rx = client.rx.clone();
@@ -575,12 +864,12 @@ impl Workspace {
                 if weak
                     .update_in(cx, |this, window, cx| {
                         let previous = (!this.is_foreground(cx)).then(|| window.focused(cx));
-                        this.receive(event, window, cx);
+                        let mut changed = this.receive(event, window, cx);
                         for _ in 0..63 {
                             let Ok(event) = rx.try_recv() else {
                                 break;
                             };
-                            this.receive(event, window, cx);
+                            changed |= this.receive(event, window, cx);
                         }
                         if !this.is_foreground(cx) {
                             if let Some(Some(focus)) = previous
@@ -588,9 +877,13 @@ impl Workspace {
                             {
                                 focus.focus(window, cx);
                             }
-                            this.refresh_foreground(cx);
+                            if changed {
+                                this.refresh_foreground(cx);
+                            }
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -600,12 +893,8 @@ impl Workspace {
         })
         .detach();
         let device_theme = cx.global::<settings::DeviceTheme>().clone();
-        let mut state = api::Snapshot::default();
-        device_theme.apply(&mut state.options, window);
-        if foreground && state.options.light {
-            Theme::change(ThemeMode::Light, Some(window), cx);
-        }
-        Self {
+        let state = api::Snapshot::default();
+        let mut ws = Self {
             host_id: cx.entity_id(),
             device_theme,
             host_theme: Default::default(),
@@ -668,6 +957,9 @@ impl Workspace {
             dismissed_thread_errors: HashSet::new(),
             state,
             loaded: false,
+            recovered_drafts: false,
+            composer_text_state: ComposerTextSummary::default(),
+            composer_focus,
             selected: None,
             pending: None,
             project_drafts: HashMap::new(),
@@ -760,6 +1052,8 @@ impl Workspace {
             area_focus: shortcuts::AreaFocus::new(window, cx),
             timeline: ScrollHandle::new(),
             timeline_layout: Default::default(),
+            sidebar_pane: None,
+            timeline_pane: Default::default(),
             diff_scroll: ScrollHandle::new(),
             recording: None,
             highlight: None,
@@ -772,7 +1066,32 @@ impl Workspace {
             quit_key: None,
             closing: None,
             disconnected: false,
+        };
+        if let Some((snapshot, preloaded_history)) = initial {
+            ws.apply_snapshot(
+                snapshot,
+                false,
+                foreground,
+                preloaded_history,
+                true,
+                window,
+                cx,
+            );
+        } else {
+            ws.device_theme.apply(&mut ws.state.options, window);
+            let mode = if ws.state.options.light {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            if foreground && Theme::global(cx).mode != mode {
+                Theme::change(mode, Some(window), cx);
+            }
         }
+        if foreground && ws.selected.is_none() {
+            ws.focus.focus(window, cx);
+        }
+        ws
     }
 
     fn request(&mut self, req: Request) {
@@ -805,6 +1124,15 @@ impl Workspace {
             .find(|p| Some(p.id) == id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "No project".into())
+    }
+    pub(in crate::ui) fn sync_composer_text_state(&mut self, cx: &App) {
+        let prompt_size = self
+            .preference("prompt-size", "14")
+            .parse::<f32>()
+            .unwrap_or(14.)
+            .clamp(10., 28.);
+        self.composer_text_state =
+            ComposerTextSummary::from_state(self.composer.read(cx), prompt_size);
     }
     fn edited_draft(&mut self, cx: &App) {
         self.review_preview = None;
@@ -1007,7 +1335,7 @@ impl Workspace {
         reply: g3_server::transport::Reply,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut event = reply.event;
         if let Some(serial) = reply.serial {
             if let Some((_, url)) = self.pr_checkout.take_if(|(key, _)| *key == serial) {
@@ -1025,7 +1353,7 @@ impl Workspace {
                         if let Some(p) = self.inbox.as_mut().and_then(|i| i.preview.as_mut()) {
                             p.error = Some(reason.clone());
                         }
-                        return;
+                        return true;
                     }
                     api::Event::Thread(_) => self
                         .temporary_notice("Pull request checked out in a new thread.".into(), cx),
@@ -1048,7 +1376,7 @@ impl Workspace {
             && (self.completion_result(serial, &mut event, cx)
                 || self.search_reply(serial, &event, cx))
         {
-            return;
+            return true;
         }
         self.queue_response(reply.serial, &event, window, cx);
         if self.palette_search.receive(
@@ -1060,10 +1388,10 @@ impl Workspace {
             .thread_search
             .receive(reply.serial, &event, &self.state.threads)
         {
-            return;
+            return true;
         }
         if self.move_thread_reply(reply.serial, &event, window, cx) {
-            return;
+            return true;
         }
         // A listing for a previously shown root can arrive while another
         // folder is open. Do not replace either the rows or their actions.
@@ -1072,7 +1400,7 @@ impl Workspace {
             api::Event::Workspace(_, WorkspaceResult::Paths { .. })
         ) && self.tree_request_serial != reply.serial
         {
-            return;
+            return false;
         }
         let restoring = self.restored_tab_reply(
             reply.serial,
@@ -1082,32 +1410,32 @@ impl Workspace {
             },
         );
         if restoring == Some(false) {
-            return;
+            return false;
         }
         let Some(file_preview) = self.file_open_reply(reply.serial, &mut event) else {
-            return;
+            return false;
         };
         if self.detail_git_reply(reply.serial, &event, cx)
             || self.change_reply(reply.serial, &event, window, cx)
         {
-            return;
+            return true;
         }
         if self.generator_response(reply.serial, &event, window, cx) {
-            return;
+            return true;
         }
         if self.link_response(reply.serial, &event, window, cx) {
-            return;
+            return true;
         }
         if self.discovery_reply(reply.serial, &event, window, cx) {
-            return;
+            return true;
         }
         if self.prices_response(reply.serial, &event, window, cx) {
-            return;
+            return true;
         }
         self.cleanup_response(reply.serial, &event);
         self.project_removal_response(reply.serial, &event);
         if self.tracked_response(reply.serial, &event, window, cx) {
-            return;
+            return true;
         }
         self.receive_side(reply.serial, &event, window, cx);
         self.schedule_response(reply.serial, &event);
@@ -1115,32 +1443,32 @@ impl Workspace {
             if let Some(request) = self.review_requests.remove(&serial) {
                 if request.patch {
                     if self.pending_patch != Some(serial) {
-                        return;
+                        return false;
                     }
                     self.pending_patch = None;
                     if request.visible && self.panel != Some(Panel::Diff) {
                         self.shown_turn = None;
-                        return;
+                        return false;
                     }
                 }
                 if request.repository != self.review_repository {
-                    return;
+                    return false;
                 }
             }
             if self.runtime_response(serial, &event, cx) {
-                return;
+                return true;
             }
             if self.publish_response(serial, &event, cx) {
-                return;
+                return true;
             }
             if self.preview_response(serial, &event, cx) {
-                return;
+                return true;
             }
             if self.folder_response(serial, &event, window, cx) {
-                return;
+                return true;
             }
             if self.workflow_reply(serial, &event, window, cx) {
-                return;
+                return true;
             }
             self.organization_reply(serial, &event, window, cx);
             if let Some(inbox) = &mut self.inbox
@@ -1154,7 +1482,7 @@ impl Workspace {
                     api::Event::Error(err) => inbox.error = Some(err),
                     _ => {}
                 }
-                return;
+                return true;
             }
             if self.linking == Some(serial) {
                 self.linking = None;
@@ -1168,7 +1496,7 @@ impl Workspace {
                 }
             }
             if self.settings_response(serial, &event) {
-                return;
+                return true;
             }
             self.rewinding.remove(&serial);
             self.stash_drawer.restoring.remove(&serial);
@@ -1215,7 +1543,7 @@ impl Workspace {
                 } else if self.desktop_ready_to_close(window, cx) {
                     window.remove_window();
                 }
-                return;
+                return true;
             }
             self.file_save_reply(serial, &event, window, cx);
         }
@@ -1250,6 +1578,7 @@ impl Workspace {
                     self.composer.update(cx, |s, cx| {
                         s.set_value(self.draft_content(restored), window, cx)
                     });
+                    self.sync_composer_text_state(cx);
                 } else {
                     self.restore_side_input(id, restored, window, cx);
                 }
@@ -1307,149 +1636,12 @@ impl Workspace {
                     job.info = details;
                 }
             }
-            E::HostResources(sample) => self.receive_resources(reply.serial, sample),
-            E::Snapshot(mut state) => {
-                // Only the first snapshot owns membership. Every subsequent thread
-                // change has its own Thread/Removed notification. Settings snapshots
-                // can arrive after newer direct responses, even omitting new threads.
-                if self.loaded && !refresh {
-                    state.threads = std::mem::take(&mut self.state.threads);
-                    state.suggestions = std::mem::take(&mut self.state.suggestions);
-                } else {
-                    for thread in &mut state.threads {
-                        thread.selection.resolve_model(&state.providers);
-                    }
-                }
-                // Sign-in probes and settings changes also publish snapshots. Each
-                // can contain a legacy blank selection until settings are saved.
-                state.options.selection.resolve_model(&state.providers);
-                self.device_colors(&mut state, window);
-                if self.state.options.light != state.options.light && self.is_foreground(cx) {
-                    Theme::change(
-                        if state.options.light {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        },
-                        Some(window),
-                        cx,
-                    );
-                }
-                if refresh {
-                    let paths: HashMap<_, _> =
-                        state.threads.iter().map(|t| (t.id, &t.cwd)).collect();
-                    let obsolete: Vec<_> = self
-                        .state
-                        .threads
-                        .iter()
-                        .filter(|t| paths.get(&t.id).copied() != Some(&t.cwd))
-                        .map(|t| t.id)
-                        .collect();
-                    for id in obsolete {
-                        self.detach_workspace(id, !paths.contains_key(&id), cx);
-                    }
-                }
-                if self.state.options.workflow_keep() != state.options.workflow_keep() {
-                    self.workflow_count_changed();
-                }
-                self.state = state;
-                if refresh {
-                    self.reconcile_queue(window, cx);
-                }
-                self.keybindings_snapshot();
-                if self
-                    .review_repository
-                    .as_ref()
-                    .is_some_and(|path| !self.review_roots().contains(path))
-                {
-                    self.review_repository = None;
-                    self.prepare_diff("", cx);
-                    self.diff.clear();
-                    self.diff_source = None;
-                    if self.panel == Some(Panel::Diff) {
-                        self.workspace(WorkspaceAction::Diff(None));
-                    }
-                }
-                self.reconcile_project_scope();
-                if refresh {
-                    let mut threads: HashSet<_> = self.consoles.iter().map(|c| c.thread).collect();
-                    if let Some(id) = self.selected {
-                        self.request(Request::History(id));
-                        threads.insert(id);
-                        self.workspace(WorkspaceAction::Status);
-                    }
-                    for id in threads {
-                        self.request(Request::Terminals(id));
-                    }
-                }
-                if (!self.loaded || self.state.options.onboarded)
-                    && !self.state.providers.iter().any(|p| {
-                        p.installed
-                            && p.name == self.state.options.selection.provider
-                            && self.provider_enabled(&p.name)
-                    })
-                    && let Some(p) = self.picker_providers().first()
-                {
-                    self.state.options.selection =
-                        p.selection_for("", &self.state.options.selection);
-                }
-                if !self.loaded {
-                    self.loaded = true;
-                    self.recover_automatic_drafts();
-                    self.selection = self.state.options.selection.clone();
-                    // History replays pending questions. A connecting client
-                    // missed the original approval event for a running child.
-                    if self.client.remote && !refresh {
-                        for child in self
-                            .state
-                            .threads
-                            .iter()
-                            .filter(|t| t.running && t.delegation.is_some())
-                        {
-                            let _ = self.client.send(Request::History(child.id));
-                        }
-                    }
-                    // A standby connection may populate the host menu and sidebar,
-                    // but must not create drafts or take focus on its machine.
-                    if !self.is_foreground(cx) {
-                        return;
-                    }
-                    let mut path = self.startup_path.take();
-                    let link =
-                        path.take_if(|p| p.to_str().is_some_and(|s| s.starts_with("g3code://")));
-                    let target = link
-                        .as_ref()
-                        .and_then(|p| p.to_str())
-                        .and_then(composer::thread::link_id)
-                        .filter(|id| self.state.threads.iter().any(|t| t.id == *id && !t.unsent));
-                    if link.is_some() && target.is_none() {
-                        self.toast = Some("This thread is no longer available.".into());
-                    }
-                    if let Some(id) = target {
-                        self.select(id, false, window, cx);
-                    } else if let Some(path) = path {
-                        self.request(Request::AddProject(path));
-                    } else if let Some(project) = self.writable_home_project() {
-                        // The index opens a clean composer in the most recent
-                        // project. Keep populated drafts parked in the sidebar.
-                        self.new_thread(Some(project), window, cx);
-                    } else if let Some(t) = self
-                        .state
-                        .threads
-                        .iter()
-                        .filter(|t| t.section != Section::Archived)
-                        .min_by_key(|t| t.side_chat)
-                    {
-                        self.select(t.id, false, window, cx);
-                    } else {
-                        self.welcome = !self.state.options.onboarded
-                            && self.state.projects.is_empty()
-                            && !self.client.remote;
-                        if self.welcome && !self.client.remote {
-                            self.refresh_cli_command(cx);
-                        }
-                    }
-                }
+            E::HostResources(sample) => {
+                return self.receive_resources_changed(reply.serial, sample);
+            }
+            E::Snapshot(state) => {
+                let foreground = self.is_foreground(cx);
+                self.apply_snapshot(state, refresh, foreground, None, false, window, cx);
             }
             E::Stash(prompts) => {
                 if prompts.is_empty() {
@@ -1521,7 +1713,7 @@ impl Workspace {
                     .iter()
                     .any(|t| t.id == id && t.revision > thread.revision)
                 {
-                    return;
+                    return false;
                 }
                 if thread.running {
                     self.state.suggestions.remove(&id);
@@ -1656,7 +1848,7 @@ impl Workspace {
                 self.messages = messages;
                 if self.finding_thread() {
                     self.find_in_thread(&self.query.read(cx).value(), false);
-                    return;
+                    return true;
                 }
                 self.timeline.scroll_to_bottom();
             }
@@ -1669,7 +1861,7 @@ impl Workspace {
                 }
                 if self.finding_thread() {
                     self.find_in_thread(&self.query.read(cx).value(), false);
-                    return;
+                    return true;
                 }
                 if follow {
                     self.timeline.scroll_to_bottom();
@@ -1848,6 +2040,169 @@ impl Workspace {
             }
             _ => {}
         }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_snapshot(
+        &mut self,
+        mut state: api::Snapshot,
+        refresh: bool,
+        foreground: bool,
+        preloaded_history: Option<(Id, Vec<Message>)>,
+        initial_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only the first snapshot owns membership. Every subsequent thread
+        // change has its own Thread/Removed notification. Settings snapshots
+        // can arrive after newer direct responses, even omitting new threads.
+        if self.loaded && !refresh {
+            state.threads = std::mem::take(&mut self.state.threads);
+            state.suggestions = std::mem::take(&mut self.state.suggestions);
+        } else {
+            for thread in &mut state.threads {
+                thread.selection.resolve_model(&state.providers);
+            }
+        }
+        // Sign-in probes and settings changes also publish snapshots. Each
+        // can contain a legacy blank selection until settings are saved.
+        state.options.selection.resolve_model(&state.providers);
+        self.device_colors(&mut state, window);
+        let mode = if state.options.light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        if foreground
+            && ((!self.loaded && Theme::global(cx).mode != mode)
+                || self.state.options.light != state.options.light)
+        {
+            Theme::change(mode, Some(window), cx);
+        }
+        if refresh {
+            let paths: HashMap<_, _> = state.threads.iter().map(|t| (t.id, &t.cwd)).collect();
+            let obsolete: Vec<_> = self
+                .state
+                .threads
+                .iter()
+                .filter(|t| paths.get(&t.id).copied() != Some(&t.cwd))
+                .map(|t| t.id)
+                .collect();
+            for id in obsolete {
+                self.detach_workspace(id, !paths.contains_key(&id), cx);
+            }
+        }
+        if self.state.options.workflow_keep() != state.options.workflow_keep() {
+            self.workflow_count_changed();
+        }
+        self.state = state;
+        if refresh {
+            self.reconcile_queue(window, cx);
+        }
+        self.keybindings_snapshot();
+        if self
+            .review_repository
+            .as_ref()
+            .is_some_and(|path| !self.review_roots().contains(path))
+        {
+            self.review_repository = None;
+            self.prepare_diff("", cx);
+            self.diff.clear();
+            self.diff_source = None;
+            if self.panel == Some(Panel::Diff) {
+                self.workspace(WorkspaceAction::Diff(None));
+            }
+        }
+        self.reconcile_project_scope();
+        if refresh {
+            let mut threads: HashSet<_> = self.consoles.iter().map(|c| c.thread).collect();
+            if let Some(id) = self.selected {
+                self.request(Request::History(id));
+                threads.insert(id);
+                self.workspace(WorkspaceAction::Status);
+            }
+            for id in threads {
+                self.request(Request::Terminals(id));
+            }
+        }
+        if (!self.loaded || self.state.options.onboarded)
+            && !self.state.providers.iter().any(|p| {
+                p.installed
+                    && p.name == self.state.options.selection.provider
+                    && self.provider_enabled(&p.name)
+            })
+            && let Some(p) = self.picker_providers().first()
+        {
+            self.state.options.selection = p.selection_for("", &self.state.options.selection);
+        }
+        if !self.recovered_drafts
+            && self
+                .state
+                .providers
+                .iter()
+                .any(|p| p.installed || p.health.checked_at != 0)
+        {
+            self.recovered_drafts = true;
+            self.recover_automatic_drafts();
+        }
+        if !self.loaded {
+            self.loaded = true;
+            self.selection = self.state.options.selection.clone();
+            // History replays pending questions. A connecting client
+            // missed the original approval event for a running child.
+            if self.client.remote && !refresh {
+                for child in self
+                    .state
+                    .threads
+                    .iter()
+                    .filter(|t| t.running && t.delegation.is_some())
+                {
+                    let _ = self.client.send(Request::History(child.id));
+                }
+            }
+            // A standby connection may populate the host menu and sidebar,
+            // but must not create drafts or take focus on its machine.
+            if !foreground {
+                return;
+            }
+            let mut path = self.startup_path.take();
+            let link = path.take_if(|p| p.to_str().is_some_and(|s| s.starts_with("g3code://")));
+            let target = link
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .and_then(composer::thread::link_id)
+                .filter(|id| self.state.threads.iter().any(|t| t.id == *id && !t.unsent));
+            if link.is_some() && target.is_none() {
+                self.toast = Some("This thread is no longer available.".into());
+            }
+            if let Some(id) = target {
+                let history = preloaded_history.and_then(|(hid, msgs)| (hid == id).then_some(msgs));
+                self.select_with_history(id, false, history, initial_open, window, cx);
+            } else if let Some(path) = path {
+                self.request(Request::AddProject(path));
+            } else if let Some(project) = self.writable_home_project() {
+                // The index opens a clean composer in the most recent
+                // project. Keep populated drafts parked in the sidebar.
+                self.new_thread_with_initial(Some(project), initial_open, window, cx);
+            } else if let Some(t) = self
+                .state
+                .threads
+                .iter()
+                .filter(|t| t.section != Section::Archived)
+                .min_by_key(|t| t.side_chat)
+            {
+                let id = t.id;
+                self.select_with_history(id, false, None, initial_open, window, cx);
+            } else {
+                self.welcome = !self.state.options.onboarded
+                    && self.state.projects.is_empty()
+                    && !self.client.remote;
+                if self.welcome && !self.client.remote {
+                    self.refresh_cli_command(cx);
+                }
+            }
+        }
     }
     fn near_bottom(&self) -> bool {
         self.timeline.max_offset().y + self.timeline.offset().y < px(60.)
@@ -1872,6 +2227,16 @@ impl Workspace {
     }
 
     fn new_thread(&mut self, project: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_thread_with_initial(project, false, window, cx);
+    }
+
+    fn new_thread_with_initial(
+        &mut self,
+        project: Option<Id>,
+        initial_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active = self.current().map(|t| t.id);
         let seed = self.selection_for_new_thread(project);
         let stored = self
@@ -1938,7 +2303,14 @@ impl Workspace {
                     };
                     self.model_history.reseed(id, &self.selection, false);
                 }
-                self.select(id, true, window, cx);
+                self.select_with_history(
+                    id,
+                    true,
+                    initial_open.then(Vec::new),
+                    initial_open,
+                    window,
+                    cx,
+                );
                 return;
             }
         }
@@ -2056,10 +2428,22 @@ impl Workspace {
             self.leave_conversation(remember);
             self.composer
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.composer_text_state = ComposerTextSummary::default();
         }
         self.focus.focus(window, cx);
     }
     fn select(&mut self, id: Id, remember: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_with_history(id, remember, None, false, window, cx);
+    }
+    fn select_with_history(
+        &mut self,
+        id: Id,
+        remember: bool,
+        preloaded: Option<Vec<Message>>,
+        initial_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.thread_selection.clear();
         if !self.finish_quote(window, cx) {
             return;
@@ -2112,12 +2496,24 @@ impl Workspace {
         {
             self.discover_skills(id);
         }
+        let end = body.len();
+        let is_empty = body.is_empty();
+        // Only skip `set_value` on initial startup when the freshly created
+        // composer is empty; every subsequent selection resets GPUI's undo
+        // history even if the previous thread was deleted or already empty.
+        let needs_set = !initial_open || !is_empty || {
+            let current = self.composer.read(cx);
+            !current.value().is_empty() || !current.tokens().is_empty()
+        };
+        let content = needs_set.then(|| self.draft_content(body));
         self.composer.update(cx, |s, cx| {
-            let end = body.len();
-            s.set_value(self.draft_content(body), window, cx);
-            s.set_selected_range(end..end, cx);
+            if let Some(content) = content {
+                s.set_value(content, window, cx);
+                s.set_selected_range(end..end, cx);
+            }
             s.focus(window, cx);
         });
+        self.sync_composer_text_state(cx);
         if self.queue.editing(id).is_some() {
             self.reconcile_queue(window, cx);
             self.focus_composer(window, cx);
@@ -2126,9 +2522,46 @@ impl Workspace {
             // command trigger there opens its list on a fresh visit.
             self.suggest_for(id, true, cx);
         }
-        self.request(Request::History(id));
-        self.request(Request::Terminals(id));
-        self.workspace(WorkspaceAction::Status);
+        let hydrated = preloaded.or_else(|| {
+            initial_open
+                .then(|| {
+                    self.client
+                        .local
+                        .as_ref()
+                        .and_then(|server| server.history_sync(id).ok())
+                })
+                .flatten()
+        });
+        if let Some(messages) = hydrated {
+            self.messages = messages;
+            if self.finding_thread() {
+                self.find_in_thread(&self.query.read(cx).value(), false);
+            } else {
+                self.timeline.scroll_to_bottom();
+            }
+        } else {
+            self.request(Request::History(id));
+        }
+        if initial_open {
+            // Defer non-essential git status and terminal queries so they do
+            // not spawn `git` or contend with Frame 1 layout and Metal draw.
+            let target_id = id;
+            cx.spawn_in(window, async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let _ = weak.update_in(cx, |this, _, _| {
+                    if this.selected == Some(target_id) {
+                        this.request(Request::Terminals(target_id));
+                        this.workspace(WorkspaceAction::Status);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.request(Request::Terminals(id));
+            self.workspace(WorkspaceAction::Status);
+        }
     }
 
     fn workspace(&mut self, action: WorkspaceAction) {

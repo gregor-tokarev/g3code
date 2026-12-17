@@ -856,6 +856,92 @@ impl Workspace {
         };
         let project_choices = new_project || menu == Menu::AddProject;
         let command = matches!(menu, Menu::Palette | Menu::PaletteThread(..));
+        let file_group = if menu == Menu::Files {
+            self.project_name(self.current().and_then(|t| t.project))
+        } else {
+            String::new()
+        };
+        let query = self.query.read(cx).value();
+        let query_empty = query.is_empty();
+        let palette_window = menu == Menu::Palette && !pop && !new_project && !items.is_empty();
+        let mut palette_total_h = 16.0_f32;
+        let mut palette_has_wrapped = false;
+        let mut palette_heights: Vec<f32> = Vec::new();
+        if palette_window {
+            palette_heights.reserve(items.len());
+            let mut prev_group = "";
+            for item in &items {
+                let group = if item.thread_suggestion()
+                    || matches!(item.action, Act::Theme(_) | Act::Appearance(_))
+                {
+                    "Suggestions"
+                } else if item.hint.starts_with("Settings ·") {
+                    "Settings"
+                } else if matches!(item.action, Act::OpenMatch(_)) {
+                    "In messages"
+                } else if matches!(item.action, Act::Open(_)) {
+                    if query_empty {
+                        "Recent Threads"
+                    } else {
+                        "Threads"
+                    }
+                } else if item.icon == "palette-project" {
+                    "Projects"
+                } else if item.icon == "palette-new" {
+                    "Suggestions"
+                } else if matches!(item.action, Act::New(None))
+                    && item.icon == "message-square-dashed"
+                    && item.title.starts_with("New thread in ")
+                {
+                    "Suggestions"
+                } else {
+                    "Actions"
+                };
+                let mut h = 0.0_f32;
+                if group != prev_group && !group.is_empty() {
+                    if !prev_group.is_empty() {
+                        h += 6.0;
+                    }
+                    h += 28.0;
+                }
+                prev_group = group;
+                let project_target = matches!(
+                    item.action,
+                    Act::New(Some(_)) if matches!(item.icon, "palette-project" | "palette-new")
+                );
+                let has_conversation = match &item.action {
+                    Act::Open(id) => Some(*id),
+                    Act::OpenMatch(hit) => Some(hit.thread),
+                    _ => None,
+                }
+                .is_some_and(|id| self.state.threads.iter().any(|thread| thread.id == id));
+                let metadata = has_conversation
+                    && matches!(item.action, Act::Open(_))
+                    && !item.hint.starts_with("Project: ")
+                    && !item.hint.starts_with("ID or link: ");
+                let description = project_target
+                    || has_conversation
+                    || matches!(item.action, Act::CopyReference)
+                    || (item.icon.is_empty() && !item.hint.is_empty())
+                    || matches!(item.action, Act::PinProject(_))
+                    || item.title == "Project settings"
+                    || group == "Settings"
+                    || item.title == "Triage an issue";
+                let wraps = item.title == "Triage an issue";
+                palette_has_wrapped |= wraps;
+                h += if metadata {
+                    50.0
+                } else if description {
+                    48.0
+                } else {
+                    32.0
+                };
+                palette_total_h += h;
+                palette_heights.push(h);
+            }
+        }
+        let palette_layout = palette_window.then_some((max_list, palette_total_h));
+        let palette_overflow = palette_layout.map(|(max_h, total_h)| total_h > max_h + 1.0);
         let mut list = col()
             .id("menu-results")
             .max_h(px(max_list))
@@ -872,7 +958,11 @@ impl Workspace {
                     // X11 sends three lines per notch. Match the folder
                     // browser's 120 px wheel step without scaling the labels.
                     .when(cfg!(target_os = "linux"), |s| s.line_height(px(40.)))
-                    .when(self.menu_scroll.max_offset().y > px(1.), |s| s.pr(px(14.)))
+                    .when(
+                        palette_overflow
+                            .unwrap_or_else(|| self.menu_scroll.max_offset().y > px(1.)),
+                        |s| s.pr(px(14.)),
+                    )
             });
         if items.is_empty() {
             list = if matches!(
@@ -885,7 +975,7 @@ impl Workspace {
                         .line_height(px(20.))
                         .justify_center()
                         .text_color(self.dim())
-                        .child(if self.query.read(cx).value().starts_with('>') {
+                        .child(if query.starts_with('>') {
                             "No matching actions."
                         } else {
                             "No matching commands, projects, or threads."
@@ -902,12 +992,11 @@ impl Workspace {
                 )
             };
         }
-        let file_group = if menu == Menu::Files {
-            self.project_name(self.current().and_then(|t| t.project))
-        } else {
-            String::new()
-        };
-        let query = self.query.read(cx).value();
+        let cull_palette = palette_window && items.len() > 20;
+        let scroll_y = f32::from(-self.menu_scroll.offset().y).max(0.0);
+        let win_top = (scroll_y - 240.0).max(0.0);
+        let win_bot = scroll_y + max_list + 240.0;
+        let mut cursor_y = 8.0_f32;
         let mut last = "";
         for (i, item) in items.into_iter().enumerate() {
             if new_project && i == 0 {
@@ -947,7 +1036,7 @@ impl Workspace {
                 Menu::Palette if item.hint.starts_with("Settings ·") => "Settings",
                 Menu::Palette if matches!(item.action, Act::OpenMatch(_)) => "In messages",
                 Menu::Palette if matches!(item.action, Act::Open(_)) => {
-                    if self.query.read(cx).value().is_empty() {
+                    if query_empty {
                         "Recent Threads"
                     } else {
                         "Threads"
@@ -973,6 +1062,22 @@ impl Workspace {
                 }
                 _ => "",
             };
+            if cull_palette {
+                let row_h = palette_heights[i];
+                let row_top = cursor_y;
+                let row_bot = cursor_y + row_h;
+                cursor_y = row_bot;
+                let wraps = item.title == "Triage an issue";
+                if i > 0
+                    && i != self.cursor
+                    && !wraps
+                    && (row_bot < win_top || row_top > win_bot)
+                {
+                    last = group;
+                    list = list.child(div().w_full().flex_none().h(px(row_h)));
+                    continue;
+                }
+            }
             let mut entry = col()
                 .w_full()
                 .flex_none()
@@ -1044,58 +1149,64 @@ impl Workspace {
             ) || (menu == Menu::Field(Field::Create)
                 && matches!(item.action, Act::Menu(Menu::AddProject)))
                 || item.hint == "›";
-            let mut title = StyledText::new(item.title.clone());
-            if menu == Menu::Files {
-                title = self.file_label(item.title.clone(), &query);
-            }
-            if menu == Menu::Palette
-                && project_target.is_none()
-                && item.icon == "square-pen"
-                && item.title.starts_with("New thread in ")
-            {
-                title = title.with_highlights([(
-                    "New thread in ".len()..item.title.len(),
-                    HighlightStyle {
-                        font_weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    },
-                )]);
-            }
-            let mut label = col()
-                .min_w_0()
-                .flex_shrink(1.)
-                .when(wrap_description, |s| s.flex_1())
-                .when(menu == Menu::Files && !query.trim().is_empty(), |s| {
-                    s.text_color(self.dim())
-                })
-                .when(setup, |s| s.opacity(0.60))
-                .child(div().truncate().child(title));
-            if let Some(thread) = conversation {
-                label = self.palette_conversation(thread, &item, &query);
-            } else if description {
-                label = label.child(
-                    small()
-                        .when(wrap_description, |s| {
-                            s.whitespace_normal().line_height(px(16.))
-                        })
-                        .when(!wrap_description, |s| s.truncate())
-                        .text_color(
-                            if project
-                                || menu == Menu::Palette
-                                || (menu == Menu::Files && query.is_empty())
-                            {
-                                self.dim().opacity(0.72)
-                            } else {
-                                self.dim()
+            let label = if let Some(thread) = conversation {
+                self.palette_conversation(thread, &item, &query)
+            } else {
+                let title: AnyElement = if menu == Menu::Files {
+                    self.file_label(item.title.clone(), &query).into_any_element()
+                } else if menu == Menu::Palette
+                    && project_target.is_none()
+                    && item.icon == "square-pen"
+                    && item.title.starts_with("New thread in ")
+                {
+                    StyledText::new(item.title.clone())
+                        .with_highlights([(
+                            "New thread in ".len()..item.title.len(),
+                            HighlightStyle {
+                                font_weight: Some(FontWeight::SEMIBOLD),
+                                ..Default::default()
                             },
-                        )
-                        .child(if menu == Menu::Files {
-                            self.file_label(item.hint.clone(), &query)
-                        } else {
-                            StyledText::new(item.hint.clone())
-                        }),
-                );
-            }
+                        )])
+                        .into_any_element()
+                } else {
+                    item.title.clone().into_any_element()
+                };
+                let mut label = col()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .when(wrap_description, |s| s.flex_1())
+                    .when(menu == Menu::Files && !query.trim().is_empty(), |s| {
+                        s.text_color(self.dim())
+                    })
+                    .when(setup, |s| s.opacity(0.60))
+                    .child(div().truncate().child(title));
+                if description {
+                    let hint: AnyElement = if menu == Menu::Files {
+                        self.file_label(item.hint.clone(), &query).into_any_element()
+                    } else {
+                        item.hint.clone().into_any_element()
+                    };
+                    label = label.child(
+                        small()
+                            .when(wrap_description, |s| {
+                                s.whitespace_normal().line_height(px(16.))
+                            })
+                            .when(!wrap_description, |s| s.truncate())
+                            .text_color(
+                                if project
+                                    || menu == Menu::Palette
+                                    || (menu == Menu::Files && query.is_empty())
+                                {
+                                    self.dim().opacity(0.72)
+                                } else {
+                                    self.dim()
+                                },
+                            )
+                            .child(hint),
+                    );
+                }
+                label
+            };
             let disabled = self.disabled_result(&item.action);
             let mut choice = self
                 .button_base(format!("choice-{i}"), item.action, cx)
@@ -1120,7 +1231,7 @@ impl Workspace {
                             || pop
                             || menu == Menu::Files
                             || self.menu_navigated
-                            || (menu == Menu::Palette && self.query.read(cx).value().is_empty())),
+                            || (menu == Menu::Palette && query_empty)),
                     |s| {
                         s.bg(if pop {
                             self.over()
@@ -1289,7 +1400,8 @@ impl Workspace {
                     .child(self.menu_footer(menu, sub, narrow, cx)),
             );
         }
-        result = result.child(self.menu_results(
+        let _ = palette_has_wrapped;
+        result = result.child(self.menu_results_with_layout(
             list,
             matches!(
                 menu,
@@ -1298,6 +1410,7 @@ impl Workspace {
                     | Menu::AddProject
                     | Menu::Field(Field::Create)
             ),
+            palette_layout,
             cx,
         ));
         if !pop {
@@ -1307,10 +1420,21 @@ impl Workspace {
     }
 
     pub(super) fn menu_results(&self, list: Stateful<Div>, fades: bool, cx: &Context<Self>) -> Div {
-        self.scroll_results(
+        self.menu_results_with_layout(list, fades, None, cx)
+    }
+
+    fn menu_results_with_layout(
+        &self,
+        list: Stateful<Div>,
+        fades: bool,
+        known_layout: Option<(f32, f32)>,
+        cx: &Context<Self>,
+    ) -> Div {
+        self.scroll_results_with_layout(
             list.on_scroll(cx.listener(|_, _, _, cx| cx.notify())),
             &self.menu_scroll,
             fades,
+            known_layout,
         )
     }
 
@@ -1320,10 +1444,19 @@ impl Workspace {
         handle: &ScrollHandle,
         fades: bool,
     ) -> Div {
+        self.scroll_results_with_layout(list, handle, fades, None)
+    }
+
+    fn scroll_results_with_layout(
+        &self,
+        list: impl IntoElement,
+        handle: &ScrollHandle,
+        fades: bool,
+        known_layout: Option<(f32, f32)>,
+    ) -> Div {
         // Measure after layout. During render the scroll handle may still
         // describe the previous query, or be empty on the first frame.
         let scroll = handle.clone();
-        let overflow = scroll.max_offset().y > px(1.);
         let background = self.bg();
         let command = matches!(
             self.menu,
@@ -1335,8 +1468,16 @@ impl Workspace {
                     | Menu::Field(Field::Create | Field::Project)
             )
         );
-        let viewport = scroll.bounds().size.height;
-        let content = viewport + scroll.max_offset().y;
+        let (overflow, viewport, content) = if let Some((max_h, total_h)) = known_layout {
+            let vp = px(max_h.min(total_h));
+            let ct = px(total_h);
+            (total_h > max_h + 1., vp, ct)
+        } else {
+            let vp = scroll.bounds().size.height;
+            let end = scroll.max_offset().y;
+            (end > px(1.), vp, vp + end)
+        };
+        let check_metrics = command && known_layout.is_none();
         div()
             .relative()
             .min_h_0()
@@ -1350,11 +1491,13 @@ impl Workspace {
                             let y = -scroll.offset().y;
                             let end = scroll.max_offset().y;
                             if overflow != (end > px(1.))
-                                || command
+                                || check_metrics
                                     && (viewport != scroll.bounds().size.height
                                         || content != viewport + end)
                             {
-                                window.on_next_frame(|window, _| window.refresh());
+                                window.on_next_frame(|_, cx| {
+                                    settings::Desktop::notify_foreground(cx);
+                                });
                             }
                             let height = px(24.).min(bounds.size.height);
                             for (show, top, angle) in [
@@ -1394,11 +1537,15 @@ impl Workspace {
                     // The track is inset by 8 px at each end. Retain the
                     // actual scroll range and visible fraction on that track.
                     let track = (viewport - px(16.)).max(px(0.));
-                    minimum = minimum.max(track * (viewport / content));
-                    bar = bar.scroll_size(size(
-                        handle.bounds().size.width,
-                        track + handle.max_offset().y,
-                    ));
+                    if content > px(0.) {
+                        minimum = minimum.max(track * (viewport / content));
+                    }
+                    let scroll_end = if known_layout.is_some() {
+                        (content - viewport).max(px(0.))
+                    } else {
+                        handle.max_offset().y
+                    };
+                    bar = bar.scroll_size(size(handle.bounds().size.width, track + scroll_end));
                 }
                 s.child(
                     div()

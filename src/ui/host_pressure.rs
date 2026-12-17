@@ -53,6 +53,10 @@ pub(super) struct ResourceState {
 }
 
 impl ResourceState {
+    pub(in crate::ui) fn popup_open(&self) -> bool {
+        self.open
+    }
+
     pub fn load(client: &Client, cx: &App) -> Self {
         let hidden = fs::read(client.local_state_path("pressure"))
             .ok()
@@ -71,7 +75,7 @@ impl ResourceState {
         }
     }
 
-    fn shown(&self) -> Vec<usize> {
+    pub(in crate::ui) fn shown(&self) -> Vec<usize> {
         let Some(sample) = self.sample.as_ref() else {
             return vec![];
         };
@@ -119,11 +123,24 @@ impl Workspace {
         if !self.loaded || self.client.chooser || !window.is_visible() {
             return;
         }
+        let active = window.is_window_active();
+        let details_load = self.details_open()
+            && self.settings.is_none()
+            && !self.panel_maximized()
+            && self.detail_enabled("machineLoad");
         let state = &mut self.resources;
-        let interval = if self.settings == Some("Diagnostics") && state.pending.is_none() {
-            Duration::from_millis(950)
+        let interval = if self.settings == Some("Diagnostics") {
+            if state.pending.is_none() {
+                Duration::from_millis(950)
+            } else {
+                Duration::from_secs(5)
+            }
+        } else if details_load && active {
+            Duration::from_secs(10)
+        } else if active {
+            Duration::from_secs(30)
         } else {
-            Duration::from_secs(5)
+            Duration::from_secs(60)
         };
         if state
             .requested
@@ -142,14 +159,47 @@ impl Workspace {
         }
     }
 
-    pub(super) fn receive_resources(&mut self, serial: Option<u64>, sample: Option<HostResources>) {
-        if serial.is_some() && self.resources.pending == serial {
-            self.resources.pending = None;
-            if let Some(snapshot) = sample.as_ref().and_then(|s| s.processes.as_deref()) {
-                self.preferences.monitor.record(snapshot);
-            }
-            self.resources.sample = sample;
+    pub(super) fn receive_resources_changed(
+        &mut self,
+        serial: Option<u64>,
+        sample: Option<HostResources>,
+    ) -> bool {
+        if !(serial.is_some() && self.resources.pending == serial) {
+            return false;
         }
+        self.resources.pending = None;
+        let prev_shown = self.resources.shown();
+        let prev_cleanup = self
+            .resources
+            .sample
+            .as_ref()
+            .and_then(|s| s.cleanup)
+            .map(|c| (c.finished, c.removed, c.incomplete));
+        let had_processes = self
+            .resources
+            .sample
+            .as_ref()
+            .is_some_and(|s| s.processes.is_some());
+        if let Some(snapshot) = sample.as_ref().and_then(|s| s.processes.as_deref()) {
+            self.preferences.monitor.record(snapshot);
+        }
+        let next_cleanup = sample
+            .as_ref()
+            .and_then(|s| s.cleanup)
+            .map(|c| (c.finished, c.removed, c.incomplete));
+        let has_processes = sample.as_ref().is_some_and(|s| s.processes.is_some());
+        self.resources.sample = sample;
+        let shown_changed = self.resources.shown() != prev_shown;
+        let maintenance_changed = self.settings == Some("Maintenance")
+            && (prev_cleanup != next_cleanup || had_processes != has_processes);
+        shown_changed
+            || maintenance_changed
+            || self.resources.open
+            || self.settings == Some("Diagnostics")
+            || (self.details_open()
+                && self.settings.is_none()
+                && !self.panel_maximized()
+                && self.detail_enabled("machineLoad"))
     }
 
     pub(super) fn sync_pressure(&mut self, w: &Window) {

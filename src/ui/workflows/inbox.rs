@@ -830,7 +830,12 @@ impl Workspace {
             })
     }
 
-    pub(super) fn workflow_inbox(&self, page: &Page, w: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn workflow_inbox(
+        &self,
+        page: &Page,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let width = f32::from(w.viewport_size().width) - self.sidebar_space(w);
         let narrow = width < 768.;
         let runs = page.visible(cx);

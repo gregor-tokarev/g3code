@@ -66,16 +66,55 @@ fn match_language(tag: &str) -> Option<&'static str> {
         .map(|entry| entry.0)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_preferred_language() -> Option<&'static str> {
+    use std::ffi::{CStr, c_char, c_void};
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    unsafe {
+        let langs = CFLocaleCopyPreferredLanguages();
+        if langs.is_null() {
+            return None;
+        }
+        let count = CFArrayGetCount(langs);
+        let mut buf = [0 as c_char; 128];
+        let mut matched = None;
+        for i in 0..count {
+            let cf_str = CFArrayGetValueAtIndex(langs, i);
+            if !cf_str.is_null()
+                && CFStringGetCString(
+                    cf_str,
+                    buf.as_mut_ptr(),
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                ) != 0
+                && let Ok(tag) = CStr::from_ptr(buf.as_ptr()).to_str()
+                && let Some(code) = match_language(tag)
+            {
+                matched = Some(code);
+                break;
+            }
+        }
+        CFRelease(langs);
+        matched
+    }
+}
+
 static SYSTEM: LazyLock<&'static str> = LazyLock::new(|| {
     #[cfg(target_os = "macos")]
-    if let Ok(result) = std::process::Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleLanguages"])
-        .output()
-        && result.status.success()
-        && let Some(code) = String::from_utf8_lossy(&result.stdout)
-            .split(['\n', ','])
-            .find_map(|part| match_language(part.trim().trim_matches('"')))
-    {
+    if let Some(code) = macos_preferred_language() {
         return code;
     }
     ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]

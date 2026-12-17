@@ -102,8 +102,11 @@ pub(super) fn blocks_settings_page(key: &str) -> bool {
 impl Workspace {
     // Keep the clipboard and highlight tied to rendered labels. Form values
     // (including secrets) are deliberately handled by their own input engine.
-    pub(super) fn settings_text(&self, label: impl Into<SharedString>) -> StyledText {
-        self.settings_literal(self.tr(label))
+    pub(super) fn settings_text(&self, label: impl Into<SharedString>) -> AnyElement {
+        if self.preferences.selected_labels.is_none() {
+            return self.tr(label).into_any_element();
+        }
+        self.settings_literal(self.tr(label)).into_any_element()
     }
 
     // Package names, versions and license text must stay verbatim in every locale.
@@ -253,7 +256,7 @@ impl Workspace {
                             destination.focus(window, cx);
                         }
                         scroll.set_offset(point(px(0.), y.clamp(-scroll.max_offset().y, px(0.))));
-                        window.refresh();
+                        settings::Desktop::notify_foreground(cx);
                     });
                 },
                 move |bounds, _, window, _| {
@@ -398,7 +401,9 @@ impl Workspace {
                             + (view.bottom() - item.bottom()).min(px(0.))
                     };
                 scroll.set_offset(point(offset.x, y.clamp(-scroll.max_offset().y, px(0.))));
-                window.on_next_frame(|w, _| w.refresh());
+                window.on_next_frame(|_, cx| {
+                    settings::Desktop::notify_foreground(cx);
+                });
             }
         })
     }

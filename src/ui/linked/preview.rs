@@ -198,7 +198,9 @@ impl Workspace {
                     api::Event::PullDiff(text) => match DiffFile::parse(text) {
                         Ok(files) if !files.is_empty() => {
                             let diff = cx.new(|cx| {
+                                let highlighter = panels::diff_highlighter(cx);
                                 let mut state = DiffState::new(files, cx)
+                                    .with_syntax_highlighter(highlighter)
                                     .with_mode(if split {
                                         DiffMode::Split
                                     } else {

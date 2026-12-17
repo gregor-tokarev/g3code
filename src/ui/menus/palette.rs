@@ -1,6 +1,7 @@
 //! Launcher matching differs from Settings search. Match words in the display
 //! name ahead of aliases, then retry with one typo if no strong result exists.
 use super::*;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::time::Duration;
 
@@ -9,11 +10,20 @@ pub(in crate::ui) struct PaletteSearch {
     pending: Option<Task<()>>,
     request: Option<u64>,
     hits: Vec<MessageMatch>,
+    generation: u64,
 }
 
 impl PaletteSearch {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn changed(&mut self, query: &str, cx: &mut Context<Workspace>) {
-        *self = Self::default();
+        let generation = self.generation.wrapping_add(1);
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
         let query = query.trim();
         if query.starts_with('>') || !(3..=200).contains(&query.chars().take(201).count()) {
             return;
@@ -51,9 +61,57 @@ impl PaletteSearch {
             search
                 .usage
                 .rank_messages(&mut self.hits, threads, Some(query));
+            self.generation = self.generation.wrapping_add(1);
         }
         true
     }
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || (0x09..=0x0d).contains(&b)
+}
+
+/// Fast-path ASCII equivalent of `settings::normalized` (avoids NFKD + 3 heap
+/// allocations for ASCII strings, falling back to `settings::normalized` for Unicode).
+fn fast_normalized(text: &str) -> Cow<'_, str> {
+    if !text.is_ascii() {
+        return Cow::Owned(settings::normalized(text));
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let mut clean = !is_ascii_ws(bytes[0]) && !is_ascii_ws(bytes[bytes.len() - 1]);
+    if clean {
+        let mut prev_space = false;
+        for &b in bytes {
+            if b.is_ascii_uppercase() || (is_ascii_ws(b) && (b != b' ' || prev_space)) {
+                clean = false;
+                break;
+            }
+            prev_space = b == b' ';
+        }
+    }
+    if clean {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut pending_space = false;
+    for &b in bytes {
+        if is_ascii_ws(b) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn filler(term: &str) -> bool {
@@ -64,12 +122,32 @@ fn filler(term: &str) -> bool {
 }
 
 fn token_score(field: &str, token: &str) -> u16 {
+    if field.is_ascii() && token.is_ascii() {
+        let fb = field.as_bytes();
+        let tb = token.as_bytes();
+        let starts_alnum = tb.first().is_some_and(u8::is_ascii_alphanumeric);
+        let len = tb.len();
+        let mut best = 0;
+        for (start, _) in field.match_indices(token) {
+            if start > 0 && starts_alnum && fb[start - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let rest = fb[start + len..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            if rest == 0 {
+                return 1000;
+            }
+            best = best.max(700 + (200 * len / (len + rest)) as u16);
+        }
+        return best;
+    }
     let mut best = 0;
+    let len = token.chars().count();
+    let starts_alnum = token.starts_with(char::is_alphanumeric);
     for (start, _) in field.match_indices(token) {
-        if start > 0
-            && token.starts_with(char::is_alphanumeric)
-            && field[..start].ends_with(char::is_alphanumeric)
-        {
+        if start > 0 && starts_alnum && field[..start].ends_with(char::is_alphanumeric) {
             continue;
         }
         let rest = field[start + token.len()..]
@@ -79,23 +157,70 @@ fn token_score(field: &str, token: &str) -> u16 {
         if rest == 0 {
             return 1000;
         }
-        let len = token.chars().count();
         best = best.max(700 + (200 * len / (len + rest)) as u16);
     }
     best
 }
 
 fn typo_in_word(word: &str, query: &str) -> bool {
-    let n = query.chars().count();
-    if !(3..=48).contains(&n) || !query.chars().any(char::is_alphabetic) {
+    if word.is_ascii() && query.is_ascii() {
+        let a = query.as_bytes();
+        let n = a.len();
+        if !(3..=48).contains(&n) || !a.iter().any(u8::is_ascii_alphabetic) {
+            return false;
+        }
+        let wb = word.as_bytes();
+        let b = &wb[..wb.len().min(n + 1)];
+        if b.len() + 1 < n {
+            return false;
+        }
+        let i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        if i == n {
+            return true;
+        }
+        if i + 1 < n
+            && b.len() >= n
+            && (i > 0 || n > 3)
+            && a[i] == b[i + 1]
+            && a[i + 1] == b[i]
+            && a[i + 2..] == b[i + 2..n]
+        {
+            return true;
+        }
+        if i == 0 {
+            return false;
+        }
+        return (b.len() > n && a[i..] == b[i + 1..])
+            || (n > 4
+                && (a[i + 1..] == b[i..n - 1]
+                    || (b.len() >= n && a[i + 1..] == b[i + 1..n])));
+    }
+    let mut a = ['\0'; 48];
+    let mut n = 0usize;
+    let mut has_alpha = false;
+    for c in query.chars() {
+        if n == 48 {
+            return false;
+        }
+        a[n] = c;
+        n += 1;
+        has_alpha |= c.is_alphabetic();
+    }
+    if n < 3 || !has_alpha {
         return false;
     }
-    let a = query.chars().collect::<Vec<_>>();
-    let b = word.chars().take(n + 1).collect::<Vec<_>>();
-    if b.len() + 1 < n {
+    let mut b = ['\0'; 49];
+    let mut blen = 0usize;
+    for c in word.chars().take(n + 1) {
+        b[blen] = c;
+        blen += 1;
+    }
+    if blen + 1 < n {
         return false;
     }
-    let i = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let a = &a[..n];
+    let b = &b[..blen];
+    let i = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     if i == n {
         return true;
     }
@@ -164,14 +289,23 @@ impl<'a> PaletteQuery<'a> {
             .filter(|t| !t.trim().is_empty());
         let phrase = quoted.unwrap_or(text);
         let tokens = phrase.split_whitespace().collect::<Vec<_>>();
-        let meaningful = tokens
-            .iter()
-            .copied()
-            .filter(|t| !filler(t))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let optional = !meaningful.is_empty();
-        let short = if optional { &meaningful } else { phrase }.chars().count() < 4;
+        let mut meaningful_chars = 0usize;
+        let mut meaningful_words = 0usize;
+        for &token in &tokens {
+            if !filler(token) {
+                if meaningful_words > 0 {
+                    meaningful_chars += 1;
+                }
+                meaningful_chars += token.chars().count();
+                meaningful_words += 1;
+            }
+        }
+        let optional = meaningful_words > 0;
+        let short = if optional {
+            meaningful_chars < 4
+        } else {
+            phrase.chars().count() < 4
+        };
         Self {
             phrase,
             tokens,
@@ -181,7 +315,12 @@ impl<'a> PaletteQuery<'a> {
         }
     }
 
-    pub fn score(&self, name: &str, fields: &[String], typos: bool) -> Option<u16> {
+    fn score_iter<'b>(
+        &self,
+        name: &str,
+        fields: impl Iterator<Item = &'b str> + Clone,
+        typos: bool,
+    ) -> Option<u16> {
         if self.tokens.is_empty() {
             return None;
         }
@@ -193,7 +332,7 @@ impl<'a> PaletteQuery<'a> {
                 .then_some(1000)
                 .or_else(|| {
                     fields
-                        .iter()
+                        .clone()
                         .any(|f| token_score(f, self.phrase) == 1000)
                         .then_some(600)
                 });
@@ -204,7 +343,7 @@ impl<'a> PaletteQuery<'a> {
             let mut value = token_score(name, token);
             if value < 1000 {
                 let alias = fields
-                    .iter()
+                    .clone()
                     .map(|f| token_score(f, token))
                     .max()
                     .unwrap_or(0);
@@ -235,6 +374,14 @@ impl<'a> PaletteQuery<'a> {
             0
         };
         Some((score.checked_div(count)? as u16) + bonus)
+    }
+
+    pub fn score(&self, name: &str, fields: &[String], typos: bool) -> Option<u16> {
+        self.score_iter(name, fields.iter().map(String::as_str), typos)
+    }
+
+    fn score_strs(&self, name: &str, fields: &[&str], typos: bool) -> Option<u16> {
+        self.score_iter(name, fields.iter().copied(), typos)
     }
 }
 
@@ -278,7 +425,7 @@ impl Workspace {
         cx: &App,
         add: &mut impl FnMut(&'static str, &str, &str, Act),
     ) {
-        let filter = settings::normalized(query);
+        let filter = fast_normalized(query);
         for mut row in self.items_for(Menu::Header(id), cx) {
             let submenu = match row.action {
                 Act::Menu(Menu::FindHere) | Act::Rename(..) | Act::ProjectSettings(_) => continue,
@@ -298,7 +445,7 @@ impl Workspace {
                     Act::Menu(Menu::PaletteThread(id, submenu)),
                 );
                 if !filter.starts_with('>')
-                    && !settings::normalized(submenu.label()).starts_with(&filter)
+                    && !fast_normalized(submenu.label()).starts_with(filter.as_ref())
                 {
                     for child in self.palette_submenu(id, submenu, "", cx) {
                         let title = format!("{}: {}", submenu.label(), child.title);
@@ -350,16 +497,21 @@ impl Workspace {
                 item.icon = "";
             }
         }
-        let filter = settings::normalized(filter);
+        let filter = fast_normalized(filter);
         if filter.is_empty() {
             return items;
         }
-        let query = PaletteQuery::new(&filter);
+        let query = PaletteQuery::new(filter.as_ref());
+        let normalized_titles: Vec<_> = items
+            .iter()
+            .map(|item| fast_normalized(&item.title))
+            .collect();
         for typos in [false, true] {
             let mut found = items
                 .iter()
-                .filter_map(|item| {
-                    let rank = query.score(&settings::normalized(&item.title), &[], typos)?;
+                .zip(&normalized_titles)
+                .filter_map(|(item, title)| {
+                    let rank = query.score_strs(title.as_ref(), &[], typos)?;
                     Some((Reverse(rank), item))
                 })
                 .collect::<Vec<_>>();
@@ -389,7 +541,7 @@ impl Workspace {
         commands: Vec<(Item, &'static str)>,
         text: &str,
     ) -> Vec<Item> {
-        let text = settings::normalized(text);
+        let text = fast_normalized(text);
         let actions_only = text.starts_with('>');
         let query = PaletteQuery::new(text.trim_start_matches('>').trim());
         // Submenu options are searchable by their complete action title.
@@ -401,6 +553,124 @@ impl Workspace {
                 .iter()
                 .any(|(item, _)| matches!(item.action, Act::Menu(Menu::NewThread)));
         let time = now();
+        let command_titles: Vec<Cow<'_, str>> = commands
+            .iter()
+            .map(|(item, _)| {
+                if let Act::Appearance(mode) = item.action {
+                    Cow::Owned(format!("appearance {}", mode.to_lowercase()))
+                } else {
+                    fast_normalized(&item.title)
+                }
+            })
+            .collect();
+        let location = if self.client.remote {
+            "Remote"
+        } else {
+            "Local"
+        };
+        let location_lower = if self.client.remote {
+            "remote"
+        } else {
+            "local"
+        };
+        let current = self.current();
+        let active_project = current
+            .and_then(|t| t.project)
+            .map(|id| self.project_group_id(id));
+
+        // Precompute normalized project and thread metadata once outside the
+        // two-pass typo loop.
+        struct PreparedProject<'a> {
+            id: Id,
+            label: &'a str,
+            norm_label: Cow<'a, str>,
+            path: Cow<'a, str>,
+            norm_path: String,
+            new_thread_norm: Option<String>,
+        }
+        let prepared_projects: Vec<PreparedProject<'_>> = if actions_only {
+            Vec::new()
+        } else {
+            self.active_projects()
+                .into_iter()
+                .map(|p| {
+                    let path = p.path.to_string_lossy();
+                    let search_p = projects::search_path(&path);
+                    let norm_path = fast_normalized(&search_p).into_owned();
+                    let label = self.group_label(p.id);
+                    let norm_label = fast_normalized(label);
+                    let new_thread_norm = (suggest_new_thread && active_project != Some(p.id))
+                        .then(|| format!("new thread in {norm_label}"));
+                    PreparedProject {
+                        id: p.id,
+                        label,
+                        norm_label,
+                        path,
+                        norm_path,
+                        new_thread_norm,
+                    }
+                })
+                .collect()
+        };
+
+        let project_names: HashMap<Id, (&str, Cow<'_, str>)> = if actions_only {
+            HashMap::new()
+        } else {
+            self.state
+                .projects
+                .iter()
+                .map(|p| (p.id, (p.name.as_str(), fast_normalized(&p.name))))
+                .collect()
+        };
+
+        struct PreparedThread<'a> {
+            thread: &'a Thread,
+            project_raw: &'a str,
+            project_norm: &'a str,
+            norm_title: Cow<'a, str>,
+            extra_fields: Vec<String>,
+        }
+        let prepared_threads: Vec<PreparedThread<'_>> = if actions_only {
+            Vec::new()
+        } else {
+            self.state
+                .threads
+                .iter()
+                .filter(|t| t.section != Section::Archived && !t.unsent && !t.side_chat)
+                .map(|t| {
+                    let (project_raw, project_norm) = t
+                        .project
+                        .and_then(|id| project_names.get(&id))
+                        .map_or(("No project", "no project"), |(raw, norm)| {
+                            (*raw, norm.as_ref())
+                        });
+                    let mut extra_fields = Vec::new();
+                    if !t.labels.is_empty() {
+                        extra_fields.push(fast_normalized(&t.labels.join(" ")).into_owned());
+                    }
+                    if let Some(branch) = self.thread_branch(t) {
+                        extra_fields.push(fast_normalized(branch).into_owned());
+                    }
+                    for link in &t.linked_pulls {
+                        extra_fields.push(
+                            fast_normalized(&format!(
+                                "#{} {} {}",
+                                link.number, link.title, link.head_ref_name
+                            ))
+                            .into_owned(),
+                        );
+                    }
+                    PreparedThread {
+                        thread: t,
+                        project_raw,
+                        project_norm,
+                        norm_title: fast_normalized(&t.title),
+                        extra_fields,
+                    }
+                })
+                .collect()
+        };
+
         let mut actions = Vec::new();
         let mut suggestions = Vec::new();
         let mut threads = Vec::new();
@@ -408,14 +678,11 @@ impl Workspace {
         let mut settings = Vec::new();
         let mut contents = Vec::new();
         for typos in [false, true] {
-            for (item, alias) in &commands {
-                let title = if let Act::Appearance(mode) = item.action {
-                    format!("appearance {}", mode.to_lowercase())
-                } else {
-                    settings::normalized(&item.title)
-                };
+            for ((item, alias), title) in commands.iter().zip(&command_titles) {
+                let title = title.as_ref();
+                let alias_slice: &[&str] = if alias.is_empty() { &[] } else { &[*alias] };
                 let Some(mut score) = query
-                    .score(&title, &[alias.to_string()], typos)
+                    .score_strs(title, alias_slice, typos)
                     .or_else(|| query.tokens.is_empty().then_some(1))
                 else {
                     continue;
@@ -427,7 +694,7 @@ impl Workspace {
                         && query.tokens.iter().all(|t| token_score(alias, t) == 1000)
                     {
                         score = 1000;
-                    } else if query.short && token_score(&title, query.phrase) == 0 {
+                    } else if query.short && token_score(title, query.phrase) == 0 {
                         score = score.min(600);
                     }
                 }
@@ -437,7 +704,7 @@ impl Workspace {
                 if matches!(item.action, Act::New(None))
                     && item.icon == "message-square-dashed"
                     && query
-                        .score("new thread in no project", &[], false)
+                        .score_strs("new thread in no project", &[], false)
                         .is_some()
                 {
                     score = score.max(1000);
@@ -451,19 +718,10 @@ impl Workspace {
                 }
             }
             if !actions_only {
-                let location = if self.client.remote {
-                    "Remote"
-                } else {
-                    "Local"
-                };
-                let active_project = self
-                    .current()
-                    .and_then(|t| t.project)
-                    .map(|id| self.project_group_id(id));
                 if suggest_new_thread
                     && self.state.scratch_workspace_root.is_some()
-                    && self.current().is_none_or(|t| t.project.is_some())
-                    && let Some(score) = query.score("new thread in no project", &[], typos)
+                    && current.is_none_or(|t| t.project.is_some())
+                    && let Some(score) = query.score_strs("new thread in no project", &[], typos)
                 {
                     suggestions.push((
                         score.min(1000),
@@ -475,62 +733,52 @@ impl Workspace {
                         },
                     ));
                 }
-                for p in self.active_projects() {
-                    let path = p.path.to_string_lossy();
-                    let fields = [
-                        settings::normalized(&projects::search_path(&path)),
-                        location.to_lowercase(),
-                    ];
-                    let title = self.group_label(p.id).to_owned();
-                    let hint = format!("{location} · {path}");
-                    if let Some(score) = query.score(&settings::normalized(&title), &fields, typos)
-                    {
-                        projects.push((
-                            score,
-                            Item {
-                                icon: "palette-project",
-                                title: title.clone(),
-                                hint: hint.clone(),
-                                action: Act::New(Some(p.id)),
-                            },
-                        ));
-                    }
-                    if suggest_new_thread && active_project != Some(p.id) {
-                        let title = format!("New thread in {title}");
-                        if let Some(score) = query.score(&settings::normalized(&title), &[], typos)
-                        {
+                for p in &prepared_projects {
+                    let fields = [p.norm_path.as_str(), location_lower];
+                    let proj_score = query.score_strs(p.norm_label.as_ref(), &fields, typos);
+                    let new_score = p
+                        .new_thread_norm
+                        .as_deref()
+                        .and_then(|norm| query.score_strs(norm, &[], typos));
+                    if proj_score.is_some() || new_score.is_some() {
+                        let mut hint = Some(format!("{location} · {}", p.path));
+                        if let Some(score) = proj_score {
+                            let h = if new_score.is_some() {
+                                hint.clone().unwrap()
+                            } else {
+                                hint.take().unwrap()
+                            };
+                            projects.push((
+                                score,
+                                Item {
+                                    icon: "palette-project",
+                                    title: p.label.to_owned(),
+                                    hint: h,
+                                    action: Act::New(Some(p.id)),
+                                },
+                            ));
+                        }
+                        if let Some(score) = new_score {
                             suggestions.push((
                                 score.min(1000),
                                 Item {
                                     icon: "palette-new",
-                                    title,
-                                    hint,
+                                    title: format!("New thread in {}", p.label),
+                                    hint: hint.take().unwrap(),
                                     action: Act::New(Some(p.id)),
                                 },
                             ));
                         }
                     }
                 }
-                for t in self
-                    .state
-                    .threads
-                    .iter()
-                    .filter(|t| t.section != Section::Archived && !t.unsent && !t.side_chat)
-                {
-                    let mut fields = vec![
-                        settings::normalized(&self.project_name(t.project)),
-                        settings::normalized(&t.labels.join(" ")),
-                    ];
-                    if let Some(branch) = self.thread_branch(t) {
-                        fields.push(settings::normalized(branch));
-                    }
-                    for link in &t.linked_pulls {
-                        fields.push(settings::normalized(&format!(
-                            "#{} {} {}",
-                            link.number, link.title, link.head_ref_name
-                        )));
-                    }
-                    let field_match = query.score(&settings::normalized(&t.title), &fields, typos);
+                for pt in &prepared_threads {
+                    let t = pt.thread;
+                    let field_match = query.score_iter(
+                        pt.norm_title.as_ref(),
+                        std::iter::once(pt.project_norm)
+                            .chain(pt.extra_fields.iter().map(String::as_str)),
+                        typos,
+                    );
                     let by_id = field_match.is_none() && query.matches_thread_id(t.id);
                     if let Some(score) = field_match.or_else(|| by_id.then_some(600)) {
                         threads.push((
@@ -543,13 +791,12 @@ impl Workspace {
                                 title: t.title.clone(),
                                 hint: if by_id {
                                     format!("ID or link: {}", query.phrase)
-                                } else if token_score(&fields[0], query.phrase) > 0
-                                    && token_score(&settings::normalized(&t.title), query.phrase)
-                                        == 0
+                                } else if token_score(pt.project_norm, query.phrase) > 0
+                                    && token_score(pt.norm_title.as_ref(), query.phrase) == 0
                                 {
-                                    format!("Project: {}", self.project_name(t.project))
+                                    format!("Project: {}", pt.project_raw)
                                 } else {
-                                    self.project_name(t.project)
+                                    pt.project_raw.to_owned()
                                 },
                                 action: Act::Open(t.id),
                             },
@@ -560,7 +807,7 @@ impl Workspace {
                         contents.push(Item {
                             icon: "message-square",
                             title: t.title.clone(),
-                            hint: self.project_name(t.project),
+                            hint: pt.project_raw.to_owned(),
                             action: Act::OpenMatch(Box::new(hit.clone())),
                         });
                     }
@@ -700,10 +947,15 @@ impl Workspace {
                 ),
             );
         }
-        let location = if self.client.remote {
-            self.machine()
+        let location_label: SharedString = if self.client.remote {
+            format!("· {}", self.machine()).into()
         } else {
-            self.localized("Local")
+            let loc = self.localized("Local");
+            if loc == "Local" {
+                SharedString::new_static("· Local")
+            } else {
+                format!("· {loc}").into()
+            }
         };
         let branch = self.thread_branch(t);
         body.child(title).child(
@@ -713,7 +965,7 @@ impl Workspace {
                     s.child(self.project_badge_at(t.project, 12.))
                 })
                 .child(div().min_w_0().truncate().child(item.hint.clone()))
-                .child(div().flex_none().child(format!("· {location}")))
+                .child(div().flex_none().child(location_label))
                 .when_some(branch, |s, name| {
                     let worktree = self
                         .state
