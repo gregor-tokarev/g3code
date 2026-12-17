@@ -1218,7 +1218,7 @@ impl Workspace {
                 }
                 Act::CopyPromptLink(_) => "copy share prompt link",
                 Act::ProjectSettings(_) => {
-                    "project settings name icon scripts model workspace grouping checkout remove t3.json"
+                    "project settings name icon scripts model workspace grouping checkout remove g3.json"
                 }
                 _ => "",
             };
@@ -1317,7 +1317,7 @@ impl Workspace {
                     add(
                         "palette",
                         theme,
-                        if theme == self.preference("theme-name", "T3 Code") {
+                        if theme == self.preference("theme-name", "G3 Code") {
                             "Current"
                         } else {
                             ""
@@ -1451,7 +1451,7 @@ impl Workspace {
                 add(
                     "bug",
                     "Triage an issue",
-                    "An agent investigates a T3 Code problem and helps file an issue",
+                    "An agent investigates a G3 Code problem and helps file an issue",
                     Act::Triage,
                 );
                 if current.is_some_and(|t| !t.unsent) {
@@ -1576,7 +1576,7 @@ impl Workspace {
                 add("circle-dot", "Open issues", "", Act::Inbox(false));
                 add(
                     "plug",
-                    "Use T3 Code in another app (MCP)",
+                    "Use G3 Code in another app (MCP)",
                     "",
                     Act::Menu(M::Mcp),
                 );
@@ -1768,7 +1768,7 @@ impl Workspace {
                         add(
                             "palette",
                             &format!("Change theme: {theme}"),
-                            if theme == self.preference("theme-name", "T3 Code") {
+                            if theme == self.preference("theme-name", "G3 Code") {
                                 "Current"
                             } else {
                                 ""

@@ -252,7 +252,7 @@ impl Workspace {
         } else {
             "You appear to be offline."
         });
-        let message = self.tr("Could not load T3 Connect environments");
+        let message = self.tr("Could not load G3 Connect environments");
         let error = self.scheme_color("destructive", rgb(0xfb2c36));
         let retry = self
             .settings_button("retry-environments", cx, |this, w, cx| {
@@ -806,7 +806,7 @@ impl Workspace {
         );
         let mut sections=vec![
             self.section("This app",vec![self.settings_row("Local environment",
-                if local {"Run agents on this computer. Turn off to use T3 Code only with remote environments."} else {"Turned off. Agents only run in remote environments."},
+                if local {"Run agents on this computer. Turn off to use G3 Code only with remote environments."} else {"Turned off. Agents only run in remote environments."},
                 self.settings_control("local-environment",cx,|this,w,cx|this.local_environment(w,cx))
                     .map(|s| self.environment_control_focus(s, local_focus, 0.)).aria_label("Local environment")
                     .h(px(if self.preferences.phone {22.} else {18.})).rounded_full().child(local_track))]),

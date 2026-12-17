@@ -490,7 +490,7 @@ impl Workspace {
                     "#local"
                 };
                 format!(
-                    "[{}](t3-context://v1/thread/thread_{id}{binding})",
+                    "[{}](g3-context://v1/thread/thread_{id}{binding})",
                     thread::title(label)
                 )
             }

@@ -40,7 +40,7 @@ Labs	Boring sidebar (group by project)	beta folders project tree classic sidebar
 Chat	Tool calls in chat	hide tool calls commands edits searches work log activity quiet chat zen final answers only
 Chat	Screen reader announcements	accessibility a11y screen reader nvda jaws voiceover orca narrator announce messages activity steps
 Chat	Screen reader window title	accessibility a11y screen reader nvda jaws voiceover orca narrator window title tab title alt tab taskbar thread status order working approval
-Labs	Guest links	beta share guest invite link teammate watch t3 connect tunnel
+Labs	Guest links	beta share guest invite link teammate watch g3 connect tunnel
 Labs	Linked environments	beta link another machine vps peer agents work there delegate
 Labs	Workflows	beta workflow durable runs automation steps schedule webhook folder
 Labs	Skipped runs kept	workflow history retention delete old skipped runs webhook
@@ -70,7 +70,7 @@ Maintenance	Continue threads after restarts	resume running active interrupted wo
 Maintenance	Keep awake while agents work	caffeinate sleep prevent stay awake power laptop lid inhibit
 Maintenance	Background activity	balanced performance battery saver advanced git fetch provider health refresh host power monitor idle policy
 Threads	New threads	default workspace mode draft local worktree
-Worktrees	Submodules	git submodule init recursive top-level none worktree t3.json
+Worktrees	Submodules	git submodule init recursive top-level none worktree g3.json
 Worktrees	Start from remote	new worktrees start remote origin latest fetched branch local
 Threads	Add project starts in	base directory folder browser path home
 Threads	Clone into host folders	ghq clone destination host owner repository root layout
@@ -83,7 +83,7 @@ Threads	Text generation model	generated thread titles source control content def
 Threads	Thread title instructions	generated thread titles prompt custom style naming rename regenerate
 About	Version	about check for updates download install upgrade release
 About	Update track	release channel stable latest nightly prerelease
-About	t3 command	cli terminal shell path install command line
+About	g3 command	cli terminal shell path install command line
 About	Mobile app	phone tablet iPhone iPad iOS Android App Store Google Play QR
 About	Welcome page	onboarding setup first run getting started agents import projects
 About	Privacy policy	telemetry analytics usage data tracking legal opt out
@@ -111,7 +111,7 @@ Browser	Show key presses in recordings	browser preview keyboard shortcuts keystr
 Browser	Show mouse presses in recordings	browser preview clicks buttons drag overlay capture
 Browser	Open links in	links default browser in-app browser external open
 Browser	Search engine	address bar duckduckgo google bing brave kagi ecosia custom url
-Diffs & pull requests	Open pull requests in T3 Code	pr commit links GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps browser external click default pull request view panel
+Diffs & pull requests	Open pull requests in G3 Code	pr commit links GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps browser external click default pull request view panel
 Browser	Auto-show floating preview	agent opens browser device simulator pop into view hide
 Source control & issues	Automatically pull	auto pull default branch current checkout fast forward upstream
 Source control & issues	Remove agent credits when merging	pull request GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps squash co-authored-by attribution claude codex generated
@@ -128,18 +128,18 @@ Source control & issues	Source control writer model	override generated commit ch
 Source control & issues	Review guides (beta)	pull request pr guided review guide tour beta experimental
 Source control & issues	Review guide model	pull request pr guided review guide brief maintainer
 Source control & issues	Review guide instructions	pull request pr guided review guide preferences taste prompt custom
-Projects	Actions	commands scripts setup run dev server checkout worktree t3.json import
+Projects	Actions	commands scripts setup run dev server checkout worktree g3.json import
 Projects	Repositories	tracked folders multi repo workspace code-workspace rescan add folder
 Sharing & access	Environment icon	machine glyph sidebar mac mini studio laptop desktop server cloud vm
 Environments	Local environment	turn off on disable enable local server agents remote only restart
 Sharing & access	Network access	expose backend remote pairing local machine interfaces host restart
 Sharing & access	Tailscale HTTPS	serve magicdns endpoint remote secure network
-Sharing & access	T3 Connect	managed tunnel cloud other devices remote tunnels limit t3 chat
-Sharing & access	Publish agent activity	mobile notifications live activities without t3 connect
+Sharing & access	G3 Connect	managed tunnel cloud other devices remote tunnels limit g3 chat
+Sharing & access	Publish agent activity	mobile notifications live activities without g3 connect
 Sharing & access	MCP URL	outside agents chatgpt claude codex hosted bot oauth server address copy
 Sharing & access	Preview tunnel	localhost loopback port forwarding open on this device browser tabs stream security
 Sharing & access	This machine	connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint
 Environments	Linked environments	link peer another machine vps agents work there handoff pairing code
-Environments	Environments	add pair backend host code ssh config agent tunnel saved t3 connect
+Environments	Environments	add pair backend host code ssh config agent tunnel saved g3 connect
 Environments	Pull request sharing	pull request routing trusted environments shared credentials permissions read actions source control GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps
 Archive	Archived threads	restore reopen deleted history projects

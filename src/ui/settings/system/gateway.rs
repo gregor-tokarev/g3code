@@ -23,7 +23,7 @@ impl Workspace {
         let disabled = self.client.local.is_none() || self.preferences.scope.is_some();
         let on = self.gateway_enabled();
         self.settings_row("MCP gateway",
-            "Agents reach HTTP MCP servers through T3 Code, which keeps their credentials out of the agent's config. Open threads switch over when their agent restarts. Manage servers in Tools.",
+            "Agents reach HTTP MCP servers through G3 Code, which keeps their credentials out of the agent's config. Open threads switch over when their agent restarts. Manage servers in Tools.",
             self.lab_switch("mcp-gateway",on,!disabled,cx,move|this,_|{
                 let Some(server)=&this.client.local else{return;};
                 let view=server.gateway_view();
@@ -299,7 +299,7 @@ impl Workspace {
         }
         vec![self.scope_row(true,cx),col().flex_none().gap(px(10.)).child(header).child(self.group(rows)),
             col().flex_none().gap(px(8.)).child(self.settings_heading("Found in your agents"))
-              .child(small().line_height(px(18.)).mt(px(-6.)).px(px(16.)).text_color(self.dim()).child("Servers from your agents' own configs. Adding one copies it to T3 Code without changing their files."))
+              .child(small().line_height(px(18.)).mt(px(-6.)).px(px(16.)).text_color(self.dim()).child("Servers from your agents' own configs. Adding one copies it to G3 Code without changing their files."))
               .child(self.group(found))]
     }
 }

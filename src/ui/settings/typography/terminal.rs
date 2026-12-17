@@ -136,7 +136,7 @@ impl Workspace {
                             .when(
                                 matches!(
                                     text,
-                                    "→ " | "t3code "
+                                    "→ " | "g3code "
                                         | "git:("
                                         | "main"
                                         | ") "
@@ -185,7 +185,7 @@ impl Workspace {
             line(
                 &[
                     (green, "→ "),
-                    (cyan, "t3code "),
+                    (cyan, "g3code "),
                     (blue, "git:("),
                     (red, "main"),
                     (blue, ") "),

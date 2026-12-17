@@ -11,7 +11,7 @@ pub(super) const TITLES: [&str; 8] = [
     "Quick question about the sidebar",
 ];
 const BRANCHES: [&str; 8] = [
-    "t3/mobile-workflows",
+    "g3/mobile-workflows",
     "feature/settings-rename",
     "fix/deploy-check",
     "perf/build-cache",
@@ -264,7 +264,7 @@ impl Workspace {
                             .font_weight(FontWeight::BOLD)
                             .bg(color.opacity(0.13))
                             .text_color(color)
-                            .child(if web { "WS" } else { "T3" }),
+                            .child(if web { "WS" } else { "G3" }),
                     )
                     .when(i == 0, |s| {
                         s.child(
@@ -278,7 +278,7 @@ impl Workspace {
             Project => div()
                 .min_w_0()
                 .truncate()
-                .child(if web { "website" } else { "t3code" })
+                .child(if web { "website" } else { "g3code" })
                 .into_any_element(),
             Title => layout
                 .title(

@@ -232,7 +232,7 @@ impl Workspace {
             ("label", provider),
             ("binary", if claude { "claude" } else { "codex" }),
             ("home", if claude { "~/.claude" } else { "~/.codex" }),
-            ("shadow", "~/.codex-t3/personal"),
+            ("shadow", "~/.codex-g3/personal"),
             ("compact", "e.g. 300000"),
             ("args", if claude { "e.g. --chrome" } else { "" }),
         ] {
@@ -725,7 +725,7 @@ impl Workspace {
                     "Custom Codex home and config directory.".into(),
                     "~/.codex",
                 ));
-                fields.push(("shadow","Shadow home path","Account-specific Codex home. Keeps auth.json separate while sharing state from CODEX_HOME.".into(),"~/.codex-t3/personal"));
+                fields.push(("shadow","Shadow home path","Account-specific Codex home. Keeps auth.json separate while sharing state from CODEX_HOME.".into(),"~/.codex-g3/personal"));
                 fields.push((
                     "args",
                     "Launch arguments",

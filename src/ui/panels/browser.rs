@@ -212,7 +212,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.preference("link-target", "Your default browser") != "T3 Code"
+        if self.preference("link-target", "Your default browser") != "G3 Code"
             || self.selected.is_none()
             || self.inbox.is_some()
             || window.modifiers().shift

@@ -254,7 +254,7 @@ impl AssistantQuote {
     }
 
     pub fn marker(&self) -> String {
-        let mut url = reqwest::Url::parse("t3-citation://v1/").expect("citation base URL");
+        let mut url = reqwest::Url::parse("g3-citation://v1/").expect("citation base URL");
         {
             let mut pairs = url.query_pairs_mut();
             pairs
@@ -283,7 +283,11 @@ impl AssistantQuote {
     }
 
     fn ids(&self) -> Option<[String; 3]> {
-        let mut parts = self.source.strip_prefix("t3-citation://v1/")?.split('/');
+        let mut parts = self
+            .source
+            .strip_prefix("g3-citation://v1/")
+            .or_else(|| self.source.strip_prefix("t3-citation://v1/"))?
+            .split('/');
         let mut next = || {
             let decoded = percent_encoding::percent_decode_str(parts.next()?)
                 .decode_utf8()
@@ -311,7 +315,7 @@ impl AssistantQuote {
 
 pub fn assistant_quotes(text: &str) -> impl Iterator<Item = (Range<usize>, AssistantQuote)> + '_ {
     static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\[Assistant quote\]\((t3-citation://v1/[^\s)]+)\)").unwrap()
+        regex::Regex::new(r"\[Assistant quote\]\(([gt]3-citation://v1/[^\s)]+)\)").unwrap()
     });
     LINK.captures_iter(text).filter_map(|capture| {
         let link = capture.get(1)?.as_str();
@@ -357,7 +361,7 @@ pub fn assistant_quotes(text: &str) -> impl Iterator<Item = (Range<usize>, Assis
 fn image_links(text: &str) -> impl Iterator<Item = (Range<usize>, Id, &str)> + '_ {
     static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"!\[(image\.(?:png|jpg|gif|webp))\]\(t3-context://v1/image/image_([a-fA-F0-9-]{36})\)",
+            r"!\[(image\.(?:png|jpg|gif|webp))\]\([gt]3-context://v1/image/image_([a-fA-F0-9-]{36})\)",
         )
         .unwrap()
     });
@@ -396,7 +400,7 @@ pub fn markdown_code_ranges(text: &str) -> Vec<Range<usize>> {
 fn thread_links(text: &str, links: &mut Vec<(Range<usize>, MessageLink)>) {
     static THREAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"\[([^\[\]\\\r\n]{1,200})\]\(t3-context://v1/thread/thread_([a-zA-Z0-9_.-]{1,192})(#local)?\)",
+            r"\[([^\[\]\\\r\n]{1,200})\]\([gt]3-context://v1/thread/thread_([a-zA-Z0-9_.-]{1,192})(#local)?\)",
         ).unwrap()
     });
     let code = markdown_code_ranges(text);
@@ -461,21 +465,23 @@ impl ThreadContexts {
     }
 }
 
+// Cheap prefilters shared by both generations of saved links. The parsers
+// above validate the complete g3 or t3 scheme before accepting a reference.
 pub fn message_links(text: &str) -> Vec<(Range<usize>, MessageLink)> {
     let mut links = super::side_links(text)
         .map(|(span, id)| (span, MessageLink::Side(id)))
         .chain(reviews(text).map(|(span, note)| (span, MessageLink::Review(note))))
         .collect::<Vec<_>>();
-    if text.contains("t3-context://v1/thread/") {
+    if text.contains("-context://v1/thread/") {
         thread_links(text, &mut links);
     }
-    if text.contains("t3-context://v1/image/") {
+    if text.contains("-context://v1/image/") {
         links.extend(
             image_links(text)
                 .map(|(span, id, name)| (span, MessageLink::Image(id, name.to_owned()))),
         );
     }
-    if text.contains("t3-citation://v1/") {
+    if text.contains("-citation://v1/") {
         links.extend(assistant_quotes(text).map(|(span, quote)| (span, MessageLink::Quote(quote))));
     }
     for (start, _) in text.match_indices(TerminalExcerpt::PREFIX) {
@@ -504,9 +510,9 @@ pub fn message_links(text: &str) -> Vec<(Range<usize>, MessageLink)> {
 pub fn prompt_label(text: &str) -> String {
     let text = ReplyTo::split(text).map_or(text, |(_, body)| body);
     if !text.contains("[[")
-        && !text.contains("t3-context://v1/thread/")
-        && !text.contains("t3-context://v1/image/")
-        && !text.contains("t3-citation://v1/")
+        && !text.contains("-context://v1/thread/")
+        && !text.contains("-context://v1/image/")
+        && !text.contains("-citation://v1/")
     {
         return text.to_owned();
     }
@@ -568,7 +574,7 @@ fn expand_reviews(text: &str, provider: bool) -> String {
                 if provider {
                     threads.append(&mut out, id.to_string(), &title, true);
                 } else {
-                    out.push_str(&format!("[{title}](t3-context://v1/thread/thread_{id})"));
+                    out.push_str(&format!("[{title}](g3-context://v1/thread/thread_{id})"));
                 }
                 last = span.end;
                 continue;
@@ -649,9 +655,9 @@ fn expand_reviews(text: &str, provider: bool) -> String {
         out.push_str("\n</assistant_citations>");
     }
     if !threads.entries.is_empty() {
-        out.push_str("\n\n<t3_context version=\"1\">\n");
+        out.push_str("\n\n<g3_context version=\"1\">\n");
         out.push_str(&threads.entries.join("\n"));
-        out.push_str("\n</t3_context>");
+        out.push_str("\n</g3_context>");
     }
     out
 }

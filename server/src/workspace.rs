@@ -937,8 +937,9 @@ fn status(root: &Path) -> Result<GitStatus> {
     let mut branch_push_remote: Option<String> = None;
     let mut branch_remote: Option<String> = None;
     let mut branch_merge: Option<String> = None;
+    let mut g3_merge_base_ref: Option<String> = None;
     let mut t3_merge_base_ref: Option<String> = None;
-    let mut t3_merge_base: Option<String> = None;
+    let mut has_merge_base = false;
     let mut gh_merge_base: Option<String> = None;
     let mut has_url_rewrite = false;
 
@@ -990,13 +991,10 @@ fn status(root: &Path) -> Result<GitStatus> {
                         "pushremote" => branch_push_remote = opt,
                         "remote" => branch_remote = opt,
                         "merge" => branch_merge = opt,
-                        "t3-merge-base-ref" => {
-                            let v = val.trim_end_matches('\n');
-                            t3_merge_base_ref = (!v.is_empty()).then(|| v.to_owned());
-                        }
-                        "t3-merge-base" => {
-                            let v = val.trim_end_matches('\n');
-                            t3_merge_base = (!v.is_empty()).then(|| v.to_owned());
+                        "g3-merge-base-ref" => g3_merge_base_ref = opt,
+                        "t3-merge-base-ref" => t3_merge_base_ref = opt,
+                        "g3-merge-base" | "t3-merge-base" => {
+                            has_merge_base |= !val.trim_end_matches('\n').is_empty();
                         }
                         "gh-merge-base" => {
                             let v = val.trim_end_matches('\n');
@@ -1153,13 +1151,14 @@ fn status(root: &Path) -> Result<GitStatus> {
     };
 
     if has_remote && upstream.is_empty() && !branch.starts_with("HEAD ") && !unborn {
-        let fast_ahead = if let Some(full) = t3_merge_base_ref.as_deref()
+        let merge_base_ref = g3_merge_base_ref.or(t3_merge_base_ref);
+        let fast_ahead = if let Some(full) = merge_base_ref.as_deref()
             && (full.starts_with("refs/heads/") || full.starts_with("refs/remotes/"))
             && !full.ends_with("/HEAD")
         {
             rev_list_count(root, full)
-        } else if t3_merge_base_ref.is_none()
-            && t3_merge_base.is_none()
+        } else if merge_base_ref.is_none()
+            && !has_merge_base
             && gh_merge_base.is_none()
             && let (Some(prim), Some(def)) = (primary, default.as_deref())
             && def != branch
@@ -1415,7 +1414,7 @@ pub(super) fn scheduled_workspace(
             let request = WorktreeRequest::Create {
                 start_remote,
                 cwd: repo.to_owned(),
-                branch: format!("t3/task-{}", Id::new_v4().simple()),
+                branch: format!("g3/task-{}", Id::new_v4().simple()),
                 directory,
                 from_remote,
                 base_branch: branch.trim_end().into(),
@@ -1445,8 +1444,23 @@ pub(super) fn scheduled_workspace(
     }
 }
 
+// Choose the file before opening it. An invalid or inaccessible g3.json
+// must not silently activate scripts from an older configuration.
+pub(super) fn project_config(root: &Path) -> &'static str {
+    if root
+        .join("g3.json")
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        "t3.json"
+    } else {
+        "g3.json"
+    }
+}
+
 pub(super) fn project_defaults(root: &Path) -> crate::protocol::ProjectFileDefaults {
     use crate::protocol::{ProjectFileDefaults, Submodules};
+    let config = project_config(root);
     const LIMIT: u64 = 1_048_576;
     let read = || -> Option<serde_json::Value> {
         let mut options = fs::File::options();
@@ -1456,7 +1470,7 @@ pub(super) fn project_defaults(root: &Path) -> crate::protocol::ProjectFileDefau
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
         }
-        let file = options.open(root.join("t3.json")).ok()?;
+        let file = options.open(root.join(config)).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > LIMIT {
             return None;
@@ -1472,6 +1486,7 @@ pub(super) fn project_defaults(root: &Path) -> crate::protocol::ProjectFileDefau
         return ProjectFileDefaults::default();
     };
     ProjectFileDefaults {
+        legacy_config: config == "t3.json",
         worktree: match json["defaultThreadEnvMode"].as_str() {
             Some("local") => Some(false),
             Some("worktree") => Some(true),
@@ -2243,9 +2258,9 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
         }
         A::Scripts => {
             let mut scripts = vec![];
-            if cwd.join("t3.json").is_file() {
-                let config: serde_json::Value =
-                    serde_json::from_str(&read_text(&cwd, Path::new("t3.json"))?.1)?;
+            let file = Path::new(project_config(&cwd));
+            if cwd.join(file).is_file() {
+                let config: serde_json::Value = serde_json::from_str(&read_text(&cwd, file)?.1)?;
                 for entry in config["scripts"].as_array().into_iter().flatten() {
                     if let (Some(name), Some(cmd)) =
                         (entry["name"].as_str(), entry["command"].as_str())

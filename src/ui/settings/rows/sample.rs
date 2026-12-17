@@ -402,7 +402,7 @@ impl Workspace {
                                     .text_color(self.dim())
                                     .text_size(px(11.))
                                     .child(icon("github").size(px(12.)))
-                                    .child("pingdotgg/t3code")
+                                    .child("gregor-tokarev/g3code")
                                     .child(spacer())
                                     .child(elapsed),
                             ),

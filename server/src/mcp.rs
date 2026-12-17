@@ -18,46 +18,46 @@ fn tools(read_only: bool) -> Vec<Value> {
         json!({}),
         &[],
     );
-    tool("t3_project_list", "List project folders.", json!({}), &[]);
+    tool("g3_project_list", "List project folders.", json!({}), &[]);
     tool(
-        "t3_thread_list",
+        "g3_thread_list",
         "List threads in one project or all projects.",
         json!({"projectId":id,"allProjects":boolean,"titleContains":string,"settled":boolean,"snoozed":boolean,"limit":limit,"cursor":{"type":"integer","minimum":0}}),
         &[],
     );
     tool(
-        "t3_thread_read",
+        "g3_thread_read",
         "Read the latest messages or activity in a conversation.",
         json!({"threadId":id,"limit":limit,"afterPosition":{"type":"integer"},"beforePosition":{"type":"integer"},"view":{"enum":["messages","activity"]}}),
         &["threadId"],
     );
     tool(
-        "t3_thread_wait",
+        "g3_thread_wait",
         "Wait up to 45 seconds for a turn to finish or need input.",
         json!({"threadId":id,"timeoutMs":{"type":"integer","minimum":1,"maximum":45000}}),
         &["threadId"],
     );
     if !read_only {
         tool(
-            "t3_thread_launch",
+            "g3_thread_launch",
             "Create a supervised thread in a project or scratch folder, optionally sending a prompt.",
             json!({"projectId":id,"scratch":boolean,"title":string,"message":string}),
             &["title"],
         );
         tool(
-            "t3_thread_send",
+            "g3_thread_send",
             "Send a prompt or queue it behind a running turn. Uses the thread's current permissions.",
             json!({"threadId":id,"message":string}),
             &["threadId", "message"],
         );
         tool(
-            "t3_thread_interrupt",
+            "g3_thread_interrupt",
             "Stop the current turn.",
             json!({"threadId":id}),
             &["threadId"],
         );
         tool(
-            "t3_thread_organize",
+            "g3_thread_organize",
             "Organize a thread. Use an RFC 3339 timestamp for snoozedUntil.",
             json!({"threadId":id,"action":{"enum":["pin","unpin","settle","unsettle","snooze","unsnooze","archive","unarchive"]},"snoozedUntil":string}),
             &["threadId", "action"],
@@ -66,7 +66,7 @@ fn tools(read_only: bool) -> Vec<Value> {
     for tool in &mut tools {
         tool["inputSchema"]["properties"]["environmentId"] = id.clone();
     }
-    tools.push(json!({"name":"t3_environment_links","description":"List the machines directly linked to this environment.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+    tools.push(json!({"name":"g3_environment_links","description":"List the machines directly linked to this environment.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
     tools
 }
 
@@ -109,8 +109,17 @@ async fn snapshot(server: &Server) -> Result<Snapshot> {
     Ok(state)
 }
 
+// Advertise G3 names while accepting cached client calls and older peers.
+fn tool_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("t3_") {
+        Some(suffix) => format!("g3_{suffix}").into(),
+        None => name.into(),
+    }
+}
+
 async fn call(server: &Server, name: &str, mut args: Value, read_only: bool) -> Result<Value> {
-    if name == "t3_environment_links" {
+    let name = &*tool_name(name);
+    if name == "g3_environment_links" {
         let state = snapshot(server).await?;
         let enabled = state
             .options
@@ -128,8 +137,10 @@ async fn call(server: &Server, name: &str, mut args: Value, read_only: bool) -> 
             tools(read_only).iter().any(|t| t["name"] == name),
             "Unknown or unauthorized tool"
         );
+        // Use the original wire names so older linked servers can respond.
+        let wire_name = name.replacen("g3_", "t3_", 1);
         return server
-            .call_link(serde_json::from_value(id)?, name, args, read_only)
+            .call_link(serde_json::from_value(id)?, &wire_name, args, read_only)
             .await;
     }
     local(server, name, args, read_only, None).await
@@ -142,8 +153,9 @@ pub(crate) async fn local(
     read_only: bool,
     access: Option<&crate::transport::pairing::peers::Grant>,
 ) -> Result<Value> {
+    let name = &*tool_name(name);
     ensure!(
-        args.get("environmentId").is_none() && name != "t3_environment_links",
+        args.get("environmentId").is_none() && name != "g3_environment_links",
         "A machine link cannot forward to another machine"
     );
     let tool = tools(read_only)
@@ -180,7 +192,7 @@ pub(crate) async fn local(
         .map(str::parse::<Id>)
         .transpose()?;
     match name {
-        "t3_project_list" => return Ok(json!({"projects":state.projects})),
+        "g3_project_list" => return Ok(json!({"projects":state.projects})),
         "orchestrator_capabilities" => {
             let providers: Vec<_> = state
                 .providers
@@ -189,7 +201,7 @@ pub(crate) async fn local(
                 .collect();
             return Ok(json!({"providers":providers,"readOnly":read_only}));
         }
-        "t3_thread_list" => {
+        "g3_thread_list" => {
             ensure!(
                 project.is_some() || args["allProjects"] == true,
                 "Select a project or set allProjects to true"
@@ -221,7 +233,7 @@ pub(crate) async fn local(
             threads.truncate(limit);
             return Ok(json!({"threads":threads,"nextCursor":more.then(||cursor+limit)}));
         }
-        "t3_thread_launch" => {
+        "g3_thread_launch" => {
             ensure!(
                 project.is_some() != (args["scratch"] == true),
                 "Select either projectId or scratch"
@@ -280,7 +292,7 @@ pub(crate) async fn local(
         .find(|t| t.id == id)
         .context("Unknown thread")?;
     if let Some(grant) = access
-        && !matches!(name, "t3_thread_read" | "t3_thread_wait")
+        && !matches!(name, "g3_thread_read" | "g3_thread_wait")
     {
         ensure!(
             grant.may_edit(id),
@@ -288,7 +300,7 @@ pub(crate) async fn local(
         );
     }
     match name {
-        "t3_thread_read" => {
+        "g3_thread_read" => {
             let Event::History(_, messages) = server.request(Request::History(id)).await? else {
                 bail!("No history")
             };
@@ -299,7 +311,7 @@ pub(crate) async fn local(
             items.reverse();
             Ok(json!({"thread":meta(thread),"items":items}))
         }
-        "t3_thread_wait" => {
+        "g3_thread_wait" => {
             let timeout = std::time::Duration::from_millis(
                 args["timeoutMs"].as_u64().unwrap_or(30000).clamp(1, 45000),
             );
@@ -326,7 +338,7 @@ pub(crate) async fn local(
                 .await
                 .unwrap_or_else(|_| Ok(json!({"threadId":id,"timedOut":true})))
         }
-        "t3_thread_send" => {
+        "g3_thread_send" => {
             let text = args["message"].as_str().context("Missing message")?.into();
             server
                 .request(Request::Send(
@@ -348,11 +360,11 @@ pub(crate) async fn local(
                 .await?;
             Ok(json!({"threadId":id,"accepted":true}))
         }
-        "t3_thread_interrupt" => {
+        "g3_thread_interrupt" => {
             server.request(Request::Interrupt(id)).await?;
             Ok(json!({"threadId":id,"interrupted":true}))
         }
-        "t3_thread_organize" => {
+        "g3_thread_organize" => {
             let (section, wake) = match args["action"].as_str() {
                 Some("pin") => (Section::Pinned, None),
                 Some("settle") => (Section::Settled, None),

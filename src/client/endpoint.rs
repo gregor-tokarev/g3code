@@ -152,7 +152,7 @@ pub fn pairing_fields(value: &str) -> Option<(String, String)> {
         url::Url::parse(&format!("https://{raw}"))
     }
     .ok()?;
-    if url.host_str() == Some("pair") && url.scheme() == "t3code" {
+    if url.host_str() == Some("pair") && matches!(url.scheme(), "g3code" | "t3code") {
         let (_, embedded) = url.query_pairs().find(|(k, _)| k == "pairingUrl")?;
         url = url::Url::parse(&embedded).ok()?;
     }

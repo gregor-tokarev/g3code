@@ -294,7 +294,7 @@ impl ProviderForm {
             };
             let mut fields = vec![("binary", binary)];
             if self.provider == "Codex" {
-                fields.extend([("home", "~/.codex"), ("shadow", "~/.codex-t3/personal")]);
+                fields.extend([("home", "~/.codex"), ("shadow", "~/.codex-g3/personal")]);
             } else if self.provider == "Claude" {
                 fields.extend([("home", "~/.claude"), ("compact", "e.g. 300000")]);
             }

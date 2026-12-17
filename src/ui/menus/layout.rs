@@ -984,7 +984,7 @@ impl Workspace {
             } else {
                 list.child(
                     muted_label(if menu == Menu::Scripts {
-                        "No project actions in t3.json"
+                        "No project actions in g3.json"
                     } else {
                         "No results"
                     })

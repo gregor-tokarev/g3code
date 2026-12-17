@@ -1,7 +1,7 @@
 use super::*;
 use kit::component::input::GutterStyle;
 
-const TEMPLATE: &str = r#"const { workflow, step, agent, ask, stop } = T3;
+const TEMPLATE: &str = r#"const { workflow, step, agent, ask, stop } = G3;
 
 workflow(
   "my-workflow",

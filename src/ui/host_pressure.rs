@@ -444,7 +444,7 @@ impl Workspace {
             let detail = match kind {
                 0 => "Agents keep waiting while the system frees up memory, so they may stop responding. Stopping the largest agent helps the rest.".into(),
                 1 => sample.disk.map_or_else(||"Agents fail once the disk is full. Remove worktrees you no longer need.".into(),
-                    |disk|format!("{} left where T3 Code keeps its data and worktrees. Agents fail once it is full. Remove worktrees you no longer need.", rounded_free(disk.available))),
+                    |disk|format!("{} left where G3 Code keeps its data and worktrees. Agents fail once it is full. Remove worktrees you no longer need.", rounded_free(disk.available))),
                 2 => "Work waits for a free CPU most of the time, so agents and builds run slowly.".into(),
                 _ => "Work waits on disk reads and writes most of the time, so agents run slowly.".into(),
             };

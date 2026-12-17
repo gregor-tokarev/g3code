@@ -222,7 +222,7 @@ impl Workspace {
         let deferred = self.general_sections_deferred(viewport_height);
         let mut sections = vec![
             self.preference_section("Notifications",vec![
-                self.settings_row("Thread notifications", "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
+                self.settings_row("Thread notifications", "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while G3 Code is open.",
                     self.choice("notifications",notifications,&["Off","Notifications only","Sound only","Notifications with sound"],224.,cx)),
                 self.general_switch("toasts","In-app notifications","Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",false,cx)
             ], &["notifications","toasts"],cx),
@@ -410,7 +410,7 @@ impl Workspace {
             ], &["diff-layout","space","diff-state","diff-colors"],cx),
             self.preference_section("Pull requests",vec![
                 self.general_switch("proactive-diff","Open pull requests and changes panels proactively","Open linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",false,cx),
-                self.general_switch("pull-request-links","Open pull requests in T3 Code","Clicking a pull request link opens it in T3 Code. Turn off to open pull request links like any other link, on your git host.",true,cx)
+                self.general_switch("pull-request-links","Open pull requests in G3 Code","Clicking a pull request link opens it in G3 Code. Turn off to open pull request links like any other link, on your git host.",true,cx)
             ], &["proactive-diff","pull-request-links"],cx)
         ]
     }

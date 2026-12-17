@@ -305,7 +305,11 @@ impl Workspace {
                 track,
             ),
             self.cli_command_row(cx),
-            self.settings_row("Mobile app", "Requires a T3 Code server.", stores),
+            self.settings_row(
+                "Mobile app",
+                "These apps require the original server and cannot pair with G3 Code.",
+                stores,
+            ),
             self.settings_row(
                 "Welcome page",
                 "See your agents, import projects, and find the mobile apps.",
@@ -318,7 +322,7 @@ impl Workspace {
         let legal = vec![
             self.settings_row(
                 "Privacy policy",
-                "Read how the original T3 Code app handles your data. This build does not send usage data to T3.",
+                "Read the original app’s privacy policy. G3 Code does not send usage data to that service.",
                 self.settings_button("policy", cx, |_, _, cx| cx.open_url(PRIVACY))
                     .tab_index(0)
                     .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))

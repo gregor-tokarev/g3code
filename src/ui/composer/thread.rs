@@ -54,7 +54,7 @@ pub(super) fn clipboard(text: &str) -> Option<ClipboardItem> {
         };
         plain.push_str(&text[last..range.start]);
         links.push((plain.len(), id));
-        plain.push_str(&format!("[{label}](t3-context://v1/thread/thread_{id})"));
+        plain.push_str(&format!("[{label}](g3-context://v1/thread/thread_{id})"));
         last = range.end;
     }
     if links.is_empty() {
@@ -71,7 +71,7 @@ pub(super) fn pasted(item: &ClipboardItem, threads: &[Thread]) -> Option<String>
     if let Some(id) = item.text().as_deref().and_then(link_id) {
         let thread = threads.iter().find(|t| t.id == id && !t.unsent)?;
         return Some(format!(
-            "[{}](t3-context://v1/thread/thread_{id}#local)",
+            "[{}](g3-context://v1/thread/thread_{id}#local)",
             title(&thread.title)
         ));
     }
@@ -232,7 +232,7 @@ impl Workspace {
                 }
             }
             markers.push_str(&format!(
-                "[{}](t3-context://v1/thread/thread_{id}{binding}) ",
+                "[{}](g3-context://v1/thread/thread_{id}{binding}) ",
                 title(&thread.title)
             ));
         }

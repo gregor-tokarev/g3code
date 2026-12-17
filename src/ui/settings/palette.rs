@@ -4,7 +4,7 @@ use std::{cell::RefCell, ops::Bound};
 // sRGB equivalents of the built-in colors from upstream packages/shared/src/themePalettes.ts.
 // The default theme comes from the platform shell; custom colors use these same roles.
 pub(in crate::ui) const THEMES: &[&str] =
-    &["T3 Code", "T3 Chat", "Grove", "Ocean", "Ember", "Iris"];
+    &["G3 Code", "G3 Chat", "Grove", "Ocean", "Ember", "Iris"];
 
 #[inline]
 fn mode_key(light: bool) -> &'static str {
@@ -186,7 +186,7 @@ impl Workspace {
     pub(super) fn theme_for_mode(&self, light: bool) -> &str {
         let prefs = &self.state.options.preferences;
         if prefs.is_empty() {
-            return "T3 Code";
+            return "G3 Code";
         }
         // A profile with one saved theme uses it for both appearances.
         // Both mode_key(light) and "theme-name" are ordered with mode_key < "theme-name",
@@ -195,13 +195,17 @@ impl Workspace {
         for (k, v) in prefs.range::<str, _>((Bound::Included(key), Bound::Unbounded)) {
             let k = k.as_str();
             if k == key || k == "theme-name" {
-                return v.as_str();
+                return match v.as_str() {
+                    "T3 Code" => "G3 Code",
+                    "T3 Chat" => "G3 Chat",
+                    name => name,
+                };
             }
             if k > "theme-name" {
                 break;
             }
         }
-        "T3 Code"
+        "G3 Code"
     }
 
     pub(super) fn apply_theme_mode(&mut self, name: &str, light: bool) {
@@ -263,7 +267,7 @@ impl Workspace {
 
     pub(super) fn mode_color(&self, light: bool, role: &str, fallback: Rgba) -> Rgba {
         let name = self.theme_for_mode(light);
-        if name == "T3 Code" {
+        if name == "G3 Code" {
             return fallback;
         }
         if name.starts_with("user:") {
@@ -310,11 +314,11 @@ impl Workspace {
             _ => return fallback,
         };
         let colors = match (name, light) {
-            ("T3 Chat", true) => [
+            ("G3 Chat", true) => [
                 0xfdf7fd, 0x501854, 0xac1668, 0xeee1ed, 0xfaf3fb, 0xf3e6f5, 0xdb2777, 0xf2e1f4,
                 0xf8f8f7, 0xffffff, 0xeaa7cb,
             ],
-            ("T3 Chat", false) => [
+            ("G3 Chat", false) => [
                 0x1f1a24, 0xf9f8fb, 0xe7d0dd, 0x27242c, 0x29232d, 0x463753, 0xa3004c, 0x171018,
                 0x261922, 0x241b25, 0x423a45,
             ],

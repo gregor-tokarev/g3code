@@ -158,7 +158,7 @@ impl Workspace {
             labels: if catalog.is_empty() {
                 HashMap::new()
             } else {
-                serde_json::from_str(catalog).expect("bundled T3 language catalog")
+                serde_json::from_str(catalog).expect("bundled G3 language catalog")
             },
         };
         let search = self.tr("Search");

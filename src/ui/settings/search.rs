@@ -158,7 +158,7 @@ impl Workspace {
                 ("Environments", "Linked environments") => self.links_on(),
                 (
                     "Sharing & access",
-                    "Network access" | "Tailscale HTTPS" | "MCP URL" | "T3 Connect",
+                    "Network access" | "Tailscale HTTPS" | "MCP URL" | "G3 Connect",
                 ) => !self.client.remote,
                 ("Appearance", "Font smoothing") => cfg!(target_os = "macos"),
                 _ => true,

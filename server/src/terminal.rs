@@ -205,17 +205,23 @@ impl Terminals {
         ensure!(!self.0.contains_key(&key), "Terminal already exists");
         let pair = native_pty_system().openpty(size)?;
         let mut cmd = CommandBuilder::new(
-            std::env::var("G3_TERMINAL_SHELL")
+            std::env::var("G3CODE_TERMINAL_SHELL")
+                .or_else(|_| std::env::var("G3_TERMINAL_SHELL"))
                 .or_else(|_| std::env::var("T3CODE_TERMINAL_SHELL"))
                 .or_else(|_| std::env::var("SHELL"))
                 .unwrap_or_else(|_| "/bin/sh".into()),
         );
-        cmd.env_remove("T3CODE_PROJECT_ROOT");
-        cmd.env_remove("T3CODE_WORKTREE_PATH");
-        if let Some(root) = project {
-            cmd.env("T3CODE_PROJECT_ROOT", root);
-            if root != cwd {
-                cmd.env("T3CODE_WORKTREE_PATH", cwd);
+        for (root_key, worktree_key) in [
+            ("G3CODE_PROJECT_ROOT", "G3CODE_WORKTREE_PATH"),
+            ("T3CODE_PROJECT_ROOT", "T3CODE_WORKTREE_PATH"),
+        ] {
+            cmd.env_remove(root_key);
+            cmd.env_remove(worktree_key);
+            if let Some(root) = project {
+                cmd.env(root_key, root);
+                if root != cwd {
+                    cmd.env(worktree_key, cwd);
+                }
             }
         }
         if let Some(run) = &launch {

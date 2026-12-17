@@ -168,7 +168,7 @@ pub(super) fn identity(path: &Path) -> Option<ProjectRepository> {
 }
 
 fn ignored_folders(root: &Path) -> Vec<PathBuf> {
-    let file = root.join("t3.json");
+    let file = root.join(crate::workspace::project_config(root));
     if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024) {
         return Vec::new();
     }

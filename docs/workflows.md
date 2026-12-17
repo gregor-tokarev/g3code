@@ -4,14 +4,14 @@ Workflows let the server run a trusted TypeScript program, pause for an answer, 
 
 ## Getting started
 
-Install Node.js 24 or newer on the machine running the server. If G3 cannot find it, set `G3_NODE` to the full path of the Node executable before launching the desktop or server. The executable includes Effect 4.2.0.
+Install Node.js 24 or newer on the machine running the server. If G3 cannot find it, set `G3_NODE` to the full path of the Node executable before launching the desktop or server. The executable includes Effect 4.2.0. Use the global `G3` object for workflow helpers. Existing scripts can still use `T3` as an alias.
 
 1. Turn on **Workflows** under **Settings → Labs**.
 2. Search the command palette for **Open workflows** and press Enter.
 3. Open **Definitions**, add a file called `decision.ts`, and save the following example. It records your decision without publishing or sending anything.
 
 ```ts
-const { workflow, title, ask, stop } = T3;
+const { workflow, title, ask, stop } = G3;
 
 export default workflow(
   "decision",
@@ -44,7 +44,7 @@ Use J and K to move between waiting questions. Press a number to select a choice
 With Codex enabled, save this as `word.ts`. Replace the model and reasoning effort with ones your provider supports.
 
 ```ts
-const { workflow, title, agent } = T3;
+const { workflow, title, agent } = G3;
 
 export default workflow(
   "word",

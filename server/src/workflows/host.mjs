@@ -114,7 +114,7 @@ const store = {
       ({ key, value: checked(schema, value) })));
   }
 };
-const T3 = {
+const G3 = {
   workflow, step, agent, ask, wait, sleep, store,
   title: title => request("metadata", { title }),
   tags: tags => request("metadata", { tags }),
@@ -134,7 +134,7 @@ const T3 = {
   start: (handle, payload, { key } = {}) => request("start", { workflow: handle.name, key, payload }),
   signal: ({ runId, wait }, value) => request("signal", { run: runId, wait, value }),
 };
-Object.assign(globalThis, { T3, Effect, Schema, Option, Duration, Schedule });
+Object.assign(globalThis, { G3, T3: G3, Effect, Schema, Option, Duration, Schedule });
 try {
   await import(url);
   if (!run) {

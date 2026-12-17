@@ -161,7 +161,7 @@ impl Workspace {
                 });
                 let code = cx.new(|cx| {
                     InputState::new(w, cx)
-                        .placeholder("From Sharing & access there, or t3 pair")
+                        .placeholder("Paste a link from Sharing & access on the other machine")
                         .masked(true)
                 });
                 for input in [&address, &code] {
@@ -629,7 +629,7 @@ impl Workspace {
     pub(super) fn link_list(&self, cx: &Context<Self>) -> Div {
         let mut rows = self.link_rows(cx);
         if rows.is_empty() {
-            rows.push(self.settings_row("No linked environments","Link another machine running T3 Code, such as a VPS, so agents here can launch and drive threads there.",div()));
+            rows.push(self.settings_row("No linked environments","Link another machine running G3 Code, such as a VPS, so agents here can launch and drive threads there.",div()));
         }
         col()
             .gap(px(10.))

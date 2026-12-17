@@ -459,7 +459,7 @@ fn capture_quote(message: &Message, thread: Id, offset: usize, text: String) -> 
         .rev()
         .collect::<String>();
     AssistantQuote {
-        source: format!("t3-citation://v1/local/{thread}/{}", message.id),
+        source: format!("g3-citation://v1/local/{thread}/{}", message.id),
         prefix,
         suffix: truncate(&shown.text[end..]),
         start,
