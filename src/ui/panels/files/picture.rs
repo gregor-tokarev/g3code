@@ -197,7 +197,7 @@ impl Workspace {
         };
         let fit = ((width - pad).max(1.) / w)
             .min((height - pad).max(1.) / h)
-            .clamp(0.001, 1.);
+            .clamp(0.0001, 1.);
         let scale = picture.zoom.unwrap_or(fit);
         let fitted = picture.zoom.is_none();
         let scroll = picture.scroll.clone();

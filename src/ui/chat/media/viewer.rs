@@ -88,6 +88,8 @@ impl MediaPreview {
         let editing = self.ink.is_some();
         let toolbar_need = if !editing {
             0.
+        } else if w < 230. {
+            158.
         } else if w < 540. {
             122.
         } else if w < 768. {
@@ -95,29 +97,20 @@ impl MediaPreview {
         } else {
             48.
         };
-        let (max_h, toolbar_offset) = if editing {
-            let reserve = if w < 768. { 128. } else { 0. };
-            let available = h - 160. - reserve;
-            let base_offset = (100. - available).clamp(0., reserve);
-            let base_max_h = (h * 0.86).min(available + base_offset);
-            let tight_max_h = (full_h - toolbar_need - 32.).max(1.);
-            let max_h = if base_max_h < 1. {
-                tight_max_h
-            } else {
-                base_max_h.min(tight_max_h)
-            }
+        let margin = 160_f32.min((h - 60.).max(40.));
+        let max_h = (h * 0.86)
+            .min(h - margin)
+            .min(full_h - toolbar_need - 32.)
             .max(1.);
-            // Centering inside `pt(24 + offset)` puts the frame top at
-            // `(full_h + 24 + offset - frame_h) / 2`; keep enough headroom for
-            // the wrapped annotation toolbar while preserving bottom caption space.
+        // Centering inside `pt(24 + offset)` puts the frame top at
+        // `(full_h + 24 + offset - frame_h) / 2`; keep enough headroom for
+        // the wrapped annotation toolbar while preserving bottom caption space.
+        let toolbar_offset = if editing {
             let min_offset = (2. * toolbar_need + max_h - full_h - 24.).max(0.);
             let max_offset = (full_h - max_h - 88.).max(0.);
-            (max_h, base_offset.max(min_offset).min(max_offset))
+            min_offset.min(max_offset)
         } else {
-            let margin = 160_f32.min((h - 60.).max(40.));
-            let available = (h - margin).max(h * 0.45);
-            let max_h = (h * 0.86).min(available).max(1.);
-            (max_h, 0.)
+            0.
         };
         let max_w = (w * 0.92 - if w >= 640. { 96. } else { 0. }).max(1.);
         let scale = (max_w / self.width).min(max_h / self.height).min(1.);
