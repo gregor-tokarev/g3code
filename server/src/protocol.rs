@@ -360,6 +360,8 @@ pub enum Section {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnCheckpoint {
+    #[serde(default)]
+    pub can_rollback: bool,
     pub turn: Id,
     pub completed: i64,
     pub number: usize,
@@ -383,6 +385,24 @@ pub enum DelegationStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    #[default]
+    Shared,
+    Worktree,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteTask {
+    pub environment_id: Id,
+    pub name: String,
+    pub child_thread_id: Id,
+    #[serde(default)]
+    pub child_run_id: Option<Id>,
+    pub question: Option<Question>,
+}
+
 /// The task's initial run stays identifiable even when the user subsequently
 /// continues working in its child thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -396,6 +416,14 @@ pub struct Delegation {
     pub result: Option<String>,
     pub selection: Selection,
     pub(crate) client_request_id: Option<String>,
+    #[serde(default)]
+    pub isolation: Isolation,
+    #[serde(default)]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub remote: Option<RemoteTask>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -450,6 +478,9 @@ pub struct Thread {
     pub latest_turn: Option<Id>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<TurnCheckpoint>,
+    /// Notify all attached clients through the existing Thread broadcast.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_file_rewind: Option<Id>,
     pub sessions: BTreeMap<String, String>,
     /// Startup notice eligible for a manual retry in the same checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,6 +512,27 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// A steered follow-up shares its originating turn's snapshot.
+    pub fn rollback_turns(&self, history: &[Message], key: Id) -> Option<Vec<Id>> {
+        let start = history.iter().position(|m| {
+            m.id == key && matches!(m.role, Role::User) && m.steered_turn.is_none()
+        })?;
+        let mut checkpoints = self.checkpoints.iter().rev();
+        let mut turns = Vec::new();
+        for message in history[start..]
+            .iter()
+            .rev()
+            .filter(|m| matches!(m.role, Role::User) && m.steered_turn.is_none())
+        {
+            let checkpoint = checkpoints.next()?;
+            if message.imported || checkpoint.turn != message.id || !checkpoint.can_rollback {
+                return None;
+            }
+            turns.push(message.id);
+        }
+        Some(turns)
+    }
+
     pub fn review_turn(&self) -> Option<Id> {
         self.active_turn
             .or(self.latest_turn)
@@ -1225,6 +1277,10 @@ pub enum Edit {
     ResumeQueue,
     ClearSession,
     Rewind(Id),
+    RewindWithFiles {
+        key: Id,
+        rollback_files: bool,
+    },
     Move(Option<Id>),
     Delete,
 }

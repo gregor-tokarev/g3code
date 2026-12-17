@@ -24,6 +24,8 @@ pub mod search_filter;
 mod setup;
 mod store;
 mod terminal;
+#[cfg(unix)]
+pub use terminal::{PTY_HOLDER_ARG, run_pty_holder};
 mod titles;
 pub use titles::TextWriter;
 pub mod transport;
@@ -31,6 +33,7 @@ mod workflows;
 mod workspace;
 mod worktree_cleanup;
 pub use protocol::*;
+pub use reqwest as http_client;
 pub use workspace::compare_file_names;
 
 use anyhow::{Context, Result, ensure};
@@ -99,6 +102,8 @@ struct Engine {
     output: broadcast::Sender<Event>,
     runs: HashMap<Id, provider::Run>,
     delegation_waiters: HashMap<Id, delegation::Reply>,
+    preparing_delegations: std::collections::HashSet<(Id, String)>,
+    remote_delegations: HashMap<Id, delegation::Control>,
     predicting: HashMap<Id, provider::Pending>,
     titles: HashMap<Id, titles::Pending>,
     partial: HashMap<(Id, String), Message>,
@@ -150,6 +155,9 @@ impl Server {
         let (updates, mut signals) = mpsc::channel(256);
         let loop_wake = Arc::new(tokio::sync::Notify::new());
         let resources = resources::Sampler::new(root.clone());
+        let mut terminal_events = events.subscribe();
+        let terminals =
+            terminal::Terminals::restore(&root, &state.threads, (events.clone(), output.clone()))?;
         let inner = Arc::new(Mutex::new(Engine {
             gateway: gateway::Registry::load(&root),
             workflows: workflows::State::new(&root),
@@ -165,10 +173,12 @@ impl Server {
             output: output.clone(),
             runs: HashMap::new(),
             delegation_waiters: HashMap::new(),
+            preparing_delegations: Default::default(),
+            remote_delegations: HashMap::new(),
             predicting: HashMap::new(),
             titles: HashMap::new(),
             partial: HashMap::new(),
-            terminals: Default::default(),
+            terminals,
             busy: HashMap::new(),
             setting_up: HashMap::new(),
             removing_worktrees: std::collections::HashSet::new(),
@@ -176,7 +186,6 @@ impl Server {
             repository_probes,
         }));
         let weak = Arc::downgrade(&inner);
-        let mut terminal_events = events.subscribe();
         tokio::spawn(async move {
             let mut next_maintenance =
                 tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -222,7 +231,7 @@ impl Server {
                         Ok(Event::Closed(t, id)) => {
                             let Some(inner) = weak.upgrade() else { break; };
                             let mut engine = inner.lock().unwrap();
-                            engine.terminals.close(t, id);
+                            engine.terminals.reap(t, id);
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                         _ => {}
@@ -234,8 +243,7 @@ impl Server {
                         let now_instant = tokio::time::Instant::now();
                         if next_activity.is_some_and(|at| now_instant >= at) {
                             next_activity = None;
-                            let Engine { terminals, events, .. } = &mut *engine;
-                            terminals.update_activity(events);
+                            engine.terminals.update_activity();
                         }
                         if engine.scheduling
                             && engine.next_wake.is_some_and(|deadline| deadline <= now())
@@ -1255,20 +1263,39 @@ impl Engine {
                 self.state.stash = stash;
                 self.emit(Event::Stash(self.state.stash.clone()));
             }
-            Request::Edit(id, Edit::Rewind(key)) => {
+            Request::Edit(id, edit @ (Edit::Rewind(key) | Edit::RewindWithFiles { key, .. })) => {
+                let rollback = matches!(
+                    edit,
+                    Edit::RewindWithFiles {
+                        rollback_files: true,
+                        ..
+                    }
+                );
                 self.ensure_delegations_done(id)?;
                 let mut t = self.thread(id)?.clone();
                 ensure!(
                     !t.running && t.queue.is_empty(),
                     "Finish the current turn and queue first"
                 );
-                let Some(m) = self
-                    .db
-                    .history(id)?
-                    .into_iter()
+                let history = self.db.history(id)?;
+                let m = history
+                    .iter()
                     .find(|m| m.id == key && matches!(m.role, Role::User))
-                else {
-                    anyhow::bail!("Prompt no longer exists");
+                    .context("Prompt no longer exists")?;
+                let turns = if rollback {
+                    ensure!(
+                        !self.busy.values().any(|path| *path == t.cwd)
+                            && !self
+                                .state
+                                .threads
+                                .iter()
+                                .any(|other| other.cwd == t.cwd && other.running),
+                        "Finish other operations in this workspace before restoring files"
+                    );
+                    Some(t.rollback_turns(&history, key)
+                        .context("No complete file snapshot is available for this prompt and all later turns. Rewind messages only instead.")?)
+                } else {
+                    None
                 };
                 ensure!(
                     t.draft.is_empty() && t.draft_files.is_empty(),
@@ -1277,12 +1304,16 @@ impl Engine {
                 t.draft = m.text.clone();
                 t.draft_files = m.files.clone();
                 t.clear_sessions();
-                self.db.rewind(&mut t, key)?;
+                let result = self.db.rewind(&mut t, key, turns.as_deref(), &self.root);
+                if rollback {
+                    workspace::invalidate_repo_cache(&t.cwd);
+                }
+                result?;
                 let prompt = Prompt {
                     agent_origin: m.agent_origin,
                     id: key,
-                    text: m.text,
-                    files: m.files,
+                    text: m.text.clone(),
+                    files: m.files.clone(),
                     selection: t.selection.clone(),
                 };
                 self.publish(t, None);
@@ -1347,6 +1378,10 @@ impl Engine {
                 if self.stop_delegations(id)? && !self.runs.contains_key(&id) {
                     return Ok(Event::Ok);
                 }
+                if let Some(control) = self.remote_delegations.get(&id) {
+                    control.cancel(None)?;
+                    return Ok(Event::Ok);
+                }
                 let run = self.end_run(id).context("No active turn")?;
                 run.task.abort();
                 // Stop cancels the automatic title job for this turn only.
@@ -1370,6 +1405,18 @@ impl Engine {
                         .any(|p| p.name == thread.selection.provider && p.driver_name() == "Codex")
                 {
                     notice.interrupted_prompt = Some(run.id);
+                }
+                if !thread.checkpoints.iter().any(|c| c.turn == run.id)
+                    && let Some(before) = run.baseline.get()
+                    && let Some(patch) = before.clone().interrupted()
+                {
+                    let mut t = thread.clone();
+                    match self.db.checkpoint(&mut t, run.id, patch) {
+                        Ok(()) => self.publish(t, None),
+                        Err(e) => self.emit(Event::Error(format!(
+                            "Could not save interrupted turn: {e}"
+                        ))),
+                    }
                 }
                 self.finish(run.id, id, Some(notice), false, None)?;
             }
@@ -1927,7 +1974,7 @@ impl Engine {
                     t.settled_at = None;
                 }
             }
-            Edit::Rewind(_) => unreachable!(),
+            Edit::Rewind(_) | Edit::RewindWithFiles { .. } => unreachable!(),
             Edit::ClearSession => {
                 ensure!(
                     !t.running && t.queue.is_empty(),
@@ -2385,10 +2432,14 @@ impl Engine {
     }
     fn validate(&self, t: &Thread, prompt: &Prompt) -> Result<()> {
         if let Some(task) = &t.delegation {
+            ensure!(
+                task.remote.is_none(),
+                "Open the child on its linked machine to continue this conversation."
+            );
             delegation::validate_access(&task.selection, &prompt.selection)?;
             if let Some(parent) = t.parent.and_then(|id| self.thread(id).ok()) {
                 delegation::validate_access(&parent.selection, &prompt.selection)?;
-            } else {
+            } else if t.parent.is_some() {
                 ensure!(
                     task.status != DelegationStatus::Running,
                     "Missing subagent parent"
@@ -2727,15 +2778,15 @@ impl Engine {
             | Update::Title(..)
             | Update::PreparedTask(_)
             | Update::CreatedPull(..) => unreachable!(),
+            Update::Baseline(ready) => {
+                if let Some(before) = run.baseline.get() {
+                    self.db.baseline(run_id, before)?;
+                }
+                let _ = ready.send(());
+            }
             Update::Checkpoint(patch) => {
                 let mut t = self.thread(id)?.clone();
-                t.checkpoints.push(TurnCheckpoint {
-                    turn: run_id,
-                    changes: Some(patch.summary()),
-                    number: t.checkpoints.last().map_or(1, |c| c.number + 1),
-                    completed: now(),
-                });
-                self.db.checkpoint(&t, run_id, patch)?;
+                self.db.checkpoint(&mut t, run_id, patch)?;
                 self.publish(t, None);
             }
             Update::UsageBlocked => run.blocked = true,
@@ -2949,6 +3000,7 @@ impl Engine {
             }
         }
         self.partial.retain(|(tid, _), _| *tid != id);
+        self.db.discard_baseline(run_id)?;
         let mut t = self.thread(id)?.clone();
         t.running = false;
         t.active_turn = None;

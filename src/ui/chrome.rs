@@ -1865,7 +1865,10 @@ impl Render for Workspace {
             s.starts_with("Appearance: ")
                 || *s == Self::PREVIEW_FIND_UNAVAILABLE
                 || import_notice
-                || matches!(s.as_str(), Self::MANUAL_UPDATE_NOTICE | Self::MOVE_SUCCESS)
+                || *s == Self::MOVE_SUCCESS
+                || s.starts_with("Checking for updates")
+                || s.starts_with("G3 Code ")
+                || s.starts_with("Update failed.")
         });
         if let Some(text) = top_notice {
             root = root.child(

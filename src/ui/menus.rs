@@ -127,6 +127,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 impl Workspace {
+    fn can_restore_files(&self, id: Id, key: Id) -> bool {
+        self.current()
+            .is_some_and(|t| t.id == id && t.rollback_turns(&self.messages, key).is_some())
+    }
+
+    fn rewind_description(&self, id: Id, key: Id) -> &'static str {
+        if !self.can_restore_files(id, key) {
+            "Remove this prompt and later messages? No file snapshot is available for this turn."
+        } else if !self.can_write_workspace() {
+            "Remove this prompt and later messages? Restoring files requires write access."
+        } else {
+            "Remove this prompt and later messages? Restoring files overwrites later edits to affected files."
+        }
+    }
+
+    fn can_write_workspace(&self) -> bool {
+        self.state.client_scopes.as_ref().is_none_or(|scopes| {
+            scopes.contains(&g3_server::transport::pairing::Scope::Write)
+        })
+    }
+
     pub(super) fn disabled_result(&self, action: &Act) -> bool {
         (matches!(self.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
             && (!self.thread_action_enabled(action)
@@ -565,7 +586,10 @@ impl Workspace {
         self.find_offset = 0;
         self.menu_navigated = false;
         self.cursor = 0;
-        if menu.asks_confirmation() || self.default_ref_warning().is_some() {
+        if menu.asks_confirmation()
+            || matches!(menu, Menu::ConfirmRewind(..))
+            || self.default_ref_warning().is_some()
+        {
             self.menu_navigated = window.last_input_was_keyboard();
             self.focus.focus(window, cx);
             return;
@@ -677,23 +701,25 @@ impl Workspace {
             Menu::ConfirmOrganize(_, Section::Archived) => "Archive this thread?",
             Menu::ConfirmOrganize(..) => "Unpin this thread?",
             Menu::ConfirmTerminal(_) => "Close this terminal and stop any running processes?",
-            Menu::ConfirmQuit if self.desktop_running_agents(cx) => {
+            Menu::ConfirmQuit { restart: true } => {
+                "Restarting may discard unsaved edits and stop running agents. Restart anyway?"
+            }
+            Menu::ConfirmQuit { .. } if self.desktop_running_agents(cx) => {
                 "Quitting can stop running agents on this device or over SSH. Quit anyway?"
             }
-            Menu::ConfirmQuit if self.disconnected => {
+            Menu::ConfirmQuit { .. } if self.disconnected => {
                 "Disconnected. Save unsent work locally before quitting?"
             }
-            Menu::ConfirmQuit
+            Menu::ConfirmQuit { .. }
                 if self.unfinished_diff(cx) || self.docs.values().any(|doc| doc.reviewing(cx)) =>
             {
                 "Discard unfinished file comments and quit?"
             }
-            Menu::ConfirmQuit => "Unsaved files or running agents. Quit anyway?",
+            Menu::ConfirmQuit { .. } => "Unsaved files or running agents. Quit anyway?",
             Menu::ConfirmReload(id) if self.docs.get(&id).is_some_and(|doc| doc.reviewing(cx)) => {
                 "Discard the unfinished comment and reopen from disk?"
             }
             Menu::ConfirmReload(_) => "Discard changes and reopen from disk?",
-            Menu::ConfirmRewind(..) => "Remove this prompt and later messages? Files are kept.",
             Menu::ConfirmPush => "Push changes?",
             Menu::ConfirmDelete(_) => "Delete this conversation permanently?",
             Menu::ConfirmScript(_) => "Run this command in your workspace?",
@@ -1244,7 +1270,7 @@ impl Workspace {
                         | M::ConfirmRewind(..)
                         | M::ConfirmOrganize(..)
                         | M::ConfirmTerminal(_)
-                        | M::ConfirmQuit
+                        | M::ConfirmQuit { .. }
                         | M::ConfirmReload(_)
                         | M::ConfirmDelete(_)
                         | M::ConfirmSelection(_)
@@ -1616,6 +1642,7 @@ impl Workspace {
                     );
                 }
                 add("settings", "Open settings", "", Act::Settings("General"));
+                add("refresh-cw", "Check for updates", "", Act::CheckUpdates);
                 if let Some(project) = current.and_then(|t| t.project) {
                     let project_name = self.project_name_str(Some(project));
                     if query.contains("rename") {
@@ -2102,7 +2129,7 @@ impl Workspace {
                     Act::Request(Request::Edit(id, Edit::Delete)),
                 );
             }
-            M::ConfirmQuit => {
+            M::ConfirmQuit { restart } => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
                 for (id, doc) in &self.docs {
                     if doc.dirty(cx) || doc.reviewing(cx) {
@@ -2116,13 +2143,14 @@ impl Workspace {
                 }
                 add(
                     "power",
-                    if self.disconnected {
-                        "Save recovery files and quit"
-                    } else {
-                        "Discard edits and quit"
+                    match (self.disconnected, restart) {
+                        (true, true) => "Save recovery files and restart",
+                        (true, false) => "Save recovery files and quit",
+                        (false, true) => "Discard edits and restart",
+                        (false, false) => "Discard edits and quit",
                     },
                     "",
-                    Act::DiscardAndQuit,
+                    Act::DiscardAndQuit { restart },
                 );
             }
             M::ConfirmReload(id) => {
@@ -2131,9 +2159,23 @@ impl Workspace {
             }
             M::ConfirmRewind(id, key) => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
+                if self.can_write_workspace() && self.can_restore_files(id, key) {
+                    add(
+                        "history",
+                        "Rewind and restore files",
+                        "Before this prompt",
+                        Act::Request(Request::Edit(
+                            id,
+                            Edit::RewindWithFiles {
+                                key,
+                                rollback_files: true,
+                            },
+                        )),
+                    );
+                }
                 add(
                     "undo-2",
-                    "Rewind and edit",
+                    "Rewind messages only",
                     "Keep file changes",
                     Act::Request(Request::Edit(id, Edit::Rewind(key))),
                 );

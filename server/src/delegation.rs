@@ -1,22 +1,29 @@
 //! Delegations belong to the provider turn that opened its private MCP server.
-//! Task identifiers are child thread IDs. Only that child's parent may use one.
+//! Task IDs identify local child threads, including mirrors of linked runs.
 use super::*;
 use anyhow::bail;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+mod remote;
+pub(super) use remote::Control;
+use remote::Destination;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 pub(super) type Reply = tokio::sync::oneshot::Sender<Result<Value, String>>;
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Launch {
+pub(crate) struct Launch {
     task: String,
     title: Option<String>,
     client_request_id: Option<String>,
     role: Option<String>,
     mode: Option<String>,
-    isolation: Option<String>,
+    #[serde(default)]
+    isolation: Isolation,
+    environment_id: Option<Id>,
+    #[serde(alias = "cwd")]
+    project_path: Option<PathBuf>,
     runtime_mode: Option<String>,
     interaction_mode: Option<String>,
     timeout_ms: Option<u64>,
@@ -24,9 +31,12 @@ struct Launch {
     target: Target,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Target {
+    environment_id: Option<Id>,
+    #[serde(alias = "cwd")]
+    project_path: Option<PathBuf>,
     provider_instance_id: Option<String>,
     driver_kind: Option<String>,
     model: Option<String>,
@@ -34,7 +44,7 @@ struct Target {
     options: Choices,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Choices {
     effort: Option<String>,
@@ -50,6 +60,153 @@ struct Task {
 enum Answer {
     Ready(Value),
     Wait(Id, Duration),
+    Prepare(Box<Preparation>),
+    Cancel(Id),
+}
+
+impl Launch {
+    fn apply_access(&self, parent: &Selection, selected: &mut Selection) -> Result<()> {
+        selected.permission = match self.runtime_mode.as_deref().unwrap_or("inherit") {
+            "inherit" => parent.permission.clone(),
+            "approval-required" => Permission::Supervised,
+            "auto-accept-edits" => Permission::AcceptEdits,
+            "auto" => Permission::Auto,
+            "full-access" => Permission::FullAccess,
+            _ => bail!("Unsupported runtimeMode"),
+        };
+        selected.plan = match self.interaction_mode.as_deref().unwrap_or("inherit") {
+            "inherit" => parent.plan,
+            "plan" => true,
+            "default" => false,
+            _ => bail!("Unsupported interactionMode"),
+        };
+        validate_access(parent, selected)
+    }
+
+    fn prompt(&self, selection: Selection) -> Result<Prompt> {
+        ensure!(!self.task.trim().is_empty(), "Enter a task.");
+        let text = match self.role.as_deref().unwrap_or("general") {
+            "general" => self.task.clone(),
+            role @ ("implementation" | "research" | "review" | "design" | "test") => format!(
+                "Act as the {role} sub-agent for this task.\n\n{}",
+                self.task
+            ),
+            _ => bail!("Unsupported role"),
+        };
+        Ok(Prompt {
+            id: Id::new_v4(),
+            text,
+            selection,
+            agent_origin: true,
+            files: Vec::new(),
+        })
+    }
+
+    fn child(&self, parent_turn: Id, prompt: &Prompt, project: Option<Id>, cwd: PathBuf) -> Thread {
+        let title = self
+            .title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| prompt.preview_title());
+        Thread {
+            id: Id::new_v4(),
+            project,
+            cwd,
+            title: title
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect(),
+            selection: prompt.selection.clone(),
+            delegation: Some(Box::new(Delegation {
+                parent_turn,
+                turn: prompt.id,
+                status: DelegationStatus::Running,
+                started_at: now(),
+                completed_at: None,
+                notification: None,
+                result: None,
+                selection: prompt.selection.clone(),
+                client_request_id: self.client_request_id.clone(),
+                isolation: self.isolation,
+                worktree_path: None,
+                branch: None,
+                remote: None,
+            })),
+            ..Default::default()
+        }
+    }
+}
+
+struct Preparation {
+    child: Thread,
+    prompt: Prompt,
+    wait: Option<Duration>,
+    home: PathBuf,
+    remote: Option<(Destination, Launch)>,
+}
+
+// A checkout belongs to the user as soon as its child is saved. If the
+// parent stops during Git preparation, discard only a still-clean checkout.
+struct Checkout {
+    repo: PathBuf,
+    path: PathBuf,
+    branch: String,
+    launched: bool,
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if self.launched {
+            return;
+        }
+        let repo = self.repo.clone();
+        let path = self.path.clone();
+        let branch = self.branch.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(dest) = path.to_str()
+                && workspace::run(&repo, "git", &["worktree", "remove", "--", dest]).is_ok()
+            {
+                let _ = workspace::run(&repo, "git", &["branch", "-d", "--", &branch]);
+            }
+        });
+    }
+}
+
+async fn checkout(child: &mut Thread, home: PathBuf) -> Result<Option<Checkout>> {
+    let task = child.delegation.as_mut().context("Missing task")?;
+    if task.isolation == Isolation::Shared {
+        return Ok(None);
+    }
+    let branch = format!("feat/delegate-{}", &child.id.simple().to_string()[..12]);
+    let cwd = child.cwd.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        ensure!(
+            workspace::has_checkout(&cwd)?,
+            "Worktree delegation requires a Git checkout."
+        );
+        workspace::run(&cwd, "git", &["rev-parse", "--verify", "HEAD"])
+            .context("Worktree delegation requires a commit on HEAD.")?;
+        let WorkspaceResult::Worktree(path) =
+            workspace::create_worktree(&cwd, &home, WorktreeRequest::Manual(branch.clone()), None)?
+        else {
+            bail!("Git did not create a worktree.")
+        };
+        Ok(Checkout {
+            repo: cwd,
+            path,
+            branch,
+            launched: false,
+        })
+    })
+    .await??;
+    task.worktree_path = Some(prepared.path.clone());
+    task.branch = Some(prepared.branch.clone());
+    child.cwd.clone_from(&prepared.path);
+    Ok(Some(prepared))
 }
 
 fn rank(permission: &Permission) -> u8 {
@@ -81,6 +238,9 @@ pub(super) fn recover(state: &mut Snapshot, db: &store::Store) -> Result<()> {
             && task.status == DelegationStatus::Running
         {
             task.status = DelegationStatus::Cancelled;
+            if let Some(remote) = &mut task.remote {
+                remote.question = None;
+            }
             task.completed_at = Some(now());
             task.result = Some("Server stopped before the subagent finished.".into());
             db.commit(t, None)?;
@@ -94,6 +254,24 @@ fn driver(provider: &Provider) -> String {
         "Claude" => "claudeAgent".into(),
         name => name.to_ascii_lowercase(),
     }
+}
+
+pub(crate) fn add_destinations(caps: &mut Value, state: &Snapshot, allow_links: bool) {
+    let enabled = allow_links
+        && state
+            .options
+            .preferences
+            .get("linked-environments")
+            .is_some_and(|s| s == "true");
+    let links = state.links.iter().filter(|_| enabled).map(|l| {
+        let connected = l.status == "Reachable";
+        json!({"environmentId":l.id,"name":l.name,"connected":connected,
+            "available":connected && l.permission.is_some(),"permission":l.permission,"status":l.status})
+    }).collect::<Vec<_>>();
+    caps["crossHost"] = json!(enabled);
+    caps["environments"] = json!(links);
+    caps["isolation"] = json!(["shared", "worktree"]);
+    caps["modes"] = json!(["async", "wait"]);
 }
 
 impl Engine {
@@ -162,7 +340,9 @@ impl Engine {
                 })
             })
             .collect::<Vec<_>>();
-        json!({"providers": providers, "isolation": ["shared"], "modes": ["async", "wait"]})
+        let mut caps = json!({"providers": providers});
+        add_destinations(&mut caps, &self.state, true);
+        caps
     }
 
     fn delegated_selection(&self, parent: &Selection, input: &Launch) -> Result<Selection> {
@@ -228,21 +408,7 @@ impl Engine {
         let (p, model) = candidates.remove(0);
         self.delegation_available(p)?;
         let mut selected = p.selection_for(&model, parent);
-        selected.permission = match input.runtime_mode.as_deref().unwrap_or("inherit") {
-            "inherit" => parent.permission.clone(),
-            "approval-required" => Permission::Supervised,
-            "auto-accept-edits" => Permission::AcceptEdits,
-            "auto" => Permission::Auto,
-            "full-access" => Permission::FullAccess,
-            _ => bail!("Unsupported runtimeMode"),
-        };
-        selected.plan = match input.interaction_mode.as_deref().unwrap_or("inherit") {
-            "inherit" => parent.plan,
-            "plan" => true,
-            "default" => false,
-            _ => bail!("Unsupported interactionMode"),
-        };
-        validate_access(parent, &selected)?;
+        input.apply_access(parent, &mut selected)?;
         if let Some(effort) = &target.options.effort {
             ensure!(
                 p.efforts_for(&model).contains(&effort.as_str()),
@@ -275,7 +441,21 @@ impl Engine {
         if reply.is_closed() {
             return;
         }
-        match self.orchestration_call(owner, parent, name, arguments) {
+        let result = self.orchestration_call(owner, parent, name, arguments);
+        self.answer(owner, result, reply);
+    }
+
+    fn answer(&mut self, owner: &Arc<Mutex<Self>>, result: Result<Answer>, reply: Reply) {
+        match result {
+            Ok(Answer::Prepare(plan)) => {
+                let owner = Arc::downgrade(owner);
+                tokio::spawn(async move { plan.start(owner, reply).await });
+            }
+            Ok(Answer::Cancel(id)) => {
+                if let Some(control) = self.remote_delegations.get(&id) {
+                    let _ = control.cancel(Some(reply));
+                }
+            }
             Ok(Answer::Wait(id, deadline)) => {
                 // The update loop must be free to process child output,
                 // questions and interrupts while the parent tool is waiting.
@@ -379,12 +559,15 @@ impl Engine {
                 );
                 // A later user turn on a completed task belongs to the user.
                 if name == "task_cancel" && t.is_running_delegation(parent) {
+                    if self.remote_delegations.contains_key(&task_id) {
+                        return Ok(Answer::Cancel(task_id));
+                    }
                     self.handle(Request::Interrupt(task_id))?;
                 }
                 self.delegation_status(task_id, false).map(Answer::Ready)
             }
             "delegate_task" => {
-                let input: Launch = serde_json::from_value(arguments)?;
+                let mut input: Launch = serde_json::from_value(arguments)?;
                 if let Some(key) = &input.client_request_id {
                     ensure!(
                         !key.trim().is_empty() && key.len() <= 512,
@@ -401,11 +584,6 @@ impl Engine {
                             .map(Answer::Ready);
                     }
                 }
-                ensure!(
-                    input.isolation.as_deref().unwrap_or("shared") == "shared",
-                    "Only shared checkout delegation is available."
-                );
-                ensure!(!input.task.trim().is_empty(), "Enter a task.");
                 let wait = match input.mode.as_deref().unwrap_or("async") {
                     "async" => false,
                     "wait" => true,
@@ -416,65 +594,54 @@ impl Engine {
                     (1..=45_000).contains(&timeout),
                     "timeoutMs must be between 1 and 45000."
                 );
-                let selection = self.delegated_selection(&source.selection, &input)?;
-                let text = match input.role.as_deref().unwrap_or("general") {
-                    "general" => input.task,
-                    role @ ("implementation" | "research" | "review" | "design" | "test") => {
-                        format!(
-                            "Act as the {role} sub-agent for this task.\n\n{}",
-                            input.task
-                        )
-                    }
-                    _ => bail!("Unsupported role"),
+                let wait = wait.then(|| Duration::from_millis(timeout));
+                let remote = Destination::resolve(self, source, &mut input)?;
+                let selection = match &remote {
+                    None => self.delegated_selection(&source.selection, &input)?,
+                    Some(dest) => dest.limit.clone(),
                 };
-                let prompt = Prompt {
-                    id: Id::new_v4(),
-                    text,
-                    selection: selection.clone(),
-                    agent_origin: true,
-                    files: Vec::new(),
-                };
-                let title = input
-                    .title
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| prompt.preview_title());
-                let id = Id::new_v4();
-                let t = Thread {
-                    id,
-                    parent: Some(parent),
-                    side_chat: true,
-                    project: source.project,
-                    cwd: source.cwd.clone(),
-                    title: title
-                        .trim()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(120)
-                        .collect(),
-                    selection: selection.clone(),
-                    delegation: Some(Box::new(Delegation {
-                        parent_turn,
-                        turn: prompt.id,
-                        status: DelegationStatus::Running,
-                        started_at: now(),
-                        completed_at: None,
-                        notification: None,
-                        result: None,
-                        selection,
-                        client_request_id: input.client_request_id,
-                    })),
-                    ..Default::default()
-                };
-                self.launch_turn(t, prompt)?;
-                if wait {
-                    Ok(Answer::Wait(id, Duration::from_millis(timeout)))
-                } else {
-                    self.delegation_status(id, false).map(Answer::Ready)
+                let prompt = input.prompt(selection)?;
+                let mut child =
+                    input.child(parent_turn, &prompt, source.project, source.cwd.clone());
+                child.parent = Some(parent);
+                child.side_chat = true;
+                if remote.is_none() && input.isolation == Isolation::Shared {
+                    return self.launch_child(child, prompt, wait);
                 }
+                if let Some(key) = input.client_request_id.clone() {
+                    ensure!(
+                        self.preparing_delegations.insert((parent, key)),
+                        "This request is already being prepared."
+                    );
+                }
+                Ok(Answer::Prepare(Box::new(Preparation {
+                    child,
+                    prompt,
+                    wait,
+                    home: self.root.clone(),
+                    remote: remote.map(|dest| (dest, input)),
+                })))
             }
             _ => bail!("Unknown orchestration tool."),
+        }
+    }
+
+    fn launch_child(
+        &mut self,
+        child: Thread,
+        prompt: Prompt,
+        wait: Option<Duration>,
+    ) -> Result<Answer> {
+        let id = child.id;
+        self.launch_turn(child, prompt)?;
+        self.launch_answer(id, wait)
+    }
+
+    fn launch_answer(&self, id: Id, wait: Option<Duration>) -> Result<Answer> {
+        if let Some(timeout) = wait {
+            Ok(Answer::Wait(id, timeout))
+        } else {
+            self.delegation_status(id, false).map(Answer::Ready)
         }
     }
 
@@ -485,7 +652,8 @@ impl Engine {
             .runs
             .get(&id)
             .filter(|r| r.id == task.turn)
-            .and_then(|r| r.pending.as_ref());
+            .and_then(|r| r.pending.as_ref())
+            .or_else(|| task.remote.as_ref()?.question.as_ref());
         let mut status = json!({
             "taskId": id, "childThreadId": id, "childRunId": task.turn,
             "providerInstanceId": task.selection.provider, "model": task.selection.model,
@@ -494,11 +662,14 @@ impl Engine {
             "pendingApproval": pending.filter(|q| q.is_approval()),
             "waitTimedOut": timed_out,
         });
+        task.describe(&mut status);
         if let Some(q) = pending {
             status["question"] = json!(q.prompt);
-            status["next"] = json!(
+            status["next"] = json!(if task.remote.is_some() {
+                "Ask the user to open this child on the linked machine to respond. End this turn and wait for the completion notification."
+            } else {
                 "The child needs input. Ask the user to open its subagent card. End this turn and wait for the completion notification."
-            );
+            });
         } else if task.status == DelegationStatus::Running {
             status["next"] = json!(
                 "The child is running. End this turn and wait for its completion notification. Do not poll or launch a replacement."
@@ -599,22 +770,27 @@ impl Engine {
         let mut child = self.thread(id)?.clone();
         let task = child.delegation.as_mut().context("Missing task")?;
         // Stop must never wake a parent just as the user interrupts it.
-        if task.status == DelegationStatus::Cancelled {
+        if task.status == DelegationStatus::Cancelled || child.parent.is_none() {
             return Ok(());
         }
         let parent = self
             .thread(child.parent.context("Missing parent")?)?
             .clone();
-        ensure!(parent.cwd == child.cwd, "The parent's checkout changed.");
+        ensure!(
+            task.isolation == Isolation::Worktree
+                || task.remote.is_some()
+                || parent.cwd == child.cwd,
+            "The parent's checkout changed."
+        );
         // Keep model output separate from user instructions. Escaping the
         // opening brackets also prevents a quoted side-chat marker from
         // pulling another thread's history into an automatic follow-up.
-        let report = json!({
+        let mut report = json!({
             "taskId": id, "title": child.title, "status": task.status,
             "model": task.selection.model, "result": task.result,
-        })
-        .to_string()
-        .replace("[[", r"\u005b\u005b");
+        });
+        task.describe(&mut report);
+        let report = report.to_string().replace("[[", r"\u005b\u005b");
         let key = Id::new_v4();
         let prompt = Prompt {
             id: key,
@@ -634,5 +810,64 @@ impl Engine {
         }
         task.notification = Some(key);
         self.save(child, None)
+    }
+}
+
+impl Delegation {
+    fn describe(&self, value: &mut Value) {
+        value["isolation"] = json!(self.isolation);
+        if self.isolation == Isolation::Worktree {
+            value["worktreePath"] = json!(self.worktree_path);
+            value["branch"] = json!(self.branch);
+        }
+        if let Some(remote) = &self.remote {
+            value["environmentId"] = json!(remote.environment_id);
+            value["environmentName"] = json!(remote.name);
+            value["childThreadId"] = json!(remote.child_thread_id);
+            value["childRunId"] = json!(remote.child_run_id.unwrap_or(self.turn));
+        }
+    }
+}
+
+impl Preparation {
+    async fn start(mut self, owner: std::sync::Weak<Mutex<Engine>>, reply: Reply) {
+        let parent = self.child.parent.unwrap();
+        let task = self.child.delegation.as_ref().unwrap();
+        let turn = task.parent_turn;
+        let key = task.client_request_id.clone();
+        let prepared = if let Some((dest, input)) = self.remote {
+            dest.launch(input, turn, &mut self.child)
+                .await
+                .map(|peer| (Some(peer), None))
+        } else {
+            checkout(&mut self.child, self.home)
+                .await
+                .map(|tree| (None, tree))
+        };
+        let Some(owner) = owner.upgrade() else { return };
+        let mut engine = owner.lock().unwrap();
+        if let Some(key) = key {
+            engine.preparing_delegations.remove(&(parent, key));
+        }
+        let result = prepared.and_then(|(remote, mut tree)| {
+            let source = engine.thread(parent)?;
+            ensure!(
+                !reply.is_closed() && source.active_turn == Some(turn),
+                "The calling turn has ended."
+            );
+            validate_access(&source.selection, &self.child.selection)?;
+            if let Some(peer) = remote {
+                let id = self.child.id;
+                peer.attach(&owner, &mut engine, self.child, self.prompt)?;
+                engine.launch_answer(id, self.wait)
+            } else {
+                let answer = engine.launch_child(self.child, self.prompt, self.wait)?;
+                if let Some(tree) = &mut tree {
+                    tree.launched = true;
+                }
+                Ok(answer)
+            }
+        });
+        engine.answer(&owner, result, reply);
     }
 }

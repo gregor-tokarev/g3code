@@ -222,29 +222,30 @@ impl Workspace {
             },
             cx,
         );
-        let track = row()
-            .id("update-track")
-            .flex_none()
-            .w(px(160.))
-            .h(px(28.))
-            .when(self.preferences.phone, |s| {
-                s.w_full().h(px(32.)).text_size(px(16.))
+        use crate::updater::State;
+        let updates = cx.global::<Updates>();
+        let track = self.choice(
+            "update-track",
+            &updates.track,
+            &["Stable", "Nightly", "Manual"],
+            160.,
+            cx,
+        );
+        let action = match &updates.state {
+            State::Available(_) if crate::updater::install_path().is_none() => "Open download",
+            State::Available(_) => "Download update",
+            State::Ready(_) => "Restart to install",
+            State::Checking => "Checking…",
+            State::Downloading { .. } => "Downloading…",
+            State::Verifying(_) => "Verifying…",
+            _ => "Check for updates",
+        };
+        let button = self
+            .settings_button("update-action", cx, |this, w, cx| {
+                this.apply_app_update(w, cx)
             })
-            .pl(px(9.))
-            .pr(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if self.state.options.light {
-                self.edge()
-            } else {
-                rgb(0x2a2a2a)
-            })
-            .bg(self.surface())
-            .text_color(self.dim())
-            .child("Manual")
-            .child(spacer())
-            .child(icon("chevron-down").size(px(12.)))
-            .tooltip(|w, cx| Tooltip::new("This build has no automatic updater.").build(w, cx));
+            .tab_index(0)
+            .child(action);
         let stores = row()
             .gap(px(8.))
             .flex_none()
@@ -301,9 +302,10 @@ impl Workspace {
             ),
             self.settings_row(
                 "Update track",
-                "Download a new build to update this app and its embedded server.",
+                "Stable checks for releases. Nightly includes prereleases. Manual checks only when you ask.",
                 track,
             ),
+            self.settings_row("Updates", updates.state.status(), button),
             self.cli_command_row(cx),
             self.settings_row(
                 "Mobile app",

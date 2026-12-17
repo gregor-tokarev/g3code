@@ -171,6 +171,13 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
         }
         | Request::CancelWorktree(..)
         | Request::SubmitInWorktree(..) => has(Operate) && has(Git),
+        Request::Edit(
+            _,
+            Edit::RewindWithFiles {
+                rollback_files: true,
+                ..
+            },
+        ) => has(Operate) && has(Write),
         Request::Edit(..)
         | Request::New { .. }
         | Request::Fork(..)

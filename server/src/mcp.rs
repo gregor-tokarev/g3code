@@ -199,7 +199,9 @@ pub(crate) async fn local(
                 .iter()
                 .map(|p| json!({"name":p.name,"installed":p.installed,"models":p.models}))
                 .collect();
-            return Ok(json!({"providers":providers,"readOnly":read_only}));
+            let mut caps = json!({"providers":providers,"readOnly":read_only});
+            delegation::add_destinations(&mut caps, &state, access.is_none() && !read_only);
+            return Ok(caps);
         }
         "g3_thread_list" => {
             ensure!(

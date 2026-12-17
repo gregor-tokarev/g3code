@@ -628,7 +628,7 @@ impl Workspace {
                     | Menu::ConfirmDelete(_)
                     | Menu::ConfirmOrganize(..)
                     | Menu::ConfirmTerminal(_)
-                    | Menu::ConfirmQuit
+                    | Menu::ConfirmQuit { .. }
                     | Menu::ConfirmReload(_)
                     | Menu::ConfirmRewind(..)
                     | Menu::ConfirmPush

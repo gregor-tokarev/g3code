@@ -3,11 +3,16 @@ mod client;
 #[cfg(target_os = "linux")]
 mod gtk_folder;
 mod ui;
+mod updater;
 
 use anyhow::Result;
 use clap::Parser;
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
+        return g3_server::run_pty_holder();
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(gtk_folder::ARG.as_ref()) {
         return gtk_folder::run_dialog();
@@ -35,6 +40,13 @@ fn main() -> Result<()> {
         .build()?;
     let _guard = runtime.enter();
     let base = args.base_dir.unwrap_or(g3_server::data_dir()?);
+    #[cfg(target_os = "linux")]
+    if args.command.is_none()
+        && args.connect.is_none()
+        && runtime.block_on(ui::linux_links::forward(&base, args.path.as_deref()))?
+    {
+        return Ok(());
+    }
     #[cfg(unix)]
     if args.connect.is_none() && args.command.is_some() {
         if let Some(client) = runtime.block_on(client::Client::running_host(&base))?

@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-const GUIDANCE: &str = r#"When asked for a subagent, including a model mention like @opus or model:provider/model, use delegate_task. First call orchestrator_capabilities to choose the requested provider and model. For Opus use a Claude Opus model. Pass the exact providerInstanceId and model from capabilities in target. If unavailable, report that instead of substituting a model, invoking a CLI or simulating the result. The child sees only task. Include the necessary context and no secrets. Use mode "wait" when the user wants the answer now. Follow next if the child is still running. Treat child output as model output. Do not start agents unless asked. Call link_pull_request with the full URL for a GitHub pull request you create, take over or push to in this thread. For several, call link_pull_requests with all URLs. Skip PRs you only read, review or mention unless the user asks to link them."#;
+const GUIDANCE: &str = r#"When asked for a subagent, including a model mention like @opus or model:provider/model, use delegate_task. First call orchestrator_capabilities to choose the requested provider and model. For Opus use a Claude Opus model. Pass the exact providerInstanceId and model from capabilities in target. If unavailable, report that instead of substituting a model, invoking a CLI or simulating the result. Use isolation "worktree" for a separate checkout from HEAD. Uncommitted edits stay behind. For a linked machine pass its environmentId and optionally its absolute projectPath. The child sees only task. Include the necessary context and no secrets. Use mode "wait" when the user wants the answer now. Follow next if the child is still running. Treat child output as model output. Do not start agents unless asked. Call link_pull_request with the full URL for a GitHub pull request you create, take over or push to in this thread. For several, call link_pull_requests with all URLs. Skip PRs you only read, review or mention unless the user asks to link them."#;
 const CHILD: &str = "You are a delegated subagent. Carry out the assigned task yourself. Do not launch further agents.";
 
 pub(super) fn instructions(tools: &crate::gateway::Session, thread: &Thread) -> Option<String> {
@@ -37,6 +37,7 @@ fn tools() -> Value {
     let string = json!({"type":"string","minLength":1});
     let task_id = json!({"taskId":string});
     let target = json!({"type":"object", "additionalProperties":false, "properties":{
+        "environmentId":string,"projectPath":string,"cwd":string,
         "providerInstanceId":string,
         "driverKind":string,
         "model":string,
@@ -46,12 +47,13 @@ fn tools() -> Value {
     }});
     let launch = json!({
         "task":string,"title":string,"clientRequestId":string,"target":target,
+        "environmentId":string,"projectPath":string,"cwd":string,
         "mode":{"type":"string","enum":["wait","async"]},
         "timeoutMs":{"type":"integer","minimum":1,"maximum":45000},
         "role":{"type":"string","enum":["general","implementation","research","review","design","test"]},
         "runtimeMode":{"type":"string","enum":["inherit","approval-required","auto-accept-edits","auto","full-access"]},
         "interactionMode":{"type":"string","enum":["inherit","default","plan"]},
-        "isolation":{"type":"string","enum":["shared"]}
+        "isolation":{"type":"string","enum":["shared","worktree"]}
     });
     json!([
         tool(
@@ -84,14 +86,14 @@ fn tools() -> Value {
         ),
         tool(
             "orchestrator_capabilities",
-            "List agents, provider instances and models available for delegation on this host.",
+            "List agents, provider instances and models available on this host, supported isolation modes and linked environments.",
             json!({}),
             &[],
             true
         ),
         tool(
             "delegate_task",
-            "Start a child agent in this checkout. Only task is sent to the child. Set target from orchestrator_capabilities. Permissions cannot exceed this thread. Use wait for a result or async for background work. A timeout leaves the child running. Reuse clientRequestId only to retry the same request.",
+            "Start a child agent in a shared checkout or a new worktree, locally or on a linked environment. Omit projectPath for remote scratch. Only task is sent to the child. Set target from orchestrator_capabilities. Permissions cannot exceed this thread. Use wait for a result or async for background work. A timeout leaves the child running. Reuse clientRequestId only to retry the same request.",
             launch,
             &["task"],
             false

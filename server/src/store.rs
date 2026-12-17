@@ -1,4 +1,7 @@
-use crate::protocol::*;
+use crate::{
+    checkpoints::{self, FileState},
+    protocol::*,
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -58,6 +61,22 @@ impl Store {
                  );
                  CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY, data TEXT NOT NULL);
                  PRAGMA user_version=1;",
+            )?;
+        }
+        if version < 2 {
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE turn_snapshots(
+                     turn TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                     cwd TEXT NOT NULL, pending TEXT
+                 );
+                 CREATE TABLE turn_files(
+                     turn TEXT NOT NULL REFERENCES turn_snapshots(turn) ON DELETE CASCADE,
+                     path TEXT NOT NULL, bytes BLOB, mode INTEGER,
+                     PRIMARY KEY(turn, path)
+                 ) WITHOUT ROWID;
+                 PRAGMA user_version=2;
+                 COMMIT;",
             )?;
         }
         Ok(Self(db))
@@ -148,6 +167,9 @@ impl Store {
                     .insert(t.selection.provider.clone(), t.usage);
             }
             if t.running {
+                if let Some(turn) = t.active_turn {
+                    self.recover_checkpoint(t, turn, root)?;
+                }
                 t.running = false;
                 t.active_turn = None;
                 t.last_error = Some(false);
@@ -381,15 +403,162 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn checkpoint(&self, t: &Thread, turn: Id, patch: crate::checkpoints::Patch) -> Result<()> {
+    // A pending row holds the dispatch baseline. Finishing replaces it with
+    // just the original bytes of changed files. SQL NULL means absent, unlike
+    // a zero-length blob. Deleting a message cascades through both tables.
+    fn snapshot_files<'a>(
+        &self,
+        turn: Id,
+        cwd: &Path,
+        pending: Option<String>,
+        files: impl Iterator<Item = (&'a PathBuf, Option<&'a FileState>)>,
+    ) -> Result<()> {
+        let turn = turn.to_string();
+        self.0.execute(
+            "INSERT OR REPLACE INTO turn_snapshots(turn,cwd,pending) VALUES(?1,?2,?3)",
+            params![
+                turn,
+                cwd.to_str().context("Invalid workspace path")?,
+                pending
+            ],
+        )?;
+        let mut insert = self
+            .0
+            .prepare("INSERT INTO turn_files(turn,path,bytes,mode) VALUES(?1,?2,?3,?4)")?;
+        for (path, state) in files {
+            insert.execute(params![
+                turn,
+                path.to_str().context("Invalid file path")?,
+                state.map(|f| &f.bytes),
+                state.map(|f| f.mode)
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub fn baseline(&self, turn: Id, before: &checkpoints::Snapshot) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
+        self.snapshot_files(
+            turn,
+            &before.cwd,
+            Some(serde_json::to_string(&before.checkout)?),
+            before.files.iter().map(|(p, f)| (p, Some(f))),
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn discard_baseline(&self, turn: Id) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM turn_snapshots WHERE turn=?1 AND pending IS NOT NULL",
+            [turn.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn recover_checkpoint(&self, t: &mut Thread, turn: Id, root: &Path) -> Result<()> {
+        let pending: Option<(String, String)> = self
+            .0
+            .query_row(
+                "SELECT cwd,pending FROM turn_snapshots WHERE turn=?1 AND pending IS NOT NULL",
+                [turn.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((cwd, checkout)) = pending else {
+            return Ok(());
+        };
+        let cwd = PathBuf::from(cwd);
+        if t.cwd.canonicalize().ok().as_ref() == Some(&cwd) {
+            let files = self
+                .0
+                .prepare("SELECT path,bytes,mode FROM turn_files WHERE turn=?1")?
+                .query_map([turn.to_string()], |row| {
+                    Ok((
+                        PathBuf::from(row.get::<_, String>(0)?),
+                        FileState {
+                            bytes: row.get(1)?,
+                            mode: row.get(2)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let before = checkpoints::Snapshot {
+                cwd,
+                data_dir: root.to_owned(),
+                checkout: serde_json::from_str(&checkout)?,
+                files,
+            };
+            if let Some(patch) = std::sync::Arc::new(before).interrupted() {
+                return self.checkpoint(t, turn, patch);
+            }
+        }
+        self.discard_baseline(turn)
+    }
+
+    pub fn checkpoint(&self, t: &mut Thread, turn: Id, patch: checkpoints::Patch) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.snapshot_files(
+            turn,
+            &patch.cwd,
+            None,
+            patch.restore.iter().map(|(p, f)| (p, f.as_ref())),
+        )?;
         self.0.execute(
             "INSERT INTO turn_diffs(turn,patch,ignore_space) VALUES(?1,?2,?3)",
             params![turn.to_string(), patch.full, patch.ignore_space],
         )?;
+        t.checkpoints.push(TurnCheckpoint {
+            turn,
+            can_rollback: true,
+            changes: Some(patch.summary()),
+            number: t.checkpoints.last().map_or(1, |c| c.number + 1),
+            completed: now(),
+        });
         self.put("threads", &t.id.to_string(), t)?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn restore_files(&self, t: &Thread, turns: &[Id], root: &Path) -> Result<()> {
+        let cwd = t
+            .cwd
+            .canonicalize()
+            .context("Workspace folder is missing")?;
+        let mut files = BTreeMap::new();
+        let mut read = self
+            .0
+            .prepare("SELECT path,bytes,mode FROM turn_files WHERE turn=?1")?;
+        // Newest first. Only the earliest preimage of each path needs to
+        // reach disk, including paths created and then deleted across turns.
+        for turn in turns {
+            let turn = turn.to_string();
+            let saved: Option<String> = self
+                .0
+                .query_row(
+                    "SELECT s.cwd FROM turn_snapshots s JOIN messages m ON m.id=s.turn
+                 WHERE s.turn=?1 AND m.thread=?2 AND s.pending IS NULL",
+                    params![turn, t.id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            anyhow::ensure!(
+                saved.as_deref().map(Path::new) == Some(&cwd),
+                "A file snapshot is missing or belongs to another workspace."
+            );
+            let mut rows = read.query([turn])?;
+            while let Some(row) = rows.next()? {
+                let path = PathBuf::from(row.get::<_, String>(0)?);
+                let state = match row.get(1)? {
+                    Some(bytes) => Some(FileState {
+                        bytes,
+                        mode: row.get(2)?,
+                    }),
+                    None => None,
+                };
+                files.insert(path, state);
+            }
+        }
+        checkpoints::restore(&cwd, root, files)
     }
 
     pub fn turn_diff(&self, id: Id, turn: Id, ignore: bool) -> Result<String> {
@@ -402,8 +571,12 @@ impl Store {
         Ok(crate::checkpoints::review_path_headers(raw))
     }
 
-    pub fn rewind(&self, t: &mut Thread, key: Id) -> Result<()> {
+    pub fn rewind(&self, t: &mut Thread, key: Id, turns: Option<&[Id]>, root: &Path) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
+        if let Some(turns) = turns {
+            self.restore_files(t, turns, root)?;
+            t.last_file_rewind = Some(key);
+        }
         self.0.execute("DELETE FROM messages WHERE thread=?1 AND rowid>=(SELECT rowid FROM messages WHERE thread=?1 AND id=?2)",params![t.id.to_string(),key.to_string()])?;
         let remaining = self
             .0

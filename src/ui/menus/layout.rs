@@ -638,13 +638,20 @@ impl Workspace {
         }
         let confirm = matches!(
             menu,
-            Menu::ConfirmQuit
+            Menu::ConfirmQuit { .. }
                 | Menu::ConfirmReload(_)
-                | Menu::ConfirmRewind(..)
                 | Menu::ConfirmPush
                 | Menu::ConfirmScript(_)
         );
-        {
+        if let Menu::ConfirmRewind(id, key) = menu {
+            // The disabled search field is single-line and can clip the warning.
+            result = result.child(
+                div()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .child(self.rewind_description(id, key)),
+            );
+        } else {
             let create = matches!(
                 menu,
                 Menu::Field(Field::Create | Field::Project | Field::Clone(_))
