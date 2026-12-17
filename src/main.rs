@@ -8,6 +8,10 @@ use anyhow::Result;
 use clap::Parser;
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
+        return g3_server::run_pty_holder();
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(gtk_folder::ARG.as_ref()) {
         return gtk_folder::run_dialog();

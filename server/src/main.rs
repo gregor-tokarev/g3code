@@ -19,8 +19,16 @@ struct Args {
     base_dir: Option<PathBuf>,
 }
 
+fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
+        return g3_server::run_pty_holder();
+    }
+    run()
+}
+
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args = Args::parse();
     let root = args.base_dir.unwrap_or(data_dir()?);
     #[cfg(unix)]

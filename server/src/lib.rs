@@ -24,6 +24,8 @@ pub mod search_filter;
 mod setup;
 mod store;
 mod terminal;
+#[cfg(unix)]
+pub use terminal::{PTY_HOLDER_ARG, run_pty_holder};
 mod titles;
 pub use titles::TextWriter;
 pub mod transport;
@@ -150,6 +152,9 @@ impl Server {
         let (updates, mut signals) = mpsc::channel(256);
         let loop_wake = Arc::new(tokio::sync::Notify::new());
         let resources = resources::Sampler::new(root.clone());
+        let mut terminal_events = events.subscribe();
+        let terminals =
+            terminal::Terminals::restore(&root, &state.threads, (events.clone(), output.clone()))?;
         let inner = Arc::new(Mutex::new(Engine {
             gateway: gateway::Registry::load(&root),
             workflows: workflows::State::new(&root),
@@ -168,7 +173,7 @@ impl Server {
             predicting: HashMap::new(),
             titles: HashMap::new(),
             partial: HashMap::new(),
-            terminals: Default::default(),
+            terminals,
             busy: HashMap::new(),
             setting_up: HashMap::new(),
             removing_worktrees: std::collections::HashSet::new(),
@@ -176,7 +181,6 @@ impl Server {
             repository_probes,
         }));
         let weak = Arc::downgrade(&inner);
-        let mut terminal_events = events.subscribe();
         tokio::spawn(async move {
             let mut next_maintenance =
                 tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -222,7 +226,7 @@ impl Server {
                         Ok(Event::Closed(t, id)) => {
                             let Some(inner) = weak.upgrade() else { break; };
                             let mut engine = inner.lock().unwrap();
-                            engine.terminals.close(t, id);
+                            engine.terminals.reap(t, id);
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                         _ => {}
@@ -234,8 +238,7 @@ impl Server {
                         let now_instant = tokio::time::Instant::now();
                         if next_activity.is_some_and(|at| now_instant >= at) {
                             next_activity = None;
-                            let Engine { terminals, events, .. } = &mut *engine;
-                            terminals.update_activity(events);
+                            engine.terminals.update_activity();
                         }
                         if engine.scheduling
                             && engine.next_wake.is_some_and(|deadline| deadline <= now())

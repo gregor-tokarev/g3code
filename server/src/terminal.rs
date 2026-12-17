@@ -1,9 +1,8 @@
 use crate::protocol::*;
 use anyhow::{Context, Result, ensure};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::PtySize;
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -39,82 +38,52 @@ pub(super) struct Launch<'a> {
     pub finished: Option<std::sync::mpsc::Sender<Result<()>>>,
 }
 
-struct Shell {
-    pid: Option<u32>,
-    action: bool,
-    active: Option<String>,
-    stop_on_settle: bool,
-    log: Arc<Mutex<Log>>,
-    master: Box<dyn MasterPty + Send>,
-    writer: std::sync::mpsc::SyncSender<Vec<u8>>,
-    child: Box<dyn ChildKiller + Send + Sync>,
-}
-impl Shell {
-    fn subprocess(&self) -> Option<String> {
-        let pid = self.pid?;
-        // Interactive shells transfer the foreground process group to the job.
-        // Expose just the program name, never command arguments or environment.
-        #[cfg(unix)]
-        if let Some(fg) = self
-            .master
-            .process_group_leader()
-            .filter(|fg| *fg > 1 && *fg as u32 != pid)
-        {
-            return Some(process_name(fg as u32));
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            && let Some(child) = children
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-        {
-            return Some(process_name(child));
-        }
-        self.action.then(String::new)
+impl Launch<'_> {
+    fn started(
+        self,
+        thread: Id,
+        terminal: Id,
+        events: &broadcast::Sender<Event>,
+    ) -> Option<std::sync::mpsc::Sender<Result<()>>> {
+        let _ = events.send(Event::ActionStarted {
+            thread,
+            terminal,
+            action: self.action,
+        });
+        self.finished
     }
 }
 
 #[cfg(unix)]
-fn process_name(pid: u32) -> String {
-    #[cfg(target_os = "linux")]
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    let name = {
-        let mut buf = [0u8; 256];
-        // SAFETY: proc_name writes at most the supplied number of bytes into buf.
-        let n =
-            unsafe { nix::libc::proc_name(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        String::from_utf8_lossy(&buf[..(n.max(0) as usize).min(buf.len())]).into_owned()
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let name = String::new();
-    name.chars()
-        .filter(|ch| !ch.is_control())
-        .take(64)
-        .collect()
-}
-
-impl Drop for Shell {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if self.stop_on_settle
-            && let Some(group) = self.master.process_group_leader().filter(|pid| *pid > 1)
-        {
-            // The PTY starts a new session. Its foreground process can be
-            // a build or dev server launched by the shell.
-            use nix::{
-                sys::signal::{Signal, killpg},
-                unistd::Pid,
-            };
-            let _ = killpg(Pid::from_raw(group), Signal::SIGTERM);
-        }
-        let _ = self.child.kill();
-    }
-}
+mod holder;
+#[cfg(unix)]
+pub use holder::{PTY_HOLDER_ARG, run_pty_holder};
+mod pty;
 
 #[derive(Default)]
-pub struct Terminals(HashMap<(Id, Id), Shell>);
+struct State {
+    log: Log,
+    active: Option<String>,
+    closed: bool,
+}
+
+struct Shell {
+    state: Arc<Mutex<State>>,
+    stop_on_settle: bool,
+    #[cfg(unix)]
+    socket: std::os::unix::net::UnixStream,
+    #[cfg(not(unix))]
+    local: local::Local,
+}
+
+#[cfg(not(unix))]
+mod local;
+
+pub struct Terminals {
+    shells: HashMap<(Id, Id), Shell>,
+    #[cfg(unix)]
+    directory: std::path::PathBuf,
+}
 
 fn size(rows: u16, cols: u16) -> PtySize {
     PtySize {
@@ -125,38 +94,55 @@ fn size(rows: u16, cols: u16) -> PtySize {
     }
 }
 impl Terminals {
-    pub fn update_activity(&mut self, events: &broadcast::Sender<Event>) {
-        for (&(thread, id), shell) in &mut self.0 {
-            let active = shell.subprocess();
-            if shell.active != active {
-                shell.active = active.clone();
-                let _ = events.send(Event::TerminalActivity(thread, id, active));
-            }
+    pub fn restore(root: &Path, threads: &[Thread], events: Events) -> Result<Self> {
+        #[cfg(unix)]
+        return holder::restore(root, threads, events);
+        #[cfg(not(unix))]
+        {
+            let _ = (root, threads, events);
+            Ok(Self {
+                shells: HashMap::new(),
+            })
+        }
+    }
+
+    pub fn update_activity(&self) {
+        for shell in self.shells.values() {
+            shell.query_activity();
         }
     }
     pub fn active(&self, thread: Id) -> Vec<(Id, String)> {
-        self.0
+        self.shells
             .iter()
             .filter(|((owner, _), _)| *owner == thread)
-            .filter_map(|(&(_, id), shell)| shell.active.clone().map(|name| (id, name)))
+            .filter_map(|(&(_, id), shell)| {
+                shell
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active
+                    .clone()
+                    .map(|name| (id, name))
+            })
             .collect()
     }
 
     pub fn list(&self, thread: Id) -> Vec<Id> {
-        self.0
+        self.shells
             .keys()
             .filter(|(t, _)| *t == thread)
             .map(|(_, id)| *id)
             .collect()
     }
     pub fn scrollback(&self, thread: Id, id: Id) -> Result<Event> {
-        let log = self
-            .0
+        let state = self
+            .shells
             .get(&(thread, id))
             .context("Terminal closed")?
-            .log
+            .state
             .lock()
             .unwrap();
+        let log = &state.log;
         Ok(Event::Terminal(
             thread,
             id,
@@ -165,15 +151,29 @@ impl Terminals {
         ))
     }
     pub fn blocks_settle(&self, thread: Id) -> bool {
-        self.0
+        self.shells
             .iter()
             .any(|((owner, _), shell)| *owner == thread && !shell.stop_on_settle)
     }
+    // A late Closed event from an old connection must never kill a new PTY.
+    pub fn reap(&mut self, thread: Id, id: Id) {
+        if self
+            .shells
+            .get(&(thread, id))
+            .is_some_and(|s| s.state.lock().unwrap().closed)
+        {
+            self.shells.remove(&(thread, id));
+        }
+    }
     pub fn close(&mut self, thread: Id, id: Id) {
-        self.0.remove(&(thread, id));
+        if let Some(shell) = self.shells.remove(&(thread, id)) {
+            shell.kill();
+        }
     }
     pub fn close_thread(&mut self, thread: Id) {
-        self.0.retain(|(t, _), _| *t != thread);
+        for id in self.list(thread) {
+            self.close(thread, id);
+        }
     }
     pub(super) fn run_action(
         &mut self,
@@ -195,99 +195,15 @@ impl Terminals {
     fn open(
         &mut self,
         key: (Id, Id),
-        (cwd, project): (&Path, Option<&Path>),
+        location: (&Path, Option<&Path>),
         size: PtySize,
         stop_on_settle: bool,
         launch: Option<Launch<'_>>,
-        (events, output): Events,
+        events: Events,
     ) -> Result<()> {
-        let (thread, id) = key;
-        ensure!(!self.0.contains_key(&key), "Terminal already exists");
-        let pair = native_pty_system().openpty(size)?;
-        let mut cmd = CommandBuilder::new(
-            std::env::var("G3CODE_TERMINAL_SHELL")
-                .or_else(|_| std::env::var("G3_TERMINAL_SHELL"))
-                .or_else(|_| std::env::var("T3CODE_TERMINAL_SHELL"))
-                .or_else(|_| std::env::var("SHELL"))
-                .unwrap_or_else(|_| "/bin/sh".into()),
-        );
-        for (root_key, worktree_key) in [
-            ("G3CODE_PROJECT_ROOT", "G3CODE_WORKTREE_PATH"),
-            ("T3CODE_PROJECT_ROOT", "T3CODE_WORKTREE_PATH"),
-        ] {
-            cmd.env_remove(root_key);
-            cmd.env_remove(worktree_key);
-            if let Some(root) = project {
-                cmd.env(root_key, root);
-                if root != cwd {
-                    cmd.env(worktree_key, cwd);
-                }
-            }
-        }
-        if let Some(run) = &launch {
-            cmd.arg("-c");
-            cmd.arg(run.command);
-        }
-        cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "g3code");
-        cmd.env_remove("G3_TOKEN");
-        cmd.env_remove("G3_READ_TOKEN");
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut stream = pair.master.take_writer()?;
-        let (writer, bytes) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
-        std::thread::spawn(move || {
-            while let Ok(data) = bytes.recv() {
-                if stream.write_all(&data).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut child = pair.slave.spawn_command(cmd)?;
-        let killer = child.clone_killer();
-        let log = Arc::new(Mutex::new(Log::default()));
-        self.0.insert(
-            key,
-            Shell {
-                pid: child.process_id(),
-                active: None,
-                action: launch.is_some(),
-                stop_on_settle,
-                log: log.clone(),
-                master: pair.master,
-                writer,
-                child: killer,
-            },
-        );
-        let done = launch.and_then(|run| {
-            let _ = events.send(Event::ActionStarted {
-                thread,
-                terminal: id,
-                action: run.action,
-            });
-            run.finished
-        });
-        std::thread::spawn(move || {
-            let mut bytes = [0; 16384];
-            while let Ok(n) = reader.read(&mut bytes) {
-                if n == 0 {
-                    break;
-                }
-                let start = log.lock().unwrap().push(&bytes[..n]);
-                let _ = output.send(Event::Terminal(thread, id, start, bytes[..n].to_vec()));
-            }
-            let status = child.wait();
-            if let Some(done) = done {
-                let result = status.map_err(anyhow::Error::from).and_then(|exit| {
-                    ensure!(exit.success(), "exited with status {}", exit.exit_code());
-                    Ok(())
-                });
-                let _ = done.send(result);
-            }
-            let _ = events.send(Event::Closed(thread, id));
-        });
-
+        ensure!(!self.shells.contains_key(&key), "Terminal already exists");
+        let shell = self.spawn(key, location, size, stop_on_settle, launch, events)?;
+        self.shells.insert(key, shell);
         Ok(())
     }
     pub fn handle(
@@ -315,21 +231,16 @@ impl Terminals {
                 )?;
             }
             TerminalAction::Write(bytes) => self
-                .0
-                .get_mut(&key)
-                .context("Terminal closed")?
-                .writer
-                .try_send(bytes)
-                .map_err(|_| anyhow::anyhow!("Terminal input buffer unavailable"))?,
-            TerminalAction::Resize { rows, cols } => self
-                .0
+                .shells
                 .get(&key)
                 .context("Terminal closed")?
-                .master
+                .write(bytes)?,
+            TerminalAction::Resize { rows, cols } => self
+                .shells
+                .get(&key)
+                .context("Terminal closed")?
                 .resize(size(rows, cols))?,
-            TerminalAction::Close => {
-                self.0.remove(&key);
-            }
+            TerminalAction::Close => self.close(thread, id),
         }
         Ok(())
     }
