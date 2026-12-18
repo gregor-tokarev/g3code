@@ -137,11 +137,30 @@ struct OpenRoute {
 
 // Connections belong to this desktop, never to a remote server's preferences.
 // Only host names, SSH options and display names survive closing the application.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum PendingSwitchRequest {
+    Draft {
+        project: Option<Id>,
+        text: Option<String>,
+        attachments: bool,
+    },
+    Open,
+}
+
+pub(super) struct PendingHostSwitch {
+    pub source: EntityId,
+    pub target: EntityId,
+    pub thread: Id,
+    pub request: PendingSwitchRequest,
+    pub attachments_notice: bool,
+}
+
 struct Routes {
     path: PathBuf,
     saved: Vec<SavedRoute>,
     open: Vec<OpenRoute>,
     foreground: Entity<Workspace>,
+    pending_switch: Option<PendingHostSwitch>,
     connecting: Vec<Endpoint>,
     failed: Vec<(Endpoint, String)>,
     load_error: Option<String>,
@@ -165,6 +184,7 @@ impl Routes {
             saved: loaded.unwrap_or_default(),
             open: Vec::new(),
             foreground,
+            pending_switch: None,
             connecting: vec![],
             failed: vec![],
             load_error,

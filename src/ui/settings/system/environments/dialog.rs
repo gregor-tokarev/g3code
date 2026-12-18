@@ -507,7 +507,7 @@ impl Workspace {
                             Desktop::attach(client,w,cx)
                         };
                         if this.client.chooser || this.client.endpoint.as_ref()==Some(&endpoint) && this.disconnected {
-                            Self::activate_host(&view,w,cx);
+                            this.activate_other(&view,w,cx);
                         }else{
                             this.temporary_notice(format!("Connected to {name}"),cx);
                         }

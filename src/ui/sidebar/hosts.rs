@@ -61,17 +61,33 @@ impl Workspace {
         &'a self,
         others: impl IntoIterator<Item = (EntityId, &'a Workspace)>,
     ) -> Vec<Card<'a>> {
+        let others: Vec<_> = others.into_iter().collect();
+        let suppressed = |host: EntityId, owner: &Workspace, thread: &Thread| {
+            thread.unsent
+                && thread.draft_files.is_empty()
+                && owner.attachments.get(&thread.id).is_none_or(Vec::is_empty)
+                && thread.linked_pulls.is_empty()
+                && !owner.consoles.iter().any(|c| c.thread == thread.id)
+                && (self.has_transfer_source(host, thread.id)
+                    || others
+                        .iter()
+                        .any(|(_, ws)| ws.has_transfer_source(host, thread.id)))
+        };
         let mut cards = self
             .sidebar_candidates(false)
-            .filter(|t| self.in_project_scope(t.project))
+            .filter(|t| {
+                self.in_project_scope(t.project)
+                    && (self.selected == Some(t.id) || !suppressed(self.host_id, self, t))
+            })
             .map(|thread| Card::local(self, thread))
             .collect::<Vec<_>>();
-        for (host, owner) in others {
+        for &(host, owner) in &others {
             // A parked workspace's selected conversation and project filter
             // must not hide an unsent prompt or change this sidebar's scope.
             cards.extend(
                 owner
                     .sidebar_candidates(true)
+                    .filter(|thread| !suppressed(host, owner, thread))
                     .map(|thread| Card {
                         owner,
                         thread,
@@ -115,7 +131,12 @@ impl Workspace {
                             .as_ref()
                             .is_some_and(|(id, _)| *id == t.id))
                     || self.consoles.iter().any(|c| c.thread == t.id)
-                    || (!selected && self.sidebar_has_draft(t)))
+                    || (!selected
+                        && self.sidebar_has_draft(t)
+                        && !(t.draft_files.is_empty()
+                            && self.attachments.get(&t.id).is_none_or(Vec::is_empty)
+                            && (self.retire_drafts.contains_key(&t.id)
+                                || self.retiring_drafts.values().any(|id| *id == t.id)))))
         })
     }
 

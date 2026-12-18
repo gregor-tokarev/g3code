@@ -939,20 +939,86 @@ impl Workspace {
             branch_xor ^= bh.finish();
         }
         branch_xor.hash(&mut h);
+        let hash_transfers = |ws: &Workspace, h: &mut std::collections::hash_map::DefaultHasher| {
+            ws.transfers.len().hash(h);
+            let mut tx_xor = 0u64;
+            for (serial, tr) in &ws.transfers {
+                let mut th = std::collections::hash_map::DefaultHasher::new();
+                serial.hash(&mut th);
+                tr.source.hash(&mut th);
+                tr.original.hash(&mut th);
+                tx_xor ^= th.finish();
+            }
+            tx_xor.hash(h);
+            ws.after_new
+                .as_ref()
+                .and_then(|(_, d)| d.source)
+                .hash(h);
+        };
         let other_hosts = self.other_hosts(cx);
         other_hosts.len().hash(&mut h);
         for (host_id, host) in other_hosts {
             host_id.hash(&mut h);
+            host.desktop_host_name(cx).hash(&mut h);
             host.disconnected.hash(&mut h);
+            host.setting_up.len().hash(&mut h);
+            host.retire_drafts.len().hash(&mut h);
+            host.retiring_drafts.len().hash(&mut h);
+            hash_transfers(host, &mut h);
             host.state.threads.len().hash(&mut h);
             for t in &host.state.threads {
                 t.id.hash(&mut h);
                 t.revision.hash(&mut h);
+                t.project.hash(&mut h);
                 t.running.hash(&mut h);
+                t.unsent.hash(&mut h);
+                t.side_chat.hash(&mut h);
                 std::mem::discriminant(&t.section).hash(&mut h);
                 t.title.hash(&mut h);
+                t.updated.hash(&mut h);
+                t.wake.hash(&mut h);
+                t.last_error.hash(&mut h);
+                t.draft.hash(&mut h);
+                t.draft_files.len().hash(&mut h);
+                t.linked_pulls.len().hash(&mut h);
             }
+            host.drafts.len().hash(&mut h);
+            let mut host_drafts_xor = 0u64;
+            for (tid, d) in &host.drafts {
+                let mut dh = std::collections::hash_map::DefaultHasher::new();
+                tid.hash(&mut dh);
+                d.text.hash(&mut dh);
+                host_drafts_xor ^= dh.finish();
+            }
+            host_drafts_xor.hash(&mut h);
+            host.attachments.len().hash(&mut h);
+            let mut host_attach_xor = 0u64;
+            for (tid, files) in &host.attachments {
+                let mut ah = std::collections::hash_map::DefaultHasher::new();
+                tid.hash(&mut ah);
+                files.len().hash(&mut ah);
+                host_attach_xor ^= ah.finish();
+            }
+            host_attach_xor.hash(&mut h);
+            host.consoles.len().hash(&mut h);
+            for c in &host.consoles {
+                c.id.hash(&mut h);
+                c.thread.hash(&mut h);
+                c.process.is_some().hash(&mut h);
+            }
+            host.questions.len().hash(&mut h);
+            let mut host_q_xor = 0u64;
+            for (tid, q) in &host.questions {
+                let mut qh = std::collections::hash_map::DefaultHasher::new();
+                tid.hash(&mut qh);
+                q.id.hash(&mut qh);
+                host_q_xor ^= qh.finish();
+            }
+            host_q_xor.hash(&mut h);
         }
+        self.retire_drafts.len().hash(&mut h);
+        self.retiring_drafts.len().hash(&mut h);
+        hash_transfers(self, &mut h);
         self.consoles.len().hash(&mut h);
         for c in &self.consoles {
             c.id.hash(&mut h);
