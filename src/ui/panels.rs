@@ -640,6 +640,7 @@ impl Workspace {
             }
             R::Status(status) => {
                 self.status = status;
+                self.status_loaded = true;
                 self.discover_branch_pull();
                 if self.details_open() {
                     self.update_git_preview(true);

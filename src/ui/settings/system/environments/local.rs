@@ -76,7 +76,7 @@ impl Workspace {
                 }
                 let local = Desktop::attach(client, window, cx);
                 if self.client.chooser {
-                    Self::activate_host(&local, window, cx);
+                    self.activate_other(&local, window, cx);
                 }
             }
             Ok(())
@@ -118,7 +118,7 @@ impl Workspace {
                     .to_owned();
                 cx.new(|cx| Workspace::new(Client::chooser(base), false, None, window, cx))
             });
-            Self::activate_host(&next, window, cx);
+            self.activate_other(&next, window, cx);
         }
         cx.refresh_windows();
     }

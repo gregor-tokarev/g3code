@@ -229,6 +229,17 @@ impl Backdrop {
         }
     }
 
+    pub(in crate::ui) fn clear_all(&mut self, window: &mut Window) {
+        #[cfg(target_os = "macos")]
+        self.invalidate_cache(window);
+        for layer in &mut self.layers {
+            layer.reset(window);
+        }
+        self.picker.reset(window);
+        self.launcher_background.reset(window);
+        self.drawer.reset(window);
+    }
+
     #[cfg(target_os = "macos")]
     fn invalidate_cache(&mut self, window: &mut Window) {
         self.generation = self.generation.wrapping_add(1);

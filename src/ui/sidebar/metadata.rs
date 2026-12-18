@@ -26,7 +26,7 @@ impl ThreadHint {
         h.finish()
     }
 
-    pub(super) fn clear(&mut self) -> bool {
+    pub(in crate::ui) fn clear(&mut self) -> bool {
         let visible = self.visible();
         self.current = None;
         self.pressed = false;

@@ -459,6 +459,22 @@ impl Workspace {
         if matches!(action, A::Dismiss) {
             self.thread_selection.dismiss();
         }
+        if matches!(
+            action,
+            A::Open(_)
+                | A::OpenMatch(_)
+                | A::New(_)
+                | A::NewDefault
+                | A::NewOnCheckout(..)
+                | A::Home
+                | A::Back
+                | A::Forward
+                | A::Settings(_)
+                | A::Inbox(_)
+                | A::Workflows
+        ) {
+            self.cancel_pending_host_switch(cx);
+        }
         match action {
             A::ToggleLegacyModels | A::TogglePublish => {
                 unreachable!("handled before dismissing the picker")
@@ -1188,6 +1204,9 @@ impl Workspace {
         let Some(id) = self.selected else {
             return;
         };
+        if self.has_pending_host_switch(cx) {
+            return;
+        }
         if self.queue.editing(id).is_some() {
             self.save_queue_edit(id, false, window, cx);
             return;

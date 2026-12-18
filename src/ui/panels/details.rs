@@ -209,7 +209,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn load_project_actions(&mut self, scripts: Vec<(String, String)>) {
+    pub(in crate::ui) fn load_project_actions(&mut self, scripts: Vec<(String, String)>) {
         self.scripts = self
             .project_actions()
             .into_iter()
@@ -1372,7 +1372,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.open_git_preview(cx))),
                 ),
             ));
-        } else if offers_git && !repo && self.detail_enabled("gitActions") {
+        } else if offers_git && !repo && self.status_loaded && self.detail_enabled("gitActions") {
             blocks.push((
                 "git",
                 col().child(

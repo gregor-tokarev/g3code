@@ -392,7 +392,6 @@ struct DraftTransfer {
     source: EntityId,
     original: Id,
     expected: String,
-    save: u64,
 }
 struct ReviewRequest {
     repository: Option<PathBuf>,
@@ -438,8 +437,10 @@ struct Workspace {
     project_sources: menus::ProjectSources,
     back_menu: Vec<(Menu, String)>,
     after_new: Option<(Id, InitialDraft)>,
-    creating: Option<(u64, Id)>,
-    transfer: Option<DraftTransfer>,
+    creating: HashMap<u64, (Id, Option<Option<Id>>)>,
+    transfers: HashMap<u64, DraftTransfer>,
+    retire_drafts: HashMap<Id, String>,
+    retiring_drafts: HashMap<u64, Id>,
     panel_state: panels::PanelState,
     terminal_state: terminal::TerminalState,
     drafts: HashMap<Id, LocalDraft>,
@@ -546,7 +547,10 @@ struct Workspace {
     recall: usize,
     docs: HashMap<Id, Document>,
     status: GitStatus,
+    status_loaded: bool,
     checkout_branches: HashMap<PathBuf, String>,
+    checkout_statuses: HashMap<PathBuf, GitStatus>,
+    checkout_scripts: HashMap<PathBuf, Vec<(String, String)>>,
     diff: String,
     diff_page: usize,
     find_offset: usize,
@@ -1005,8 +1009,10 @@ impl Workspace {
             thread_drag: None,
             settled_page: None,
             after_new: None,
-            creating: None,
-            transfer: None,
+            creating: HashMap::new(),
+            transfers: HashMap::new(),
+            retire_drafts: HashMap::new(),
+            retiring_drafts: HashMap::new(),
             terminal_state: Default::default(),
             drafts: HashMap::new(),
             replies: HashMap::new(),
@@ -1105,7 +1111,10 @@ impl Workspace {
             recall: 0,
             docs: HashMap::new(),
             status: Default::default(),
+            status_loaded: false,
             checkout_branches: HashMap::new(),
+            checkout_statuses: HashMap::new(),
+            checkout_scripts: HashMap::new(),
             diff: String::new(),
             diff_page: 0,
             find_offset: 0,
@@ -1211,6 +1220,7 @@ impl Workspace {
         self.skill_preview = None;
         self.draft_generation += 1;
         if let Some(id) = self.selected {
+            self.retire_drafts.remove(&id);
             self.drafts.insert(
                 id,
                 LocalDraft {
@@ -1395,6 +1405,7 @@ impl Workspace {
                 self.console = None;
             }
             self.status = Default::default();
+        self.status_loaded = false;
             if removed {
                 self.selected = None;
                 self.messages.clear();
@@ -1431,16 +1442,22 @@ impl Workspace {
                     _ => {}
                 }
             }
-            if let Some((_, id)) = self.creating.take_if(|(s, _)| *s == serial)
-                && matches!(event, api::Event::Error(_))
+            if let Some((id, _)) = self.creating.remove(&serial)
+                && let api::Event::Error(reason) = &event
             {
                 self.pending.take_if(|pending| *pending == id);
                 self.after_new.take_if(|(draft, ..)| *draft == id);
+                self.fail_pending_host_switch(Some(id), reason.clone(), window, cx);
             }
-            if let Some(moved) = self.transfer.take_if(|t| t.save == serial)
-                && matches!(&event, api::Event::Thread(t) if t.draft == moved.expected)
-            {
-                self.finish_host_transfer(moved, window, cx);
+            if self.retiring_drafts.remove(&serial).is_some() {
+                self.refresh_foreground(cx);
+            }
+            if let Some(moved) = self.transfers.remove(&serial) {
+                if matches!(&event, api::Event::Thread(t) if t.draft == moved.expected) {
+                    self.finish_host_transfer(moved, window, cx);
+                } else {
+                    self.refresh_foreground(cx);
+                }
             }
         }
         if let Some(serial) = reply.serial
@@ -1589,6 +1606,14 @@ impl Workspace {
                     self.drafts.remove(&id);
                 } else {
                     d.saving = None;
+                    if self
+                        .retire_drafts
+                        .get(&id)
+                        .is_some_and(|expected| expected == &d.text)
+                        && let Some(expected) = self.retire_drafts.remove(&id)
+                    {
+                        self.retire_transferred_draft(id, expected, window, cx);
+                    }
                 }
             }
             if let Some(pending) = self.closing.take_if(|p| p.serial == serial)
@@ -1840,12 +1865,18 @@ impl Workspace {
                         self.workspace(WorkspaceAction::Status);
                     }
                 }
+                self.creating.retain(|_, (draft, _)| *draft != id);
                 self.state.threads.retain(|t| t.id != id);
                 let idx = self
                     .state
                     .threads
                     .partition_point(|t| t.updated > thread.updated);
                 self.state.threads.insert(idx, thread);
+                if !self.drafts.contains_key(&id)
+                    && let Some(expected) = self.retire_drafts.remove(&id)
+                {
+                    self.retire_transferred_draft(id, expected, window, cx);
+                }
                 if restored {
                     self.files_restored(self.state.threads[idx].cwd.clone(), cx);
                 }
@@ -1877,21 +1908,9 @@ impl Workspace {
                         && self.selected == Some(id)
                         && self.composer.read(cx).value().is_empty()
                     {
-                        self.replace_draft(text.clone(), window, cx);
-                        if let Some(url) = pull {
-                            self.workspace(WorkspaceAction::LinkPull(url));
-                        }
-                        if let Some((source, original)) = source
-                            && let Some(save) = self.drafts.get(&id).and_then(|d| d.saving)
-                        {
-                            self.transfer = Some(DraftTransfer {
-                                source,
-                                original,
-                                expected: text,
-                                save,
-                            });
-                        }
+                        self.apply_initial_draft(id, text, source, pull, window, cx);
                     }
+                    self.complete_pending_host_switch(id, window, cx);
                 }
                 if finished {
                     self.notification(id, "Turn ended", window);
@@ -1921,6 +1940,7 @@ impl Workspace {
             E::Removed(id) => {
                 self.dismissed_prompts.remove(&id);
                 self.state.suggestions.remove(&id);
+                self.creating.retain(|_, (draft, _)| *draft != id);
                 self.state.threads.retain(|t| t.id != id);
                 self.detach_workspace(id, true, cx);
             }
@@ -1975,11 +1995,34 @@ impl Workspace {
                 }
             }
             E::Workspace(id, result) => {
-                if let WorkspaceResult::Status(status) = &result
-                    && let Some(thread) = self.state.threads.iter().find(|t| t.id == id)
+                if let Some(cwd) = self
+                    .state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.cwd.clone())
                 {
-                    self.checkout_branches
-                        .insert(thread.cwd.clone(), status.branch.clone());
+                    match &result {
+                        WorkspaceResult::Status(status) => {
+                            self.checkout_branches
+                                .insert(cwd.clone(), status.branch.clone());
+                            if self.checkout_statuses.len() >= 64
+                                && !self.checkout_statuses.contains_key(&cwd)
+                            {
+                                self.checkout_statuses.clear();
+                            }
+                            self.checkout_statuses.insert(cwd, status.clone());
+                        }
+                        WorkspaceResult::Scripts(scripts) => {
+                            if self.checkout_scripts.len() >= 64
+                                && !self.checkout_scripts.contains_key(&cwd)
+                            {
+                                self.checkout_scripts.clear();
+                            }
+                            self.checkout_scripts.insert(cwd, scripts.clone());
+                        }
+                        _ => {}
+                    }
                 }
                 if self.selected == Some(id) {
                     self.result(id, result, file_preview, restoring.is_some(), window, cx)
@@ -2078,9 +2121,20 @@ impl Workspace {
                 self.closing = None;
                 self.opening.clear();
                 self.pending = None;
-                self.creating = None;
-                self.after_new = None;
-                self.transfer = None;
+                self.creating.clear();
+                let had_after_new = self.after_new.take().is_some();
+                let had_transfer = !self.transfers.is_empty() || had_after_new;
+                self.transfers.clear();
+                self.retiring_drafts.clear();
+                self.fail_pending_host_switch(
+                    None,
+                    format!("Lost connection to {}.", self.desktop_host_name(cx)),
+                    window,
+                    cx,
+                );
+                if had_transfer {
+                    self.refresh_foreground(cx);
+                }
                 for doc in self.docs.values_mut() {
                     doc.saving = None;
                 }
@@ -2113,7 +2167,10 @@ impl Workspace {
                     self.title_failure(detail, cx);
                 } else {
                     self.toast = Some(e);
-                    if self.creating.is_none() {
+                    if !self
+                        .pending
+                        .is_some_and(|id| self.creating.values().any(|(draft, _)| *draft == id))
+                    {
                         self.pending = None;
                     }
                 }
@@ -2310,13 +2367,7 @@ impl Workspace {
         self.new_thread_with_initial(project, false, window, cx);
     }
 
-    fn new_thread_with_initial(
-        &mut self,
-        project: Option<Id>,
-        initial_open: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::ui) fn reusable_draft(&self, project: Option<Id>, cx: &App) -> Option<Id> {
         let active = self.current().map(|t| t.id);
         let seed = self.selection_for_new_thread(project);
         let stored = self
@@ -2324,13 +2375,11 @@ impl Workspace {
             .get(&project)
             .copied()
             .or_else(|| self.model_history.last_draft(project));
-        for id in [stored, active].into_iter().flatten() {
-            // Ignore a repeated shortcut before the first open has completed.
-            if stored == Some(id) && self.pending == Some(id) {
-                return;
-            }
-            if let Some(t) = self.state.threads.iter().find(|t| t.id == id)
-                && t.unsent
+        let is_clean = |id: Id| {
+            let Some(t) = self.state.threads.iter().find(|t| t.id == id) else {
+                return false;
+            };
+            t.unsent
                 && t.section == Section::Active
                 && !t.side_chat
                 && !t.running
@@ -2345,6 +2394,8 @@ impl Workspace {
                 && self.draft_preview(t).is_none()
                 && (active != Some(id) || self.composer.read(cx).value().is_empty())
                 && !self.setting_up.contains_key(&id)
+                && !self.retire_drafts.contains_key(&id)
+                && !self.retiring_drafts.values().any(|thread| *thread == id)
                 && !self.rewinding.values().any(|thread| *thread == id)
                 && !self.submissions.values().any(|entry| entry.0 == id)
                 && (self.selected == Some(id)
@@ -2361,38 +2412,151 @@ impl Workspace {
                                 .iter()
                                 .any(|p| p.id == project && p.path == t.cwd)
                         })))
-            {
-                self.project_drafts.insert(project, id);
-                if active != Some(id) {
-                    // Reopening the project's empty draft keeps its existing
-                    // panels. Its new model seed is local to this device.
-                    // Do not turn a built-in placeholder into an explicit choice
-                    // on restart. An intentional choice in this draft survives.
-                    if active.is_some() || !self.model_history.has_draft(id) {
-                        self.model_history
-                            .reseed(id, &seed, self.automatic_draft(project));
-                        self.inherit_unavailable_model(id, &seed);
-                    }
-                } else if !self.model_history.has_draft(id) && self.has_configured_model(project) {
-                    // Requesting a new thread in the current project explicitly
-                    // reuses its empty composer. Preserve permission and mode.
-                    self.selection = Selection {
-                        permission: self.selection.permission.clone(),
-                        plan: self.selection.plan,
-                        ..seed
-                    };
-                    self.model_history.reseed(id, &self.selection, false);
-                }
-                self.select_with_history(
-                    id,
-                    true,
-                    initial_open.then(Vec::new),
-                    initial_open,
-                    window,
-                    cx,
-                );
-                return;
+        };
+        for id in [stored, active].into_iter().flatten() {
+            if is_clean(id) {
+                return Some(id);
             }
+        }
+        self.state
+            .threads
+            .iter()
+            .filter(|t| t.unsent && t.project == project)
+            .map(|t| t.id)
+            .find(|&id| is_clean(id))
+    }
+
+    pub(in crate::ui) fn apply_initial_draft(
+        &mut self,
+        id: Id,
+        text: String,
+        source: Option<(EntityId, Id)>,
+        pull: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_draft(text.clone(), window, cx);
+        if let Some(url) = pull {
+            self.workspace(WorkspaceAction::LinkPull(url));
+        }
+        if let Some((source, original)) = source
+            && let Some(save) = self.drafts.get(&id).and_then(|d| d.saving)
+        {
+            self.transfers.insert(
+                save,
+                DraftTransfer {
+                    source,
+                    original,
+                    expected: text,
+                },
+            );
+            self.refresh_foreground(cx);
+        }
+    }
+
+    pub(in crate::ui) fn open_reusable_draft(
+        &mut self,
+        project: Option<Id>,
+        id: Id,
+        initial: Option<InitialDraft>,
+        attachments: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = self.current().map(|t| t.id);
+        let seed = self.selection_for_new_thread(project);
+        self.settings = None;
+        self.project_drafts.insert(project, id);
+        if active != Some(id) {
+            if active.is_some() || !self.model_history.has_draft(id) {
+                self.model_history
+                    .reseed(id, &seed, self.automatic_draft(project));
+                self.inherit_unavailable_model(id, &seed);
+            }
+            self.select_with_history(id, true, None, false, window, cx);
+        } else {
+            if !self.finish_quote(window, cx) {
+                return false;
+            }
+            self.leave_workflows();
+            self.inbox = None;
+            if !self.model_history.has_draft(id) && self.has_configured_model(project) {
+                self.selection = Selection {
+                    permission: self.selection.permission.clone(),
+                    plan: self.selection.plan,
+                    ..seed
+                };
+                self.model_history.reseed(id, &self.selection, false);
+            }
+            self.request(Request::Terminals(id));
+            self.workspace(WorkspaceAction::Status);
+        }
+        if self.selected != Some(id) {
+            return false;
+        }
+        if let Some(InitialDraft { text, source, pull }) = initial
+            && self.composer.read(cx).value().is_empty()
+        {
+            self.apply_initial_draft(id, text, source, pull, window, cx);
+        }
+        if attachments {
+            self.temporary_notice(
+                "Files remain attached on the original machine.".into(),
+                cx,
+            );
+        }
+        true
+    }
+
+    fn new_thread_with_initial(
+        &mut self,
+        project: Option<Id>,
+        initial_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.current().map(|t| t.id);
+        let seed = self.selection_for_new_thread(project);
+        let stored = self
+            .project_drafts
+            .get(&project)
+            .copied()
+            .or_else(|| self.model_history.last_draft(project));
+        // Ignore a repeated shortcut before the first open has completed.
+        if stored.is_some() && stored == self.pending {
+            return;
+        }
+        if let Some(id) = self.reusable_draft(project, cx) {
+            self.project_drafts.insert(project, id);
+            if active != Some(id) {
+                // Reopening the project's empty draft keeps its existing
+                // panels. Its new model seed is local to this device.
+                // Do not turn a built-in placeholder into an explicit choice
+                // on restart. An intentional choice in this draft survives.
+                if active.is_some() || !self.model_history.has_draft(id) {
+                    self.model_history
+                        .reseed(id, &seed, self.automatic_draft(project));
+                    self.inherit_unavailable_model(id, &seed);
+                }
+            } else if !self.model_history.has_draft(id) && self.has_configured_model(project) {
+                // Requesting a new thread in the current project explicitly
+                // reuses its empty composer. Preserve permission and mode.
+                self.selection = Selection {
+                    permission: self.selection.permission.clone(),
+                    plan: self.selection.plan,
+                    ..seed
+                };
+                self.model_history.reseed(id, &self.selection, false);
+            }
+            self.select_with_history(
+                id,
+                true,
+                initial_open.then(Vec::new),
+                initial_open,
+                window,
+                cx,
+            );
+            return;
         }
         self.new_thread_in(project, None);
     }
@@ -2420,7 +2584,18 @@ impl Workspace {
         project: Option<Id>,
         checkout_from: Option<Id>,
         initial: Option<InitialDraft>,
-    ) {
+    ) -> Option<Id> {
+        if checkout_from.is_none()
+            && let Some(&(id, _)) = self
+                .creating
+                .values()
+                .find(|(_, target)| *target == Some(project))
+        {
+            self.after_new = initial.map(|draft| (id, draft));
+            self.pending = Some(id);
+            self.project_drafts.insert(project, id);
+            return Some(id);
+        }
         let id = Id::new_v4();
         let planned_worktree = checkout_from
             .is_none()
@@ -2436,14 +2611,17 @@ impl Workspace {
             selection,
         }) {
             Ok(serial) => {
-                self.creating = Some((serial, id));
+                self.creating
+                    .insert(serial, (id, checkout_from.is_none().then_some(project)));
                 self.after_new = initial.map(|draft| (id, draft));
                 self.pending = Some(id);
                 self.project_drafts.insert(project, id);
+                Some(id)
             }
             Err(e) => {
                 self.after_new = None;
                 self.toast = Some(format!("Cannot contact the server. {e}"));
+                None
             }
         }
     }
@@ -2481,6 +2659,7 @@ impl Workspace {
         self.panel = None;
         self.console = None;
         self.status = Default::default();
+        self.status_loaded = false;
         self.files.clear();
         self.matches.clear();
         self.jump = None;
@@ -2557,6 +2736,13 @@ impl Workspace {
             .flatten()
             .map(|preview| (id, preview));
         self.selected = Some(id);
+        if let Some(cached) = self.checkout_statuses.get(&t.cwd).cloned() {
+            self.status = cached;
+            self.status_loaded = true;
+        }
+        if let Some(cached_scripts) = self.checkout_scripts.get(&t.cwd).cloned() {
+            self.load_project_actions(cached_scripts);
+        }
         self.restore_panels(id);
         if !self.drafts.contains_key(&id) && !self.submissions.values().any(|s| s.0 == id) {
             self.attachments.insert(id, t.draft_files);
