@@ -29,6 +29,10 @@ pub enum State {
     Checking,
     UpToDate,
     Available(Manifest),
+    DownloadFailed {
+        manifest: Manifest,
+        message: String,
+    },
     Downloading {
         version: String,
         downloaded: u64,
@@ -36,6 +40,10 @@ pub enum State {
     },
     Verifying(String),
     Ready(String),
+    InstallFailed {
+        version: String,
+        message: String,
+    },
     Error(String),
 }
 
@@ -46,6 +54,7 @@ impl State {
             Self::Checking => "Checking for updates…".into(),
             Self::UpToDate => "G3 Code is up to date.".into(),
             Self::Available(m) => format!("G3 Code {} is available.", m.version),
+            Self::DownloadFailed { message, .. } => format!("Download failed. {message}"),
             Self::Downloading {
                 version,
                 downloaded,
@@ -56,7 +65,35 @@ impl State {
             },
             Self::Verifying(v) => format!("Verifying G3 Code {v}…"),
             Self::Ready(v) => format!("G3 Code {v} is ready to install."),
+            Self::InstallFailed { message, .. } => format!("Install failed. {message}"),
             Self::Error(message) => format!("Update failed. {message}"),
+        }
+    }
+
+    pub fn download_percent(&self) -> Option<f32> {
+        match self {
+            Self::Downloading {
+                downloaded,
+                total: Some(total),
+                ..
+            } if *total > 0 => Some(((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as f32),
+            Self::Verifying(_) => Some(100.0),
+            _ => None,
+        }
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        matches!(self, Self::Downloading { .. } | Self::Verifying(_))
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Available(m) | Self::DownloadFailed { manifest: m, .. } => Some(&m.version),
+            Self::Downloading { version, .. }
+            | Self::Verifying(version)
+            | Self::Ready(version)
+            | Self::InstallFailed { version, .. } => Some(version),
+            Self::Idle | Self::Checking | Self::UpToDate | Self::Error(_) => None,
         }
     }
 }
@@ -288,7 +325,7 @@ pub async fn check(nightly: bool) -> Result<State> {
 }
 
 pub struct Prepared {
-    dir: tempfile::TempDir,
+    dir: Option<tempfile::TempDir>,
     current: PathBuf,
     new: PathBuf,
 }
@@ -350,7 +387,11 @@ pub async fn download(
             fs::set_permissions(&archive, fs::Permissions::from_mode(0o755))?;
             archive
         };
-        Ok(Prepared { dir, current, new })
+        Ok(Prepared {
+            dir: Some(dir),
+            current,
+            new,
+        })
     })
     .await?
 }
@@ -397,7 +438,8 @@ fn extract(archive: &Path, current: &Path, dir: &Path) -> Result<PathBuf> {
 }
 
 impl Prepared {
-    pub fn install(self, base: &Path) -> Result<()> {
+    pub fn install(&mut self, base: &Path) -> Result<()> {
+        let dir = self.dir.as_ref().context("Prepared update is missing.")?;
         let mut backup = self.current.as_os_str().to_owned();
         backup.push(".previous");
         ensure!(
@@ -409,14 +451,16 @@ impl Prepared {
             .arg(std::process::id().to_string())
             .arg(&self.current)
             .arg(&self.new)
-            .arg(self.dir.path())
+            .arg(dir.path())
             .arg(base)
             .arg(env::consts::OS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let _ = self.dir.keep();
+        if let Some(dir) = self.dir.take() {
+            let _ = dir.keep();
+        }
         Ok(())
     }
 }

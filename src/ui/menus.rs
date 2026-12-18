@@ -716,6 +716,7 @@ impl Workspace {
                 "Discard unfinished file comments and quit?"
             }
             Menu::ConfirmQuit { .. } => "Unsaved files or running agents. Quit anyway?",
+            Menu::ConfirmInstallUpdate => "Install update and restart G3 Code?",
             Menu::ConfirmReload(id) if self.docs.get(&id).is_some_and(|doc| doc.reviewing(cx)) => {
                 "Discard the unfinished comment and reopen from disk?"
             }
@@ -1276,6 +1277,7 @@ impl Workspace {
                         | M::ConfirmOrganize(..)
                         | M::ConfirmTerminal(_)
                         | M::ConfirmQuit { .. }
+                        | M::ConfirmInstallUpdate
                         | M::ConfirmReload(_)
                         | M::ConfirmDelete(_)
                         | M::ConfirmSelection(_)
@@ -2181,6 +2183,10 @@ impl Workspace {
                     "",
                     Act::DiscardAndQuit { restart },
                 );
+            }
+            M::ConfirmInstallUpdate => {
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                add("rotate-cw", "Install and restart", "", Act::InstallUpdate);
             }
             M::ConfirmReload(id) => {
                 add("x", "Cancel", "Esc", Act::Dismiss);

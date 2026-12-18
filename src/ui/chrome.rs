@@ -604,7 +604,6 @@ impl Workspace {
             (Act::Settings("Usage"), _) => ("Usage", "", true),
             (Act::Inbox(true), _) => ("Pull requests", "", true),
             (Act::Inbox(false), _) => ("Issues", "", true),
-            (Act::CheckUpdates, _) => ("Check for updates", "", true),
             (Act::Panel(Panel::Details), _) => {
                 ("Toggle thread details", "threadPanel.toggle", false)
             }
@@ -1036,6 +1035,8 @@ impl Workspace {
             self.composer_text_state.is_blank.hash(&mut h);
             self.draft_preview(current).hash(&mut h);
         }
+        cx.try_global::<Updates>().map(|u| u.revision).hash(&mut h);
+        cx.reduce_motion().hash(&mut h);
         h.finish()
     }
 
@@ -1230,7 +1231,7 @@ impl Workspace {
                         s.child(self.tool("chart-no-axes-column", Act::Settings("Usage"), cx))
                     })
                     .child(self.thread_undo_notice(cx))
-                    .child(self.tool("refresh-cw", Act::CheckUpdates, cx)),
+                    .child(self.sidebar_update_pill(cx)),
             )
             .when(!compact, |s| {
                 s.child(
@@ -2043,9 +2044,6 @@ impl Render for Workspace {
                 || *s == Self::PREVIEW_FIND_UNAVAILABLE
                 || import_notice
                 || *s == Self::MOVE_SUCCESS
-                || s.starts_with("Checking for updates")
-                || s.starts_with("G3 Code ")
-                || s.starts_with("Update failed.")
         });
         if let Some(text) = top_notice {
             root = root.child(

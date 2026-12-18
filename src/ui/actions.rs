@@ -79,6 +79,7 @@ pub(super) enum Menu {
     ConfirmSelection(sidebar::selection::Operation),
     ConfirmPush,
     ConfirmQuit { restart: bool },
+    ConfirmInstallUpdate,
     ConfirmReload(Id),
     ConfirmScript(usize),
 }
@@ -107,6 +108,8 @@ pub(super) enum Act {
     Theme(&'static str),
     Appearance(&'static str),
     CheckUpdates,
+    UpdateAction,
+    InstallUpdate,
     MarkUnread(Id),
     ApplySelection(sidebar::selection::Operation),
     Rename(Id, bool),
@@ -495,6 +498,8 @@ impl Workspace {
             A::Panel(Panel::Linked) if !self.has_links() => {}
             A::Theme(name) => self.apply_theme(name),
             A::CheckUpdates => self.check_updates(cx),
+            A::UpdateAction => self.apply_app_update(window, cx),
+            A::InstallUpdate => self.install_app_update(window, cx),
             A::Appearance(mode) => {
                 self.apply_setting("scheme", mode, window, cx);
                 if !matches!(previous, Some(Menu::Palette | Menu::Appearance)) {

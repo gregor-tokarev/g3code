@@ -232,19 +232,31 @@ impl Workspace {
             cx,
         );
         let action = match &updates.state {
-            State::Available(_) if crate::updater::install_path().is_none() => "Open download",
-            State::Available(_) => "Download update",
-            State::Ready(_) => "Restart to install",
+            State::Available(_) | State::DownloadFailed { .. }
+                if crate::updater::install_path().is_none() =>
+            {
+                "Open download"
+            }
+            State::Available(_) | State::DownloadFailed { .. } => "Download",
+            State::Ready(_) | State::InstallFailed { .. } => "Install",
             State::Checking => "Checking…",
             State::Downloading { .. } => "Downloading…",
             State::Verifying(_) => "Verifying…",
-            _ => "Check for updates",
+            State::UpToDate => "Up to date",
+            State::Idle | State::Error(_) => "Check for updates",
         };
+        let disabled = matches!(
+            updates.state,
+            State::Checking | State::Downloading { .. } | State::Verifying(_)
+        ) || updates.show_check_icon(cx.reduce_motion());
+        let tooltip = updates.settings_tooltip();
         let button = self
             .settings_button("update-action", cx, |this, w, cx| {
                 this.apply_app_update(w, cx)
             })
             .tab_index(0)
+            .when(disabled, |s| s.opacity(0.55).cursor_default())
+            .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
             .child(action);
         let stores = row()
             .gap(px(8.))
