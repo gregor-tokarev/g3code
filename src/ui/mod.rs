@@ -402,6 +402,7 @@ struct ReviewRequest {
 struct Workspace {
     host_id: EntityId,
     device_theme: settings::DeviceTheme,
+    thread_defaults: settings::ThreadDefaults,
     host_theme: settings::HostTheme,
     catalog: locale::Catalog,
     backdrop: backdrop::Backdrop,
@@ -971,6 +972,7 @@ impl Workspace {
         let mut ws = Self {
             host_id: cx.entity_id(),
             device_theme,
+            thread_defaults: cx.global::<settings::ThreadDefaults>().clone(),
             host_theme: Default::default(),
             catalog: locale::Catalog::default(),
             github_prompt: github_prompt::Prompt::new(&client),
@@ -2331,6 +2333,7 @@ impl Workspace {
             {
                 let id = t.id;
                 self.select_with_history(id, false, None, initial_open, window, cx);
+                self.refresh_selected_draft(None, cx);
             } else {
                 self.welcome = !self.state.options.onboarded
                     && self.state.projects.is_empty()
@@ -2367,6 +2370,28 @@ impl Workspace {
         self.new_thread_with_initial(project, false, window, cx);
     }
 
+    fn clean_draft(&self, t: &api::Thread, cx: &App) -> bool {
+        let id = t.id;
+        t.unsent
+            && t.section == Section::Active
+            && !t.side_chat
+            && !t.running
+            && t.queue.is_empty()
+            && t.tasks.is_empty()
+            && t.goal.is_none()
+            && t.linked_pulls.is_empty()
+            && t.draft.is_empty()
+            && t.draft_files.is_empty()
+            && (self.selected == Some(id) || !t.has_checkout_selection())
+            && self.draft_preview(t).is_none()
+            && (self.selected != Some(id) || self.composer.read(cx).value().is_empty())
+            && !self.setting_up.contains_key(&id)
+            && !self.retire_drafts.contains_key(&id)
+            && !self.retiring_drafts.values().any(|thread| *thread == id)
+            && !self.rewinding.values().any(|thread| *thread == id)
+            && !self.submissions.values().any(|entry| entry.0 == id)
+    }
+
     pub(in crate::ui) fn reusable_draft(&self, project: Option<Id>, cx: &App) -> Option<Id> {
         let active = self.current().map(|t| t.id);
         let seed = self.selection_for_new_thread(project);
@@ -2379,31 +2404,18 @@ impl Workspace {
             let Some(t) = self.state.threads.iter().find(|t| t.id == id) else {
                 return false;
             };
-            t.unsent
-                && t.section == Section::Active
-                && !t.side_chat
-                && !t.running
-                && t.project == project
-                && t.queue.is_empty()
-                && t.tasks.is_empty()
-                && t.goal.is_none()
-                && t.linked_pulls.is_empty()
-                && t.draft.is_empty()
-                && t.draft_files.is_empty()
-                && (active == Some(id) || !t.has_checkout_selection())
-                && self.draft_preview(t).is_none()
-                && (active != Some(id) || self.composer.read(cx).value().is_empty())
-                && !self.setting_up.contains_key(&id)
-                && !self.retire_drafts.contains_key(&id)
-                && !self.retiring_drafts.values().any(|thread| *thread == id)
-                && !self.rewinding.values().any(|thread| *thread == id)
-                && !self.submissions.values().any(|entry| entry.0 == id)
+            t.project == project
+                && self.clean_draft(t, cx)
                 && (self.selected == Some(id)
                     || (self
                         .docs
                         .get(&id)
                         .is_none_or(|d| !d.dirty(cx) && !d.reviewing(cx))
-                        && t.selection.permission == seed.permission
+                        && self
+                            .model_history
+                            .draft_permission(id)
+                            .map_or(&t.selection.permission, |saved| &saved.permission)
+                            == &seed.permission
                         && t.selection.plan == seed.plan
                         && t.planned_worktree == self.default_draft_workspace(project)
                         && project.is_none_or(|project| {
@@ -2454,6 +2466,47 @@ impl Workspace {
         }
     }
 
+    fn refresh_selected_draft(&mut self, previous: Option<&Selection>, cx: &App) {
+        let Some(thread) = self.current().filter(|t| self.clean_draft(t, cx)) else {
+            return;
+        };
+        let (id, project) = (thread.id, thread.project);
+        let mut seed = self.selection_for_new_thread(project);
+        if let Some(previous) = previous {
+            if previous == &seed {
+                return;
+            }
+            // A model-only edit must never grant access to an existing draft.
+            if previous.permission == seed.permission {
+                seed.permission = self.selection.permission.clone();
+            }
+        }
+        self.refresh_empty_draft(id, project, seed);
+    }
+
+    // An empty composer may have been parked on this host before the
+    // desktop defaults changed. Keep deliberate edits to this draft.
+    fn refresh_empty_draft(&mut self, id: Id, project: Option<Id>, seed: Selection) {
+        if self.selection.permission != seed.permission
+            && !self
+                .model_history
+                .draft_permission(id)
+                .is_some_and(|saved| saved.explicit)
+        {
+            self.model_history
+                .remember_permission(id, &seed.permission, false);
+            self.selection.permission = seed.permission;
+        }
+        if !self.model_history.has_draft(id) && self.has_configured_model(project) {
+            self.selection = Selection {
+                permission: self.selection.permission.clone(),
+                plan: self.selection.plan,
+                ..seed
+            };
+            self.model_history.reseed(id, &self.selection, false);
+        }
+    }
+
     pub(in crate::ui) fn open_reusable_draft(
         &mut self,
         project: Option<Id>,
@@ -2480,14 +2533,7 @@ impl Workspace {
             }
             self.leave_workflows();
             self.inbox = None;
-            if !self.model_history.has_draft(id) && self.has_configured_model(project) {
-                self.selection = Selection {
-                    permission: self.selection.permission.clone(),
-                    plan: self.selection.plan,
-                    ..seed
-                };
-                self.model_history.reseed(id, &self.selection, false);
-            }
+            self.refresh_empty_draft(id, project, seed);
             self.request(Request::Terminals(id));
             self.workspace(WorkspaceAction::Status);
         }
@@ -2538,15 +2584,8 @@ impl Workspace {
                         .reseed(id, &seed, self.automatic_draft(project));
                     self.inherit_unavailable_model(id, &seed);
                 }
-            } else if !self.model_history.has_draft(id) && self.has_configured_model(project) {
-                // Requesting a new thread in the current project explicitly
-                // reuses its empty composer. Preserve permission and mode.
-                self.selection = Selection {
-                    permission: self.selection.permission.clone(),
-                    plan: self.selection.plan,
-                    ..seed
-                };
-                self.model_history.reseed(id, &self.selection, false);
+            } else {
+                self.refresh_empty_draft(id, project, seed);
             }
             self.select_with_history(
                 id,
@@ -2751,6 +2790,11 @@ impl Workspace {
             .side_choices
             .remove(&id)
             .unwrap_or_else(|| self.model_history.restore(id, t.selection));
+        if t.unsent
+            && let Some(saved) = self.model_history.draft_permission(id)
+        {
+            self.selection.permission = saved.permission.clone();
+        }
         self.selection.resolve_model(&self.state.providers);
         self.refresh_draft_model(false);
         let stored = self.drafts.get(&id).map_or(t.draft, |d| d.text.clone());

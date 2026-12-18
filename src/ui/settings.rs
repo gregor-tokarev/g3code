@@ -41,7 +41,7 @@ mod stage;
 mod thread_defaults;
 mod thread_details;
 mod tracked;
-pub(super) use thread_defaults::ModelMenu;
+pub(super) use thread_defaults::{ModelMenu, ThreadDefaults};
 mod typography;
 mod usage;
 mod usage_prices;
@@ -96,6 +96,7 @@ pub(super) struct SettingsState {
     settle_scroll: Option<Pixels>,
     thread_traits: Option<thread_defaults::TraitsMenu>,
     this_machine: bool,
+    previous_thread_default: Option<(Id, Selection)>,
     default_source: Option<&'static str>,
     worktree: Option<worktrees::Draft>,
     cleanup: worktrees::Cleanup,

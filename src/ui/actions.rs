@@ -1158,6 +1158,12 @@ impl Workspace {
                 self.side_choices.insert(id, selection);
             }
         } else if !self.choose_queued(&selection) {
+            if self.selection.permission != selection.permission
+                && let Some(id) = self.current().filter(|t| t.unsent).map(|t| t.id)
+            {
+                self.model_history
+                    .remember_permission(id, &selection.permission, true);
+            }
             self.remember_model(&selection);
             self.selection = selection;
         }

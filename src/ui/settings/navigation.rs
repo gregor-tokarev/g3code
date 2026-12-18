@@ -1948,6 +1948,11 @@ impl Workspace {
     }
 
     pub(super) fn dismiss_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, previous)) = self.preferences.previous_thread_default.take()
+            && self.selected == Some(id)
+        {
+            self.refresh_selected_draft(Some(&previous), cx);
+        }
         self.preferences.themes.leave_settings();
         self.preferences.pairing = Default::default();
         self.preferences.scope = None;
