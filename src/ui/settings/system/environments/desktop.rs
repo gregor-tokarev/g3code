@@ -53,8 +53,9 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn notify_foreground(cx: &mut App) {
-        let fg = cx.global::<Routes>().foreground.clone();
-        fg.update(cx, |_, cx| cx.notify());
+        if let Some(fg) = cx.try_global::<Routes>().map(|r| r.foreground.clone()) {
+            fg.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(in crate::ui) fn new(

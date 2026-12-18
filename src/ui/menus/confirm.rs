@@ -8,6 +8,7 @@ impl Menu {
                 | Self::ConfirmDelete(_)
                 | Self::ConfirmOrganize(..)
                 | Self::ConfirmSelection(_)
+                | Self::ConfirmInstallUpdate
         )
     }
 }
@@ -125,6 +126,14 @@ impl Workspace {
             Menu::ConfirmOrganize(id, _) => (
                 format!("Unpin thread \"{}\"?", thread_name(id)),
                 "This will move the thread out of your pinned section.",
+                false,
+            ),
+            Menu::ConfirmInstallUpdate => (
+                match cx.global::<Updates>().state.version() {
+                    Some(v) => format!("Install update {v} and restart G3 Code?"),
+                    None => "Install update and restart G3 Code?".into(),
+                },
+                "Any running tasks will be interrupted. Make sure you're ready before continuing.",
                 false,
             ),
             _ => unreachable!(),
