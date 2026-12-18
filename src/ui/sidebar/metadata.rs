@@ -17,6 +17,15 @@ impl ThreadHint {
         self.current.is_some() && self.delay.is_none() && !self.pressed
     }
 
+    pub(in crate::ui) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.current.hash(&mut h);
+        self.visible().hash(&mut h);
+        self.returned.hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn clear(&mut self) -> bool {
         let visible = self.visible();
         self.current = None;

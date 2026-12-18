@@ -46,8 +46,86 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  macos:
+  server-linux:
     needs: prepare
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            cmake clang pkg-config dpkg-dev libssl-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Build Linux server
+        run: |
+          cargo build --locked --profile dist -p g3-server --bin g3-server
+          max="$(readelf --version-info target/dist/g3-server | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          if dpkg --compare-versions "${max#GLIBC_}" gt 2.36; then
+            echo "g3-server requires $max. Build inside Debian Bookworm." >&2
+            exit 1
+          fi
+          target/dist/g3-server --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-server
+          if-no-files-found: error
+          path: target/dist/g3-server
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            cmake clang pkg-config dpkg-dev libfontconfig-dev libfreetype-dev \
+            libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
+            libvulkan1 libvulkan-dev libasound2-dev libclang-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Build Linux desktop
+        run: |
+          cargo build --locked --profile dist --bin g3code
+          max="$(readelf --version-info target/dist/g3code | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          if dpkg --compare-versions "${max#GLIBC_}" gt 2.36; then
+            echo "g3code requires $max. Build inside Debian Bookworm." >&2
+            exit 1
+          fi
+          target/dist/g3code --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop
+          if-no-files-found: error
+          path: target/dist/g3code
+
+  macos:
+    needs: [prepare, server-linux]
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -59,6 +137,14 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-server
+          path: linux-server
+      - name: Stage bundled Linux SSH server
+        run: |
+          mkdir -p extra-servers
+          install -m644 linux-server/g3-server extra-servers/g3-server-linux-x86_64
       - name: Import Developer ID Application certificate
         if: ${{ !inputs.dry_run }}
         env:
@@ -110,6 +196,11 @@ jobs:
         run: security delete-keychain "$RUNNER_TEMP/g3code.keychain-db" || true
       - uses: actions/upload-artifact@v4
         with:
+          name: macos-server
+          if-no-files-found: error
+          path: dist/G3 Code.app/Contents/MacOS/g3-server
+      - uses: actions/upload-artifact@v4
+        with:
           name: package-macos
           if-no-files-found: error
           path: |
@@ -119,10 +210,10 @@ jobs:
             dist/g3code-update-macos-arm64.json
 
   linux:
-    needs: prepare
+    needs: [prepare, server-linux, build-linux, macos]
     runs-on: ubuntu-latest
     container: debian:bookworm
-    timeout-minutes: 120
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -130,20 +221,37 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - name: Install build and packaging tools
+      - name: Install packaging tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
-            cmake clang pkg-config dpkg-dev rpm file patchelf libfontconfig-dev libfreetype-dev \
-            libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
-            libvulkan1 libvulkan-dev libasound2-dev libclang-dev librsvg2-bin desktop-file-utils
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          apt-get install -y --no-install-recommends ca-certificates curl git binutils \
+            dpkg-dev rpm file patchelf libfontconfig-dev libfreetype-dev libxcb1-dev \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev \
+            libvulkan1 libgtk-3-0 libasound2-dev librsvg2-bin desktop-file-utils
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
-      - run: ./scripts/package-linux.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-desktop
+          path: target/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-server
+          path: target/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-server
+          path: macos-server
+      - name: Stage bundled macOS SSH server
+        run: |
+          mkdir -p extra-servers
+          install -m644 macos-server/g3-server extra-servers/g3-server-macos-aarch64
+      - name: Package Linux artifacts
+        env:
+          SKIP_BUILD: "1"
+        run: ./scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: package-linux

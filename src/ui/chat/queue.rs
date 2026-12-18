@@ -89,16 +89,14 @@ enum QueueIntent {
 }
 
 impl Queue {
-    pub(in crate::ui) fn fingerprint(&self, thread: Id, cx: &App) -> u64 {
+    pub(in crate::ui) fn fingerprint(&self, thread: Id, window: &Window, cx: &App) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.landed.map(|(id, _)| id).hash(&mut h);
         if let Some(edit) = self.edits.get(&thread) {
             true.hash(&mut h);
             edit.original.id.hash(&mut h);
-            let value = edit.input.read(cx).value();
-            value.len().hash(&mut h);
-            value.as_bytes().last().hash(&mut h);
+            edit.input.read(cx).value().hash(&mut h);
             edit.selection.provider.hash(&mut h);
             edit.selection.model.hash(&mut h);
             edit.selection.effort.hash(&mut h);
@@ -134,13 +132,22 @@ impl Queue {
                 serial.hash(&mut ph);
                 item.turn.hash(&mut ph);
                 item.prompt.id.hash(&mut ph);
-                item.prompt.text.len().hash(&mut ph);
+                item.prompt.text.hash(&mut ph);
                 item.prompt.files.len().hash(&mut ph);
                 pending_xor ^= ph.finish();
             }
         }
         pending_count.hash(&mut h);
         pending_xor.hash(&mut h);
+        let mut focused_control_xor = 0u64;
+        for (key, handle) in self.controls.borrow().iter() {
+            if handle.is_focused(window) {
+                let mut fh = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut fh);
+                focused_control_xor ^= fh.finish();
+            }
+        }
+        focused_control_xor.hash(&mut h);
         h.finish()
     }
 

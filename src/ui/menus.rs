@@ -962,6 +962,7 @@ impl Workspace {
         if let Some(id) = self.selected {
             h.u8(1);
             h.u128(id.as_u128());
+            h.bool(self.questions.contains_key(&id));
         } else {
             h.u8(0);
         }
@@ -996,6 +997,9 @@ impl Workspace {
             "thread.settle",
             "thread.regenerateTitle",
             "thread.pin",
+            "view.zoomIn",
+            "view.zoomOut",
+            "view.resetZoom",
         ] {
             h.str(self.binding(cmd));
         }

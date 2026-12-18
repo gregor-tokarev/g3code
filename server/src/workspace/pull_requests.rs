@@ -212,5 +212,6 @@ pub(crate) fn checkout(
         }
         cwd.to_path_buf()
     };
+    super::invalidate_repo_cache(cwd);
     Ok((pull, path, branch))
 }

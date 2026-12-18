@@ -495,6 +495,18 @@ impl Workspace {
                 v.hash(h);
             }
         }
+        fn hash_text_sample(text: &str, h: &mut impl Hasher) {
+            let bytes = text.as_bytes();
+            bytes.len().hash(h);
+            if bytes.len() <= 96 {
+                bytes.hash(h);
+            } else {
+                bytes[..32].hash(h);
+                let mid = bytes.len() / 2;
+                bytes[mid.saturating_sub(16)..(mid + 16).min(bytes.len())].hash(h);
+                bytes[bytes.len() - 32..].hash(h);
+            }
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         thread.id.hash(&mut h);
         thread.running.hash(&mut h);
@@ -503,6 +515,10 @@ impl Workspace {
         thread.side_chat.hash(&mut h);
         std::mem::discriminant(&thread.section).hash(&mut h);
         thread.project.hash(&mut h);
+        thread.wake.hash(&mut h);
+        thread.settled_at.hash(&mut h);
+        thread.checkpoints.len().hash(&mut h);
+        thread.last_file_rewind.hash(&mut h);
         hash_selection(&thread.selection, &mut h);
         thread.queue.len().hash(&mut h);
         for item in &thread.queue {
@@ -514,20 +530,68 @@ impl Workspace {
             }
             hash_selection(&item.selection, &mut h);
         }
-        self.queue.fingerprint(thread.id, cx).hash(&mut h);
+        self.queue.fingerprint(thread.id, window, cx).hash(&mut h);
         thread.sessions.len().hash(&mut h);
         thread.goal.is_some().hash(&mut h);
-        thread.delegation.is_some().hash(&mut h);
+        if let Some(d) = thread.delegation.as_deref() {
+            true.hash(&mut h);
+            std::mem::discriminant(&d.status).hash(&mut h);
+            d.started_at.hash(&mut h);
+            d.completed_at.hash(&mut h);
+            d.result.as_deref().map(|r| (r.len(), r.as_bytes().last())).hash(&mut h);
+            d.remote
+                .as_ref()
+                .map(|r| (r.environment_id, r.name.as_str(), r.question.is_some()))
+                .hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        let mut any_child_running = false;
+        for child in &self.state.threads {
+            if child.parent == Some(thread.id) {
+                any_child_running |= child.running;
+                child.id.hash(&mut h);
+                child.revision.hash(&mut h);
+                child.running.hash(&mut h);
+                child.side_chat.hash(&mut h);
+                child.title.hash(&mut h);
+                if let Some(d) = child.delegation.as_deref() {
+                    true.hash(&mut h);
+                    std::mem::discriminant(&d.status).hash(&mut h);
+                    d.completed_at.hash(&mut h);
+                    d.result.as_deref().map(str::len).hash(&mut h);
+                    d.remote
+                .as_ref()
+                .map(|r| (r.environment_id, r.name.as_str(), r.question.is_some()))
+                .hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+                if let Some(q) = self.questions.get(&child.id) {
+                    true.hash(&mut h);
+                    q.id.hash(&mut h);
+                    q.prompt.len().hash(&mut h);
+                    q.choices.len().hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+            } else if thread.parent == Some(child.id) {
+                child.id.hash(&mut h);
+                child.title.hash(&mut h);
+            }
+        }
         self.messages.len().hash(&mut h);
         for m in &self.messages {
             m.id.hash(&mut h);
             std::mem::discriminant(&m.role).hash(&mut h);
-            m.text.len().hash(&mut h);
-            m.text.as_bytes().last().hash(&mut h);
+            hash_text_sample(&m.text, &mut h);
             m.files.len().hash(&mut h);
             m.timestamp.hash(&mut h);
             m.steered_turn.hash(&mut h);
             m.resumed_from.hash(&mut h);
+            m.interrupted_prompt.hash(&mut h);
+            m.approval_summary.as_deref().hash(&mut h);
+            m.html.is_some().hash(&mut h);
             m.agent_origin.hash(&mut h);
             if let Some(sel) = m.selection.as_ref() {
                 sel.provider.hash(&mut h);
@@ -544,26 +608,71 @@ impl Workspace {
         f32::from(vp.height).to_bits().hash(&mut h);
         (vp.width < px(640.)).hash(&mut h);
         Theme::global(cx).mode.is_dark().hash(&mut h);
-        if self.state.options.show_timestamps {
+        self.preferences.theme_draft_fingerprint().hash(&mut h);
+        if thread.running || any_child_running {
+            now().hash(&mut h);
+        } else if self.state.options.show_timestamps
+            || thread.wake.is_some()
+            || thread.settled_at.is_some()
+        {
             (now() / 60).hash(&mut h);
         }
         self.highlight.hash(&mut h);
         self.highlight_line.hash(&mut h);
         self.reply_highlight.as_ref().map(|hit| hit.0).hash(&mut h);
         self.citations.fingerprint().hash(&mut h);
+        Self::timeline_select_all(window, cx).hash(&mut h);
+        self.folded.len().hash(&mut h);
+        let mut folded_xor = 0u64;
+        for key in &self.folded {
+            let mut kh = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut kh);
+            folded_xor ^= kh.finish();
+        }
+        folded_xor.hash(&mut h);
         self.expanded.len().hash(&mut h);
+        let mut expanded_xor = 0u64;
+        for id in &self.expanded {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut eh);
+            expanded_xor ^= eh.finish();
+        }
+        expanded_xor.hash(&mut h);
         self.expanded_prompts.len().hash(&mut h);
+        let mut exp_prompts_xor = 0u64;
+        for id in &self.expanded_prompts {
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut eh);
+            exp_prompts_xor ^= eh.finish();
+        }
+        exp_prompts_xor.hash(&mut h);
         self.tall_prompts.len().hash(&mut h);
         self.copied_messages.len().hash(&mut h);
-        self.questions.contains_key(&thread.id).hash(&mut h);
+        if let Some(q) = self.questions.get(&thread.id) {
+            true.hash(&mut h);
+            q.id.hash(&mut h);
+            q.prompt.hash(&mut h);
+            q.choices.len().hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
         self.edit_menu.is_some().hash(&mut h);
         self.in_workflow_transcript().hash(&mut h);
+        self.workflow_thread_marker(thread.id).is_some().hash(&mut h);
+        if let Some(hint) = &self.hint {
+            true.hash(&mut h);
+            hint.trigger.hash(&mut h);
+            hint.visible().hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
         let term_below = self.console.is_some() && !self.terminal_in_panel();
         term_below.hash(&mut h);
         if term_below {
             f32::from(self.composer_bounds.get().size.height)
                 .to_bits()
                 .hash(&mut h);
+            self.terminal_height(window).to_bits().hash(&mut h);
         }
         self.state.options.light.hash(&mut h);
         self.state.options.font_size.hash(&mut h);
@@ -573,6 +682,13 @@ impl Workspace {
         for (k, v) in &self.state.options.preferences {
             k.hash(&mut h);
             v.hash(&mut h);
+        }
+        self.state.providers.len().hash(&mut h);
+        for p in &self.state.providers {
+            p.name.hash(&mut h);
+            p.installed.hash(&mut h);
+            p.ready.hash(&mut h);
+            p.health.checking.hash(&mut h);
         }
         self.setup_banner_provider().is_some().hash(&mut h);
         self.thread_failure(thread).is_some().hash(&mut h);

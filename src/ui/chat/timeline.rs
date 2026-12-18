@@ -484,6 +484,16 @@ fn cached_timestamp(timestamp: i64, is_24h: bool) -> (SharedString, SharedString
 }
 
 impl Workspace {
+    pub(super) fn timeline_select_all(window: &Window, cx: &App) -> bool {
+        let key = (window.window_handle().window_id(), false);
+        TIMELINE_CACHES.with(|caches| {
+            caches
+                .borrow()
+                .get(&key)
+                .is_some_and(|cache| cache.transcript.is_select_all(cx))
+        })
+    }
+
     pub(super) fn timeline_scroll_fingerprint(&self, window: &Window) -> u64 {
         use std::hash::{Hash, Hasher};
         let key = (window.window_handle().window_id(), false);

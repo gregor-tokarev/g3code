@@ -953,7 +953,8 @@ impl Workspace {
                 palette_heights.push(h);
             }
         }
-        let palette_layout = palette_window.then_some((max_list, palette_total_h));
+        let palette_layout =
+            (palette_window && !palette_has_wrapped).then_some((max_list, palette_total_h));
         let palette_overflow = palette_layout.map(|(max_h, total_h)| total_h > max_h + 1.0);
         let mut list = col()
             .id("menu-results")
@@ -1413,7 +1414,6 @@ impl Workspace {
                     .child(self.menu_footer(menu, sub, narrow, cx)),
             );
         }
-        let _ = palette_has_wrapped;
         result = result.child(self.menu_results_with_layout(
             list,
             matches!(

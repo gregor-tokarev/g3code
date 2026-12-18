@@ -26,6 +26,12 @@ pub(super) struct HoverHint {
     _delay: Task<()>,
 }
 
+impl HoverHint {
+    pub(super) fn visible(&self) -> bool {
+        self.visible
+    }
+}
+
 // When the breadcrumb gets tight, keep the project suffix beside the ellipsis.
 // GPUI measures the whole name before applying the affix, so short labels stay intact.
 fn project_overflow(name: &str) -> TextOverflow {
@@ -786,42 +792,77 @@ impl Workspace {
         f32::from(vp.width).to_bits().hash(&mut h);
         f32::from(vp.height).to_bits().hash(&mut h);
         window.is_window_active().hash(&mut h);
+        window.last_input_was_keyboard().hash(&mut h);
         self.maximized.hash(&mut h);
         Theme::global(cx).mode.is_dark().hash(&mut h);
-        (now() / 60).hash(&mut h);
+        self.preferences.theme_draft_fingerprint().hash(&mut h);
+        let live_tick = !self.setting_up.is_empty()
+            || self.state.threads.iter().any(|t| t.running)
+            || self.consoles.iter().any(|c| c.process.is_some());
+        if live_tick {
+            now().hash(&mut h);
+        } else {
+            (now() / 60).hash(&mut h);
+        }
         self.selected.hash(&mut h);
         self.back.is_empty().hash(&mut h);
         self.forward.is_empty().hash(&mut h);
         self.disconnected.hash(&mut h);
         self.welcome.hash(&mut h);
+        self.settings.is_some().hash(&mut h);
         self.inbox.is_some().hash(&mut h);
         self.workflows.is_some().hash(&mut h);
         self.sidebar_drawer.hash(&mut h);
         self.project_filter.hash(&mut h);
+        self.selected_labels.is_some().hash(&mut h);
         self.folded.len().hash(&mut h);
+        let mut folded_xor = 0u64;
         for key in &self.folded {
-            key.hash(&mut h);
+            let mut kh = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut kh);
+            folded_xor ^= kh.finish();
         }
+        folded_xor.hash(&mut h);
         self.settled_page.hash(&mut h);
         self.renaming.hash(&mut h);
-        self.thread_drag.is_some().hash(&mut h);
+        self.thread_drag.as_ref().map(|d| d.fingerprint()).hash(&mut h);
+        self.thread_undo.fingerprint().hash(&mut h);
         self.thread_selection.fingerprint().hash(&mut h);
         self.selected_draft_preview.hash(&mut h);
         self.thread_search.fingerprint(window).hash(&mut h);
         self.resources.shown().hash(&mut h);
         self.resources.popup_open().hash(&mut h);
         self.area_focus.keyboard_hint.hash(&mut h);
+        self.area_focus.dismissed_hint.hash(&mut h);
+        self.area_focus.rows.focus_fingerprint(window).hash(&mut h);
         self.desktop_menu.focused_hint.hash(&mut h);
+        if let Some(hint) = &self.hint {
+            true.hash(&mut h);
+            hint.trigger.hash(&mut h);
+            hint.visible.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        self.thread_hint.fingerprint().hash(&mut h);
+        self.custom_snooze
+            .origin
+            .as_ref()
+            .map(|o| o.fingerprint())
+            .hash(&mut h);
         match self.menu {
             Some(Menu::Thread(id)) => (1u8, Some(id)).hash(&mut h),
             Some(Menu::FilterProjects) => (2u8, None::<Id>).hash(&mut h),
             Some(Menu::AutoSettle(id)) => (3u8, Some(id)).hash(&mut h),
             Some(Menu::Projects) => (4u8, None::<Id>).hash(&mut h),
             Some(Menu::NewThread) => (5u8, None::<Id>).hash(&mut h),
+            Some(Menu::Snooze(id)) => (6u8, Some(id)).hash(&mut h),
             _ => 0u8.hash(&mut h),
         }
         self.state.options.light.hash(&mut h);
         self.state.options.font_size.hash(&mut h);
+        self.state.options.group_by_project.hash(&mut h);
+        self.state.options.hide_working.hash(&mut h);
+        self.state.scratch_workspace_root.hash(&mut h);
         self.state.options.preferences.len().hash(&mut h);
         for (k, v) in &self.state.options.preferences {
             k.hash(&mut h);
@@ -849,24 +890,85 @@ impl Workspace {
             t.title.hash(&mut h);
             t.updated.hash(&mut h);
             t.wake.hash(&mut h);
+            t.settled_at.hash(&mut h);
+            t.last_error.hash(&mut h);
             t.draft.len().hash(&mut h);
             t.draft_files.len().hash(&mut h);
             t.goal.is_some().hash(&mut h);
+            t.selection.provider.hash(&mut h);
+            t.labels.len().hash(&mut h);
+            for label in &t.labels {
+                label.hash(&mut h);
+            }
+            t.linked_pulls.len().hash(&mut h);
+            for pull in &t.linked_pulls {
+                pull.number.hash(&mut h);
+                pull.state.hash(&mut h);
+                pull.is_draft.hash(&mut h);
+                pull.checks.hash(&mut h);
+            }
         }
         self.opening.len().hash(&mut h);
         self.setting_up.len().hash(&mut h);
         self.questions.len().hash(&mut h);
+        let mut questions_xor = 0u64;
+        for (tid, q) in &self.questions {
+            let mut qh = std::collections::hash_map::DefaultHasher::new();
+            tid.hash(&mut qh);
+            q.id.hash(&mut qh);
+            questions_xor ^= qh.finish();
+        }
+        questions_xor.hash(&mut h);
         self.submissions.len().hash(&mut h);
         self.drafts.len().hash(&mut h);
+        self.attachments.len().hash(&mut h);
+        let mut attach_xor = 0u64;
+        for (tid, files) in &self.attachments {
+            let mut ah = std::collections::hash_map::DefaultHasher::new();
+            tid.hash(&mut ah);
+            files.len().hash(&mut ah);
+            attach_xor ^= ah.finish();
+        }
+        attach_xor.hash(&mut h);
+        self.checkout_branches.len().hash(&mut h);
+        let mut branch_xor = 0u64;
+        for (path, branch) in &self.checkout_branches {
+            let mut bh = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut bh);
+            branch.hash(&mut bh);
+            branch_xor ^= bh.finish();
+        }
+        branch_xor.hash(&mut h);
+        let other_hosts = self.other_hosts(cx);
+        other_hosts.len().hash(&mut h);
+        for (host_id, host) in other_hosts {
+            host_id.hash(&mut h);
+            host.disconnected.hash(&mut h);
+            host.state.threads.len().hash(&mut h);
+            for t in &host.state.threads {
+                t.id.hash(&mut h);
+                t.revision.hash(&mut h);
+                t.running.hash(&mut h);
+                std::mem::discriminant(&t.section).hash(&mut h);
+                t.title.hash(&mut h);
+            }
+        }
         self.consoles.len().hash(&mut h);
+        for c in &self.consoles {
+            c.id.hash(&mut h);
+            c.thread.hash(&mut h);
+            c.process.is_some().hash(&mut h);
+        }
         self.console.hash(&mut h);
         if self.state.threads.len() > 10 {
             ((unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32)
                 .hash(&mut h);
-            self.area_focus.rows.focused_handle(window).is_some().hash(&mut h);
         }
-        if self.current().is_some_and(|t| t.unsent) {
+        if let Some(current) = self.current()
+            && current.unsent
+        {
             self.composer_text_state.is_blank.hash(&mut h);
+            self.draft_preview(current).hash(&mut h);
         }
         h.finish()
     }

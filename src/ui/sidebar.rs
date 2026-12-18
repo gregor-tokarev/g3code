@@ -387,6 +387,17 @@ pub(super) struct SnoozeOrigin {
     left_control: bool,
 }
 
+impl SnoozeOrigin {
+    pub(in crate::ui) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.thread.hash(&mut h);
+        self.hovering.hash(&mut h);
+        self.left_control.hash(&mut h);
+        h.finish()
+    }
+}
+
 impl Workspace {
     pub(super) fn snooze_action_ring(&self) -> Vec<BoxShadow> {
         let mut ring = self.inset_focus_ring(1.);
@@ -2288,17 +2299,23 @@ impl Workspace {
                 0
             };
             let folders = self.state.options.group_by_project && section == Section::Active;
+            let is_default_layout = *layout == *DEFAULT_LAYOUT;
             let cull_active = section == Section::Active
                 && !folders
+                && (is_default_layout || layout.fixed)
                 && drag.is_none()
                 && threads.len() > 10
                 && self.renaming.is_none()
                 && self.area_focus.rows.focused_handle(window).is_none();
-            let est_card_h = if layout.fixed { 78.0 } else { 74.0 };
+            let est_card_h = if layout.fixed {
+                layout.draft_height()
+            } else {
+                74.0
+            };
             let sidebar_scroll_y = unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0);
             let sidebar_vp_h = (unscale_px(window.viewport_size().height) - 120.0).max(200.0);
-            let sidebar_win_top = (sidebar_scroll_y - 150.0).max(0.0);
-            let sidebar_win_bot = sidebar_scroll_y + sidebar_vp_h + 150.0;
+            let sidebar_win_top = (sidebar_scroll_y - 300.0).max(0.0);
+            let sidebar_win_bot = sidebar_scroll_y + sidebar_vp_h + 300.0;
             let mut active_cursor_y = (draft_count + pinned_count) as f32 * (est_card_h + 3.0);
             let mut last = None;
             for (index, card) in threads.into_iter().enumerate() {

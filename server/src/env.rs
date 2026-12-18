@@ -32,9 +32,20 @@ pub fn shell_path() -> OsString {
 /// worker threads), because this function mutates process environment variables
 /// via [`std::env::set_var`].
 pub unsafe fn hydrate_process_env() {
+    // SAFETY: delegated directly from caller's single-threaded startup invariant.
+    unsafe { hydrate_process_env_with_options(false) }
+}
+
+/// Like [`hydrate_process_env`], optionally forcing login-shell capture
+/// (for example on non-interactive `--ssh-stdio` server launches).
+///
+/// # Safety
+///
+/// Same single-threaded startup invariant as [`hydrate_process_env`].
+pub unsafe fn hydrate_process_env_with_options(force_shell: bool) {
     let original_path = std::env::var_os("PATH");
     #[cfg(unix)]
-    let shell_env = if is_minimal_path(original_path.as_deref()) {
+    let shell_env = if force_shell || should_capture_login_shell(original_path.as_deref()) {
         capture_login_shell_env()
     } else {
         None
@@ -108,13 +119,21 @@ pub unsafe fn hydrate_process_env() {
 }
 
 #[cfg(unix)]
-fn is_minimal_path(path: Option<&OsStr>) -> bool {
+fn should_capture_login_shell(path: Option<&OsStr>) -> bool {
+    use std::io::IsTerminal;
+    let non_tty_no_shell = !std::io::stdin().is_terminal() && std::env::var_os("SHLVL").is_none();
+    is_minimal_path(path, non_tty_no_shell)
+}
+
+#[cfg(unix)]
+fn is_minimal_path(path: Option<&OsStr>, non_tty: bool) -> bool {
     let Some(path) = path else {
         return true;
     };
     if path.is_empty() {
         return true;
     }
+    let home = dirs::home_dir();
     let mut non_empty = std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
         .peekable();
@@ -125,7 +144,7 @@ fn is_minimal_path(path: Option<&OsStr>) -> bool {
         let Some(s) = dir.to_str() else {
             return false;
         };
-        matches!(
+        if matches!(
             s,
             "/usr/bin"
                 | "/bin"
@@ -139,6 +158,25 @@ fn is_minimal_path(path: Option<&OsStr>) -> bool {
                 | "/usr/local/games"
                 | "/snap/bin"
         ) || s.starts_with("/var/run/com.apple.security.cryptexd/")
+        {
+            return true;
+        }
+        // Desktop sessions / non-interactive SSH frequently have Homebrew or
+        // ~/.local/bin injected by /etc/paths.d or ~/.profile while still
+        // missing interactive ~/.zshrc / ~/.bashrc toolchain paths and env vars.
+        if non_tty {
+            if matches!(s, "/opt/homebrew/bin" | "/opt/homebrew/sbin") {
+                return true;
+            }
+            if let Some(ref home) = home
+                && (dir == home.join(".local/bin")
+                    || dir == home.join("bin")
+                    || dir == home.join(".cargo/bin"))
+            {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -201,8 +239,11 @@ fn fallback_tool_dirs() -> Vec<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         for rel in [
             ".local/bin",
+            "bin",
             ".claude/local",
             ".codex/packages/standalone/current/bin",
+            ".opencode/bin",
+            ".antigravity/antigravity/bin",
             ".cargo/bin",
             ".bun/bin",
             ".volta/bin",
@@ -218,7 +259,7 @@ fn fallback_tool_dirs() -> Vec<PathBuf> {
         ] {
             dirs.push(home.join(rel));
         }
-        if let Some(nvm_bin) = latest_nvm_bin(&home.join(".nvm/versions/node")) {
+        for nvm_bin in nvm_bins(&home.join(".nvm")) {
             dirs.push(nvm_bin);
         }
     }
@@ -226,6 +267,11 @@ fn fallback_tool_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+        dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"));
     }
     #[cfg(unix)]
     {
@@ -236,16 +282,23 @@ fn fallback_tool_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         dirs.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
+        dirs.push(PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        ));
         if let Some(home) = dirs::home_dir() {
             dirs.push(home.join("Applications/Codex.app/Contents/Resources"));
+            dirs.push(home.join("Applications/Antigravity.app/Contents/Resources/app/bin"));
         }
     }
     dirs
 }
 
-fn latest_nvm_bin(versions_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(versions_dir).ok()?;
-    let mut best: Option<([u32; 3], PathBuf)> = None;
+fn nvm_bins(nvm_dir: &Path) -> Vec<PathBuf> {
+    let versions_dir = nvm_dir.join("versions/node");
+    let Ok(entries) = std::fs::read_dir(&versions_dir) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<([u32; 3], String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -265,15 +318,29 @@ fn latest_nvm_bin(versions_dir: &Path) -> Option<PathBuf> {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
         let bin = entry.path().join("bin");
-        if bin.is_dir()
-            && best
-                .as_ref()
-                .is_none_or(|(ver, _)| [major, minor, patch] > *ver)
-        {
-            best = Some(([major, minor, patch], bin));
+        if bin.is_dir() {
+            versions.push(([major, minor, patch], stripped.to_owned(), bin));
         }
     }
-    best.map(|(_, bin)| bin)
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut ordered = Vec::with_capacity(versions.len());
+    // Prefer ~/.nvm/alias/default if it resolves to an installed version prefix.
+    if let Ok(raw) = std::fs::read_to_string(nvm_dir.join("alias/default")) {
+        let target = raw.trim().trim_start_matches('v');
+        if !target.is_empty()
+            && let Some((_, _, bin)) = versions.iter().find(|(_, ver, _)| {
+                ver == target || ver.starts_with(&format!("{target}."))
+            })
+        {
+            ordered.push(bin.clone());
+        }
+    }
+    for (_, _, bin) in versions {
+        if !ordered.contains(&bin) {
+            ordered.push(bin);
+        }
+    }
+    ordered
 }
 
 #[cfg(unix)]
@@ -356,7 +423,7 @@ fn run_shell_capture(
 ) -> Option<Vec<(OsString, OsString)>> {
     use std::{
         io::{Read, Seek, SeekFrom},
-        os::unix::ffi::OsStrExt,
+        os::unix::{ffi::OsStrExt, process::CommandExt},
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
@@ -365,8 +432,8 @@ fn run_shell_capture(
     // single-threaded (no reader threads) and never deadlock on pipe buffers.
     let mut output = tempfile::tempfile().ok()?;
     let stdout = output.try_clone().ok()?;
-    let mut child = Command::new(shell)
-        .args(flags)
+    let mut cmd = Command::new(shell);
+    cmd.args(flags)
         .arg(script)
         .env_remove("G3_TOKEN")
         .env_remove("G3_READ_TOKEN")
@@ -375,9 +442,17 @@ fn run_shell_capture(
         .env("ZSH_TMUX_AUTOSTART", "false")
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    // SAFETY: `setsid(2)` is async-signal-safe, detaches from any inherited
+    // controlling terminal so `zsh -i` never stops on SIGTTIN/SIGTTOU, and
+    // puts the shell in its own process group (pgid == pid) for timeout cleanup.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = nix::unistd::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -387,6 +462,14 @@ fn run_shell_capture(
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {
+                // Kill the entire shell process group so slow rc helpers do not orphan.
+                if let Ok(pgid) = i32::try_from(child.id()) {
+                    use nix::{
+                        sys::signal::{Signal, killpg},
+                        unistd::Pid,
+                    };
+                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break;

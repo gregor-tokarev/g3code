@@ -133,26 +133,32 @@ impl Checkout {
             8 * 1024 * 1024,
         )
         .await?;
+        let mut check_eol = matches!(
+            autocrlf?.trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1"
+        );
         let mut fields = std::str::from_utf8(&attrs).ok()?.split_terminator('\0');
         while let Some(path) = fields.next() {
             let attr = fields.next()?;
             let value = fields.next()?;
-            if matches!(
-                attr,
-                "filter" | "ident" | "working-tree-encoding" | "eol" | "crlf"
-            ) && value != "unset"
-            {
+            if matches!(attr, "filter" | "ident" | "working-tree-encoding") && value != "unset" {
                 self.dirty.insert(path.into());
+            } else if matches!(attr, "eol" | "crlf") && value != "unset" {
+                check_eol = true;
             }
         }
-        if matches!(
-            autocrlf?.trim().to_ascii_lowercase().as_str(),
-            "true" | "yes" | "on" | "1"
-        ) {
+        if check_eol {
+            // Only snapshot files whose on-disk line endings actually diverge
+            // from the Git blob (e.g. CRLF on disk vs LF in index), avoiding
+            // reading every clean file in repos with `* text=auto eol=lf`.
             let endings = git(root, &["ls-files", "--eol", "-z", "--", "."]).await?;
             for item in endings.split_terminator('\0') {
                 let (info, path) = item.split_once('\t')?;
-                if info.contains("w/crlf") || info.contains("w/mixed") {
+                let diverges = (info.contains("i/lf")
+                    && (info.contains("w/crlf") || info.contains("w/mixed")))
+                    || (info.contains("i/crlf")
+                        && (info.contains("w/lf") || info.contains("w/mixed")));
+                if diverges {
                     self.dirty.insert(path.into());
                 }
             }

@@ -131,6 +131,7 @@ impl Engine {
                     (self.events.clone(), self.output.clone()),
                 )
                 .with_context(|| format!("Could not start action ‘{}’", script.name))?;
+            self.loop_wake.notify_one();
             return Ok(Some(Running {
                 terminal,
                 name: script.name,

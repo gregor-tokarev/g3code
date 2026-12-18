@@ -71,7 +71,31 @@ async fn prepare(target: &Endpoint) -> Result<String> {
         }
     };
     if !runtime.is_file() {
-        return Ok(r#"if command -v g3-server >/dev/null; then exec g3-server --ssh-stdio; else exec "/Applications/G3 Code.app/Contents/MacOS/g3-server" --ssh-stdio; fi"#.into());
+        let mac_app = if os == "macos" {
+            r#"
+if [ -x "/Applications/G3 Code.app/Contents/MacOS/g3-server" ]; then
+    exec "/Applications/G3 Code.app/Contents/MacOS/g3-server" --ssh-stdio
+fi"#
+        } else {
+            ""
+        };
+        let fallback = format!(
+            r#"if command -v g3-server >/dev/null 2>&1; then
+    exec g3-server --ssh-stdio
+fi
+for cand in "$HOME/.local/bin/g3-server" "$HOME/.cargo/bin/g3-server" /opt/homebrew/bin/g3-server /usr/local/bin/g3-server /usr/bin/g3-server; do
+    if [ -x "$cand" ]; then
+        exec "$cand" --ssh-stdio
+    fi
+done
+latest=$(ls -1t "$HOME/.g3code/runtime"/server-* 2>/dev/null | head -n 1 || true)
+if [ -n "$latest" ] && [ -x "$latest" ]; then
+    exec "$latest" --ssh-stdio
+fi{mac_app}
+printf 'Could not find g3-server for {os}/{arch} on this remote host.\n' >&2
+exit 127"#
+        );
+        return Ok(format!("exec sh -c {}", shlex::try_quote(&fallback)?));
     }
     let bytes = tokio::fs::read(runtime).await?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -119,12 +143,9 @@ mv -f "$tmp" {path}"#
         "Could not install the server over SSH. {}",
         String::from_utf8_lossy(&result.stderr).trim()
     );
-    // SSH non-interactive shells often omit Homebrew and user-installed
-    // providers. Use the desktop launcher's search path on the remote host.
-    let start = format!(
-        r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-exec {path} --ssh-stdio"#
-    );
+    // Let g3-server's own startup env hydration capture the remote login shell
+    // PATH and provider variables rather than mutating PATH prematurely here.
+    let start = format!(r#"exec {path} --ssh-stdio"#);
     Ok(format!("exec sh -c {}", shlex::try_quote(&start)?))
 }
 

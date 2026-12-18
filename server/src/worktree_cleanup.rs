@@ -275,6 +275,10 @@ impl Record {
         let result = self
             .check(&policy)
             .and_then(|()| workspace::run(&self.repo, "git", &["worktree", "remove", "--", dest]));
+        if result.is_ok() {
+            workspace::evict_worktree_watcher(path);
+            workspace::invalidate_repo_cache(&self.repo);
+        }
         let mut e = inner.lock().unwrap();
         e.busy.remove(&self.owner);
         e.removing_worktrees.remove(path);
@@ -399,6 +403,10 @@ pub(super) fn handle(inner: &Arc<Mutex<Engine>>, req: Request) -> Result<Event> 
     let result = record
         .check("Any local files")
         .and_then(|()| workspace::run(&record.repo, "git", &["worktree", "remove", "--", dest]));
+    if result.is_ok() {
+        workspace::evict_worktree_watcher(path);
+        workspace::invalidate_repo_cache(&record.repo);
+    }
     let mut e = inner.lock().unwrap();
     e.removing_worktrees.remove(path);
     result?;

@@ -46,5 +46,12 @@ if [[ "$SIGN_IDENTITY" != - ]]; then
     spctl --assess --type open --context context:primary-signature --verbose "$dmg"
 fi
 hdiutil verify "$dmg"
-COPYFILE_DISABLE=1 tar -czf "$DIST_DIR/g3code-$VERSION-macos-arm64.tar.gz" -C "$app/Contents/MacOS" g3code g3-server
+mkdir -p "$tmp/tar"
+cp -p "$app/Contents/MacOS/g3code" "$app/Contents/MacOS/g3-server" "$tmp/tar/"
+for extra in "$app/Contents/Resources"/g3-server-*; do
+    if [[ -f "$extra" ]]; then
+        cp -p "$extra" "$tmp/tar/"
+    fi
+done
+(cd "$tmp/tar" && COPYFILE_DISABLE=1 tar -czf "$DIST_DIR/g3code-$VERSION-macos-arm64.tar.gz" -- *)
 scripts/write-update-manifest.sh "$zip" "$DIST_DIR/g3code-update-macos-arm64.json"

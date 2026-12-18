@@ -26,6 +26,16 @@ pub(in crate::ui) struct ThreadUndo {
 }
 
 impl ThreadUndo {
+    pub(in crate::ui) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.latest.hash(&mut h);
+        self.claimed.hash(&mut h);
+        self.pending.len().hash(&mut h);
+        self.latest_group().hash(&mut h);
+        h.finish()
+    }
+
     pub(in crate::ui) fn active(&self) -> bool {
         !self.recent.is_empty()
     }

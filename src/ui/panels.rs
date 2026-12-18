@@ -867,6 +867,7 @@ impl Workspace {
                     editor,
                     syntax,
                     syntax_task: std::cell::RefCell::new(None),
+                    syntax_rev: std::cell::Cell::new(0),
                     hash,
                     saved: text,
                     saving: None,

@@ -28,15 +28,19 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
         return g3_server::run_pty_holder();
     }
+    let args = Args::parse();
+    #[cfg(unix)]
+    let force_shell = args.ssh_stdio;
+    #[cfg(not(unix))]
+    let force_shell = false;
     // SAFETY: still on the sole startup thread before #[tokio::main] starts
     // the async runtime or spawns any worker threads.
-    unsafe { g3_server::hydrate_process_env() };
-    run()
+    unsafe { g3_server::hydrate_process_env_with_options(force_shell) };
+    run(args)
 }
 
 #[tokio::main(worker_threads = 2)]
-async fn run() -> Result<()> {
-    let args = Args::parse();
+async fn run(args: Args) -> Result<()> {
     let root = args.base_dir.unwrap_or(data_dir()?);
     #[cfg(unix)]
     if args.ssh_stdio {

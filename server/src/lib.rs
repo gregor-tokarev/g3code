@@ -4,7 +4,7 @@ pub mod browser;
 mod checkpoints;
 mod delegation;
 mod env;
-pub use env::{hydrate_process_env, shell_path};
+pub use env::{hydrate_process_env, hydrate_process_env_with_options, shell_path};
 pub mod gateway;
 mod generators;
 mod handoff;
@@ -152,8 +152,8 @@ impl Server {
             .ok()
             .or_else(short_hostname)
             .unwrap_or_else(|| "Local".into());
-        let (events, _) = broadcast::channel(128);
-        let (output, _) = broadcast::channel(128);
+        let (events, _) = broadcast::channel(1024);
+        let (output, _) = broadcast::channel(256);
         let (updates, mut signals) = mpsc::channel(256);
         let loop_wake = Arc::new(tokio::sync::Notify::new());
         let resources = resources::Sampler::new(root.clone());
@@ -235,37 +235,52 @@ impl Server {
                             let mut engine = inner.lock().unwrap();
                             engine.terminals.reap(t, id);
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(inner) = weak.upgrade() else { break; };
+                            let mut engine = inner.lock().unwrap();
+                            engine.terminals.reap_closed();
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                         _ => {}
                     },
                     _ = loop_wake.notified() => {}
                     _ = tokio::time::sleep_until(sleep_until) => {
                         let Some(inner) = weak.upgrade() else { break; };
-                        let mut engine = inner.lock().unwrap();
-                        let now_instant = tokio::time::Instant::now();
-                        if next_activity.is_some_and(|at| now_instant >= at) {
-                            next_activity = None;
-                            engine.terminals.update_activity();
-                        }
-                        if engine.scheduling
-                            && engine.next_wake.is_some_and(|deadline| deadline <= now())
-                        {
-                            engine.wake_snoozed();
-                        }
-                        if now_instant >= next_maintenance {
-                            next_maintenance = now_instant + std::time::Duration::from_secs(15);
-                            if engine.scheduling {
-                                if let Err(err) = engine.check_recovery() {
-                                    engine.emit(Event::Error(err.to_string()));
-                                }
-                                if let Err(err) = engine.settle_inactive() {
-                                    engine.emit(Event::Error(err.to_string()));
-                                }
-                                if let Err(err) = engine.run_due() {
-                                    engine.emit(Event::Error(err.to_string()));
-                                }
-                                engine.compact_idle();
+                        let activity_targets = {
+                            let mut engine = inner.lock().unwrap();
+                            let now_instant = tokio::time::Instant::now();
+                            let targets = if next_activity.is_some_and(|at| now_instant >= at) {
+                                next_activity = None;
+                                Some(engine.terminals.activity_handles())
+                            } else {
+                                None
+                            };
+                            if engine.scheduling
+                                && engine.next_wake.is_some_and(|deadline| deadline <= now())
+                            {
+                                engine.wake_snoozed();
                             }
+                            if now_instant >= next_maintenance {
+                                next_maintenance = now_instant + std::time::Duration::from_secs(15);
+                                if engine.scheduling {
+                                    if let Err(err) = engine.check_recovery() {
+                                        engine.emit(Event::Error(err.to_string()));
+                                    }
+                                    if let Err(err) = engine.settle_inactive() {
+                                        engine.emit(Event::Error(err.to_string()));
+                                    }
+                                    if let Err(err) = engine.run_due() {
+                                        engine.emit(Event::Error(err.to_string()));
+                                    }
+                                    engine.compact_idle();
+                                }
+                            }
+                            targets
+                        };
+                        if let Some(targets) = activity_targets {
+                            tokio::task::spawn_blocking(move || {
+                                terminal::Terminals::query_activity_handles(targets);
+                            });
                         }
                     }
                 }
@@ -275,6 +290,22 @@ impl Server {
         auto_pull::watch(Arc::downgrade(&inner));
         worktree_cleanup::watch(Arc::downgrade(&inner), resources.clone());
         workflows::watch(Arc::downgrade(&inner));
+        // Mark installed Claude/Codex providers as checking synchronously so
+        // early client snapshots show "Checking…" instead of flashing
+        // "Not authenticated" during the 250ms startup deferral window.
+        let startup_generations: HashMap<String, Id> = {
+            let mut e = inner.lock().unwrap();
+            let mut gens = HashMap::new();
+            for entry in &mut e.state.providers {
+                if matches!(entry.driver_name(), "Claude" | "Codex") && entry.installed {
+                    let generation = Id::new_v4();
+                    entry.health.checking = true;
+                    entry.health.generation = generation;
+                    gens.insert(entry.name.clone(), generation);
+                }
+            }
+            gens
+        };
         let deferred = Arc::downgrade(&inner);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -282,7 +313,7 @@ impl Server {
                 return;
             };
             repositories::start(&inner, probes);
-            Self::probe_sign_in(&inner, false);
+            Self::probe_sign_in_startup(&inner, startup_generations);
         });
         Ok(Self {
             resources,
@@ -290,6 +321,75 @@ impl Server {
             events,
             output,
         })
+    }
+
+    fn probe_sign_in_startup(inner: &Arc<Mutex<Engine>>, expected_generations: HashMap<String, Id>) {
+        quota::refresh(inner);
+        let installed = {
+            let mut e = inner.lock().unwrap();
+            let mut installed = Vec::new();
+            let mut changed = false;
+            let Engine { state, db, .. } = &mut *e;
+            for entry in &mut state.providers {
+                if matches!(entry.driver_name(), "Claude" | "Codex")
+                    && let Ok(runtime) = provider::Runtime::load(db, entry)
+                {
+                    // Skip providers whose health probe was already superseded
+                    // by an explicit refresh or config change during the first 250ms.
+                    if let Some(&expected) = expected_generations.get(&entry.name) {
+                        if entry.health.generation != expected {
+                            continue;
+                        }
+                    } else if entry.health.checking || entry.health.checked_at != 0 {
+                        continue;
+                    }
+                    let prev_installed = entry.installed;
+                    let prev_checking = entry.health.checking;
+                    let prev_checked = entry.health.checked_at;
+                    entry.installed = which::which(&runtime.executable).is_ok();
+                    if !entry.installed {
+                        entry.ready = false;
+                        entry.health = Default::default();
+                        entry.health.checked_at = now();
+                        if prev_installed || prev_checking || prev_checked == 0 {
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    if !prev_installed || !prev_checking {
+                        changed = true;
+                    }
+                    entry.health.checking = true;
+                    if entry.health.generation.is_nil() {
+                        entry.health.generation = Id::new_v4();
+                    }
+                    installed.push((entry.clone(), runtime));
+                }
+            }
+            if changed {
+                e.emit(Event::Snapshot(e.state.clone()));
+            }
+            installed
+        };
+        for (mut p, runtime) in installed {
+            let engine = Arc::downgrade(inner);
+            tokio::spawn(async move {
+                provider::check_provider(&mut p, false, runtime).await;
+                if let Some(inner) = engine.upgrade() {
+                    let mut e = inner.lock().unwrap();
+                    if let Some(entry) = e
+                        .state
+                        .providers
+                        .iter_mut()
+                        .find(|v| v.name == p.name && v.installed)
+                        && entry.health.generation == p.health.generation
+                    {
+                        *entry = p;
+                        e.emit(Event::Snapshot(e.state.clone()));
+                    }
+                }
+            });
+        }
     }
 
     fn probe_sign_in(inner: &Arc<Mutex<Engine>>, refresh: bool) {
@@ -310,18 +410,19 @@ impl Server {
                     && let Ok(runtime) = provider::Runtime::load(db, entry)
                 {
                     let prev_installed = entry.installed;
+                    let prev_checking = entry.health.checking;
                     let prev_checked = entry.health.checked_at;
                     entry.installed = which::which(&runtime.executable).is_ok();
                     if !entry.installed {
                         entry.ready = false;
                         entry.health = Default::default();
                         entry.health.checked_at = now();
-                        if prev_installed || prev_checked == 0 {
+                        if prev_installed || prev_checking || prev_checked == 0 {
                             changed = true;
                         }
                         continue;
                     }
-                    if !prev_installed {
+                    if !prev_installed || !prev_checking {
                         changed = true;
                     }
                     entry.health.checking = true;
@@ -3034,6 +3135,7 @@ impl Engine {
         }
         let failure = notice.as_ref().map(|m| m.text.clone());
         let queued = !t.queue.is_empty();
+        workspace::invalidate_repo_cache(&t.cwd);
         self.save(t, notice)?;
         self.emit(Event::TurnEnded(run_id, failure));
         if completed_task && let Err(err) = self.deliver_delegation(id) {

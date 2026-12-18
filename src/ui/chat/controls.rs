@@ -16,6 +16,7 @@ struct ComposerTextareaProps {
     editing_quote: Option<std::ops::Range<usize>>,
     hovered_skill: Option<usize>,
     size: f32,
+    scale: f32,
 }
 
 impl ComposerTextareaProps {
@@ -27,6 +28,7 @@ impl ComposerTextareaProps {
             && self.editing_quote == other.editing_quote
             && self.hovered_skill == other.hovered_skill
             && self.size.to_bits() == other.size.to_bits()
+            && self.scale.to_bits() == other.scale.to_bits()
     }
 }
 
@@ -71,7 +73,8 @@ impl Render for ComposerTextareaView {
                     .iter()
                     .any(|t| t.token().id().as_ref() == "md:fence");
             let height_tier = if value.lines().nth(8).is_some()
-                || (!empty && state.content_height_f64() > f64::from(size * 1.625 * 8.))
+                || (!empty
+                    && state.content_height_f64() > f64::from(size * 1.625 * 8. * scale::current()))
             {
                 2
             } else if value.lines().nth(2).is_some() {
@@ -643,6 +646,7 @@ impl Workspace {
             editing_quote,
             hovered_skill,
             size,
+            scale: scale::current(),
         };
         let mut pending_props = Some(textarea_props);
         let slot = window.use_keyed_state("composer-textarea-slot", cx, |_, cx| {
@@ -668,7 +672,10 @@ impl Workspace {
                 }
             };
             if let Some(token) = token {
-                token.update(cx, |rev, _| *rev = rev.wrapping_add(1));
+                token.update(cx, |rev, cx| {
+                    *rev = rev.wrapping_add(1);
+                    cx.notify();
+                });
             }
         }
         let textarea_view = slot.read(cx).view.clone();

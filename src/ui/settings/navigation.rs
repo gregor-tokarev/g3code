@@ -1726,7 +1726,8 @@ impl Workspace {
                 .child(icon("x").text_color(self.dim())),
             );
         let padding = (panel_width - split - content_width) / 2.;
-        let general_folded = page == "General" && self.general_sections_deferred(panel_height - 48.);
+        let general_folded =
+            page == "General" && self.general_sections_deferred(panel_height - 48., window);
         let content = col()
             .id(format!("settings-content-{page}"))
             .h_full()

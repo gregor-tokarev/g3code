@@ -109,6 +109,23 @@ impl ThemeState {
     pub(super) fn modal(&self) -> bool {
         self.import.is_some() || self.remove.is_some()
     }
+    pub(in crate::ui) fn draft_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(draft) = &self.draft {
+            true.hash(&mut h);
+            draft.mode.hash(&mut h);
+            draft.inspecting.hash(&mut h);
+            draft.selected.hash(&mut h);
+            for (k, v) in &draft.palettes[draft.mode] {
+                k.hash(&mut h);
+                v.hash(&mut h);
+            }
+        } else {
+            false.hash(&mut h);
+        }
+        h.finish()
+    }
 }
 
 impl Workspace {

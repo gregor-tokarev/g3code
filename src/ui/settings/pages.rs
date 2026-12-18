@@ -38,7 +38,7 @@ impl Workspace {
             "Providers" => self.provider_preferences(window, cx),
             "Tools" => self.gateway_preferences(cx),
             "Open source licenses" => self.licenses_preferences(window, cx),
-            "General" => self.general(viewport_height, cx),
+            "General" => self.general(viewport_height, window, cx),
             "Chat" => self.chat_preferences(cx),
             "Diffs & pull requests" => self.diff_preferences(cx),
             "Scheduled tasks" => self.scheduled_preferences(cx),

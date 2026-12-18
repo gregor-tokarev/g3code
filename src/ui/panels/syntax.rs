@@ -29,14 +29,27 @@ pub(super) fn needs_async_highlight(path: &Path, text: &str) -> bool {
 
 impl Document {
     pub(super) fn refresh_syntax(&self, cx: &mut App) {
+        let rev = self.syntax_rev.get().wrapping_add(1);
+        self.syntax_rev.set(rev);
         let text = self.editor.read(cx).value().to_string();
         if needs_async_highlight(&self.path, &text) {
             let path = self.path.clone();
             let colors = Theme::global(cx).highlight_theme.clone();
             let syntax = self.syntax.clone();
             let editor = self.editor.downgrade();
-            let expected_len = text.len();
+            let expected_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut h);
+                h.finish()
+            };
+            let debounce = rev > 1;
             let task = cx.spawn(async move |cx| {
+                if debounce {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(80))
+                        .await;
+                }
                 let marks = cx
                     .background_executor()
                     .spawn(async move {
@@ -52,9 +65,12 @@ impl Document {
                     })
                     .await;
                 let _ = cx.update(|cx| {
-                    let unchanged = editor
-                        .upgrade()
-                        .is_some_and(|e| e.read(cx).value().len() == expected_len);
+                    let unchanged = editor.upgrade().is_some_and(|e| {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        e.read(cx).value().as_ref().hash(&mut h);
+                        h.finish() == expected_hash
+                    });
                     if unchanged {
                         syntax.set(marks, cx);
                     }

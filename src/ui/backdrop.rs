@@ -235,6 +235,11 @@ impl Backdrop {
         for task in &mut self.blur_tasks {
             *task = None;
         }
+        self.clear_idle_cache(window);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_idle_cache(&mut self, window: &mut Window) {
         if let Some(old) = self.cached.take()
             && Arc::strong_count(&old.image) == 1
         {
@@ -470,10 +475,28 @@ impl Workspace {
         self.bg().r.to_bits().hash(&mut h);
         self.bg().g.to_bits().hash(&mut h);
         self.bg().b.to_bits().hash(&mut h);
+        let fg = self.base_fg();
+        fg.r.to_bits().hash(&mut h);
+        fg.g.to_bits().hash(&mut h);
+        fg.b.to_bits().hash(&mut h);
+        let accent = self.settings_accent();
+        accent.r.to_bits().hash(&mut h);
+        accent.g.to_bits().hash(&mut h);
+        accent.b.to_bits().hash(&mut h);
+        self.state.options.font_size.hash(&mut h);
         self.sidebar.hash(&mut h);
         self.sidebar_width.to_bits().hash(&mut h);
         self.sidebar_drawer.hash(&mut h);
         self.selected.hash(&mut h);
+        self.finding_thread().hash(&mut h);
+        self.thread_search.fingerprint(window).hash(&mut h);
+        self.project_filter.hash(&mut h);
+        self.folded.len().hash(&mut h);
+        self.expanded.len().hash(&mut h);
+        self.questions.len().hash(&mut h);
+        self.attachments.len().hash(&mut h);
+        self.toast.is_some().hash(&mut h);
+        self.current().map(|t| t.queue.len()).hash(&mut h);
         self.messages.len().hash(&mut h);
         if let Some(last) = self.messages.last() {
             last.id.hash(&mut h);
@@ -674,7 +697,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|c| Some(c.key) != base_key)
             {
-                self.backdrop.invalidate_cache(window);
+                self.backdrop.clear_idle_cache(window);
             }
             for (index, open) in [main, nested, confirm].into_iter().enumerate() {
                 if !open {
@@ -685,7 +708,11 @@ impl Workspace {
                     } else if index == 0 && self.backdrop.launcher_background.image.is_some() {
                         self.backdrop.launcher_background.image.take()
                     } else if index == 0 && self.backdrop.picker.open && !keep_completions {
-                        self.backdrop.picker.image.clone()
+                        self.backdrop
+                            .picker
+                            .image
+                            .clone()
+                            .or_else(|| base_key.and_then(|key| self.backdrop.cached_image(key, 1.)))
                     } else if index == 0
                         && let Some(key) = base_key
                     {

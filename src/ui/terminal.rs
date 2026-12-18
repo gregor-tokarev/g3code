@@ -27,6 +27,12 @@ pub(super) struct TerminalState {
     side: Option<Id>,
 }
 
+impl TerminalState {
+    pub(super) fn popup_open(&self) -> bool {
+        self.popup.is_some()
+    }
+}
+
 // Row numbers include scrollback, so typing and scrolling preserve the
 // selected range even when its first or last row leaves the viewport.
 #[derive(Clone, Copy)]
