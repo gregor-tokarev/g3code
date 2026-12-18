@@ -381,7 +381,7 @@ struct GitDirs {
 fn locate_git_dirs(cwd: &Path) -> Option<GitDirs> {
     for dir in cwd.ancestors() {
         let dot_git = dir.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        let Ok(meta) = fs::metadata(&dot_git) else {
             continue;
         };
         if meta.is_dir() && dot_git.join("HEAD").is_file() {
@@ -556,10 +556,71 @@ static NEXT_WATCHER_ID: AtomicU64 = AtomicU64::new(1);
 
 static WORKTREE_WATCHERS: LazyLock<Mutex<HashMap<PathBuf, WatchedWorktree>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static WATCHER_FAILURES: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn worktree_revision(worktree_root: &Path) -> Option<(u64, u64)> {
+fn worktree_revision(worktree_root: &Path, common_dir: &Path) -> Option<(u64, u64)> {
     use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
     let canonical = worktree_root.canonicalize().ok()?;
+    {
+        let mut guard = WORKTREE_WATCHERS.lock().ok()?;
+        if let Some(entry) = guard.get_mut(&canonical) {
+            entry.last_used = Instant::now();
+            return Some((entry.id, entry.rev.load(Ordering::Acquire)));
+        }
+    }
+    if let Ok(failures) = WATCHER_FAILURES.lock()
+        && let Some(failed_at) = failures.get(&canonical)
+        && failed_at.elapsed() < Duration::from_secs(60)
+    {
+        return None;
+    }
+    let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
+    let rev = Arc::new(AtomicU64::new(1));
+    let cb_rev = rev.clone();
+    let Ok(mut watcher) = RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| match res {
+            Ok(event) => {
+                if !matches!(event.kind, EventKind::Access(_)) {
+                    cb_rev.fetch_add(1, Ordering::Release);
+                }
+            }
+            Err(_) => {
+                cb_rev.fetch_add(1, Ordering::Release);
+            }
+        },
+        Config::default(),
+    ) else {
+        if let Ok(mut failures) = WATCHER_FAILURES.lock() {
+            failures.insert(canonical, Instant::now());
+        }
+        return None;
+    };
+    // Perform recursive watch registration outside the global mutex so slow or
+    // failing directory walks never stall unrelated repositories.
+    if watcher
+        .watch(&canonical, RecursiveMode::Recursive)
+        .is_err()
+    {
+        if let Ok(mut failures) = WATCHER_FAILURES.lock() {
+            failures.insert(canonical, Instant::now());
+        }
+        return None;
+    }
+    // Also watch common_dir/refs and common_dir/worktrees so linked worktrees,
+    // slash-named branches, non-origin remotes, and sibling switches invalidate.
+    let canonical_common = common_dir
+        .canonicalize()
+        .unwrap_or_else(|_| common_dir.to_path_buf());
+    for sub in ["refs", "worktrees"] {
+        let p = canonical_common.join(sub);
+        if p.is_dir() && !p.starts_with(&canonical) {
+            let _ = watcher.watch(&p, RecursiveMode::Recursive);
+        }
+    }
+    if let Ok(mut failures) = WATCHER_FAILURES.lock() {
+        failures.remove(&canonical);
+    }
     let mut guard = WORKTREE_WATCHERS.lock().ok()?;
     if let Some(entry) = guard.get_mut(&canonical) {
         entry.last_used = Instant::now();
@@ -573,24 +634,6 @@ fn worktree_revision(worktree_root: &Path) -> Option<(u64, u64)> {
     {
         guard.remove(&oldest);
     }
-    let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
-    let rev = Arc::new(AtomicU64::new(1));
-    let cb_rev = rev.clone();
-    let mut watcher = RecommendedWatcher::new(
-        move |res: notify::Result<notify::Event>| match res {
-            Ok(event) => {
-                if !matches!(event.kind, EventKind::Access(_)) {
-                    cb_rev.fetch_add(1, Ordering::Release);
-                }
-            }
-            Err(_) => {
-                cb_rev.fetch_add(1, Ordering::Release);
-            }
-        },
-        Config::default(),
-    )
-    .ok()?;
-    watcher.watch(&canonical, RecursiveMode::Recursive).ok()?;
     let initial = rev.load(Ordering::Acquire);
     guard.insert(
         canonical,
@@ -602,6 +645,18 @@ fn worktree_revision(worktree_root: &Path) -> Option<(u64, u64)> {
         },
     );
     Some((id, initial))
+}
+
+pub(super) fn evict_worktree_watcher(path: &Path) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut guard) = WORKTREE_WATCHERS.lock() {
+        guard.remove(&canonical);
+        guard.remove(path);
+    }
+    if let Ok(mut failures) = WATCHER_FAILURES.lock() {
+        failures.remove(&canonical);
+        failures.remove(path);
+    }
 }
 
 fn bump_worktree_revision(worktree_root: &Path) {
@@ -636,11 +691,8 @@ fn cache_lookup(
         return None;
     }
     let dirs = locate_git_dirs(cwd)?;
-    let worktree_rev = if key.depends_on_worktree() {
-        Some(worktree_revision(&dirs.worktree_root)?)
-    } else {
-        None
-    };
+    let _ = key.depends_on_worktree();
+    let worktree_rev = Some(worktree_revision(&dirs.worktree_root, &dirs.common_dir)?);
     let stamp = repo_stamp(cwd, &dirs)?;
     let hit = {
         let guard = REPO_CACHE.lock().ok()?;
@@ -673,7 +725,7 @@ fn cache_store(
     result: R,
 ) {
     if let Some(expected_rev) = worktree_rev
-        && worktree_revision(&dirs.worktree_root) != Some(expected_rev)
+        && worktree_revision(&dirs.worktree_root, &dirs.common_dir) != Some(expected_rev)
     {
         return;
     }
@@ -785,9 +837,6 @@ fn rev_list_count(root: &Path, base: &str) -> Option<u64> {
 
 fn status(root: &Path) -> Result<GitStatus> {
     let git_dirs = locate_git_dirs(root);
-    if git_dirs.is_none() && std::env::var_os("GIT_DIR").is_none() {
-        bail!("Not a Git repository");
-    }
     let raw = run(
         root,
         "git",
@@ -908,9 +957,20 @@ fn status(root: &Path) -> Result<GitStatus> {
         ""
     } else if has_ab
         || (unborn
-            && git_dirs
+            && (git_dirs
                 .as_ref()
-                .is_some_and(|d| d.common_dir.join("refs/remotes").join(raw_upstream).is_file()))
+                .is_some_and(|d| d.common_dir.join("refs/remotes").join(raw_upstream).is_file())
+                || run(
+                    root,
+                    "git",
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/remotes/{raw_upstream}"),
+                    ],
+                )
+                .is_ok()))
     {
         raw_upstream
     } else {

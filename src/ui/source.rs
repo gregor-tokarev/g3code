@@ -159,16 +159,16 @@ fn detect_token(token: &str) -> Option<Lang> {
     let lower = lower_ascii(token.trim(), &mut buf)?;
     match lower {
         "rs" | "rust" => Some(Lang::Rust),
-        "ts" | "tsx" | "mts" | "cts" | "typescript" => Some(Lang::TypeScript),
-        "js" | "jsx" | "mjs" | "cjs" | "javascript" => Some(Lang::JavaScript),
+        "ts" | "tsx" | "mts" | "cts" | "typescript" | "typescriptreact" => Some(Lang::TypeScript),
+        "js" | "jsx" | "mjs" | "cjs" | "javascript" | "javascriptreact" => Some(Lang::JavaScript),
         "py" | "pyi" | "pyw" | "python" | "python3" => Some(Lang::Python),
         "go" | "golang" => Some(Lang::Go),
         "c" | "h" => Some(Lang::C),
         "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "c++" | "m" | "mm" | "objc"
-        | "objective-c" => Some(Lang::Cpp),
+        | "objective-c" | "objective-c++" | "objcpp" => Some(Lang::Cpp),
         "java" => Some(Lang::Java),
         "kt" | "kts" | "kotlin" => Some(Lang::Kotlin),
-        "cs" | "csharp" | "c#" => Some(Lang::CSharp),
+        "cs" | "csharp" | "c#" | "c_sharp" | "c-sharp" => Some(Lang::CSharp),
         "swift" => Some(Lang::Swift),
         "sh" | "bash" | "zsh" | "fish" | "shell" | "shellscript" | "ksh" => Some(Lang::Shell),
         "ps1" | "psm1" | "psd1" | "powershell" | "pwsh" => Some(Lang::PowerShell),
@@ -186,7 +186,7 @@ fn detect_token(token: &str) -> Option<Lang> {
         "ex" | "exs" | "elixir" => Some(Lang::Elixir),
         "php" | "phtml" => Some(Lang::Php),
         "lua" => Some(Lang::Lua),
-        "dockerfile" | "containerfile" => Some(Lang::Dockerfile),
+        "dockerfile" | "containerfile" | "docker" => Some(Lang::Dockerfile),
         "makefile" | "make" | "mk" => Some(Lang::Makefile),
         "diff" | "patch" => Some(Lang::Diff),
         "zig" => Some(Lang::Zig),
@@ -205,7 +205,7 @@ fn detect_token(token: &str) -> Option<Lang> {
         }
         "erl" | "hrl" | "erlang" => Some(Lang::Erlang),
         "ml" | "mli" | "ocaml" | "re" | "rei" | "reason" => Some(Lang::OCaml),
-        "fs" | "fsi" | "fsx" | "fsharp" | "f#" => Some(Lang::FSharp),
+        "fs" | "fsi" | "fsx" | "fsharp" | "f#" | "f_sharp" | "f-sharp" => Some(Lang::FSharp),
         "nix" => Some(Lang::Nix),
         "r" | "rmd" => Some(Lang::R),
         "sol" | "solidity" => Some(Lang::Solidity),
@@ -1751,7 +1751,13 @@ fn lex_toml(text: &str, out: &mut Emitter<'_>) {
             i += 1;
             continue;
         }
-        if b == b'#' {
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'\n' | b'\r' | b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'`'
+                ))
+        {
             let end = find_line_end(bytes, i);
             out.push(i, end, S_COMMENT);
             i = end;
@@ -1873,7 +1879,13 @@ fn lex_shell(text: &str, powershell: bool, out: &mut Emitter<'_>) {
             i += 1;
             continue;
         }
-        if b == b'#' {
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'\n' | b'\r' | b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'`'
+                ))
+        {
             let end = find_line_end(bytes, i);
             out.push(i, end, S_COMMENT);
             i = end;
@@ -2080,6 +2092,7 @@ fn lex_markup(text: &str, out: &mut Emitter<'_>) {
         {
             let tag_open = i;
             i += 1;
+            let closing = bytes[i] == b'/';
             let special = matches!(bytes[i], b'!' | b'?');
             if matches!(bytes[i], b'/' | b'!' | b'?') {
                 i += 1;
@@ -2091,11 +2104,11 @@ fn lex_markup(text: &str, out: &mut Emitter<'_>) {
             {
                 i += 1;
             }
+            let tag_name = &text[name_start..i];
             if i > name_start {
-                let name = &text[name_start..i];
                 let scope = if special {
                     S_KEYWORD
-                } else if is_pascal_case(name) {
+                } else if is_pascal_case(tag_name) {
                     S_TYPE
                 } else {
                     S_KEYWORD
@@ -2103,6 +2116,7 @@ fn lex_markup(text: &str, out: &mut Emitter<'_>) {
                 out.push(name_start, i, scope);
             }
             // Attributes until `>` or `/>` or `?>`.
+            let mut self_closing = false;
             while i < len {
                 let b = bytes[i];
                 if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -2112,6 +2126,7 @@ fn lex_markup(text: &str, out: &mut Emitter<'_>) {
                     i += 1;
                     break;
                 } else if matches!(b, b'/' | b'?') && i + 1 < len && bytes[i + 1] == b'>' {
+                    self_closing = true;
                     out.push(i, i + 2, S_PUNCTUATION);
                     i += 2;
                     break;
@@ -2130,6 +2145,31 @@ fn lex_markup(text: &str, out: &mut Emitter<'_>) {
                     }
                     out.push(attr_start, i, S_VARIABLE);
                 } else {
+                    i += next_char_len(text, i);
+                }
+            }
+            // Skip raw-text contents of `<script>` / `<style>` until their
+            // matching close tag so `<` inside JS/TS generics or comparisons
+            // never corrupts HTML tag scanning.
+            if !closing
+                && !special
+                && !self_closing
+                && (tag_name.eq_ignore_ascii_case("script")
+                    || tag_name.eq_ignore_ascii_case("style"))
+            {
+                let close_len = 2 + tag_name.len();
+                while i + close_len <= len {
+                    if bytes[i] == b'<'
+                        && bytes[i + 1] == b'/'
+                        && text[i + 2..i + close_len].eq_ignore_ascii_case(tag_name)
+                        && (i + close_len == len
+                            || matches!(
+                                bytes[i + close_len],
+                                b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'
+                            ))
+                    {
+                        break;
+                    }
                     i += next_char_len(text, i);
                 }
             }

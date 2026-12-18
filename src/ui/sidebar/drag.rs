@@ -25,6 +25,28 @@ pub(in crate::ui) struct ThreadDrag {
 }
 
 impl ThreadDrag {
+    pub(in crate::ui) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.id.hash(&mut h);
+        std::mem::discriminant(&self.from).hash(&mut h);
+        self.dragging.hash(&mut h);
+        self.cancelled.hash(&mut h);
+        self.context.hash(&mut h);
+        self.target.map(|s| std::mem::discriminant(&s)).hash(&mut h);
+        self.before.hash(&mut h);
+        if let Some(sweep) = &self.sweep {
+            true.hash(&mut h);
+            sweep.len().hash(&mut h);
+            for id in sweep {
+                id.hash(&mut h);
+            }
+        } else {
+            false.hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub(super) fn verb(&self) -> Option<(&'static str, &'static str)> {
         match self.target? {
             next if next == self.from => None,

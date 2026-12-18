@@ -163,7 +163,15 @@ fn scan(cwd: &Path, data_dir: &Path) -> Option<Files> {
     let entries = ignore::WalkBuilder::new(cwd)
         .standard_filters(false)
         .follow_links(false)
-        .filter_entry(move |e| e.file_name() != ".git" && e.path() != skip)
+        .filter_entry(move |e| {
+            let name = e.file_name();
+            e.path() != skip
+                && name != ".git"
+                && !matches!(
+                    name.to_str(),
+                    Some("node_modules" | "target" | ".venv" | "__pycache__" | ".next")
+                )
+        })
         .build();
     let mut paths = Vec::new();
     for (i, entry) in entries.enumerate() {

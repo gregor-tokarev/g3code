@@ -106,11 +106,31 @@ impl Terminals {
         }
     }
 
-    pub fn update_activity(&self) {
+    #[cfg(unix)]
+    pub fn activity_handles(&self) -> Vec<std::os::unix::net::UnixStream> {
+        self.shells
+            .values()
+            .filter_map(|shell| shell.socket.try_clone().ok())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub fn query_activity_handles(sockets: Vec<std::os::unix::net::UnixStream>) {
+        for socket in sockets {
+            holder::query_activity_socket(&socket);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn activity_handles(&self) -> Vec<()> {
         for shell in self.shells.values() {
             shell.query_activity();
         }
+        Vec::new()
     }
+
+    #[cfg(not(unix))]
+    pub fn query_activity_handles(_: Vec<()>) {}
     pub fn active(&self, thread: Id) -> Vec<(Id, String)> {
         self.shells
             .iter()
@@ -164,6 +184,9 @@ impl Terminals {
         {
             self.shells.remove(&(thread, id));
         }
+    }
+    pub fn reap_closed(&mut self) {
+        self.shells.retain(|_, s| !s.state.lock().unwrap().closed);
     }
     pub fn close(&mut self, thread: Id, id: Id) {
         if let Some(shell) = self.shells.remove(&(thread, id)) {

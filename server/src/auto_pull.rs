@@ -390,6 +390,9 @@ fn refresh(
         e.busy.insert(project.id, root.clone());
     }
     let result = fast_forward(root, &current, &target);
+    if result.is_ok() {
+        workspace::invalidate_repo_cache(root);
+    }
     let defaults = result.is_ok().then(|| workspace::project_defaults(root));
     let mut e = inner.lock().unwrap();
     e.busy.remove(&project.id);

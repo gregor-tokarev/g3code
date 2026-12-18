@@ -264,6 +264,11 @@ impl Terminals {
     }
 }
 
+pub(super) fn query_activity_socket(socket: &UnixStream) {
+    let _ = socket.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = send(socket, Frame::QueryActivity, &[]);
+}
+
 impl Shell {
     fn attach(
         socket: UnixStream,
@@ -343,9 +348,6 @@ impl Shell {
         Ok(shell)
     }
 
-    pub(super) fn query_activity(&self) {
-        let _ = send(&self.socket, Frame::QueryActivity, &[]);
-    }
     pub(super) fn write(&self, bytes: Vec<u8>) -> Result<()> {
         send(&self.socket, Frame::Write, &bytes)
     }

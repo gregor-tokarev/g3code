@@ -1472,6 +1472,7 @@ impl Workspace {
             || self.thread_undo.claimed
             || self.recall != 0
             || self.resources.popup_open()
+            || self.terminal_state.popup_open()
             || self.github_prompt.visible()
             || self.preferences.dialog_visible()
             || self.settings_action_open()

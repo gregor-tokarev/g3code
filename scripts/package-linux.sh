@@ -7,7 +7,9 @@ PROFILE="${PROFILE:-dist}"
 bin="${CARGO_TARGET_DIR:-target}/$PROFILE"
 id=dev.g3code.Desktop
 test "$(uname -m)" = x86_64
-cargo build --locked --profile "$PROFILE" --workspace --bins
+if [[ "${SKIP_BUILD:-0}" != 1 ]]; then
+    cargo build --locked --profile "$PROFILE" --workspace --bins
+fi
 mkdir -p "$DIST_DIR"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -28,6 +30,15 @@ install -Dm644 "packaging/linux/$id.desktop" "$root/$desktop"
 desktop-file-validate "$root/$desktop"
 install -Dm644 "packaging/linux/$id.metainfo.xml" "$root/$meta"
 install -Dm644 LICENSE "$root/usr/share/licenses/g3code/LICENSE"
+mkdir -p "$root/usr/lib/g3code"
+EXTRA_SERVERS_DIR="${EXTRA_SERVERS_DIR:-$PWD/extra-servers}"
+if [[ -d "$EXTRA_SERVERS_DIR" ]]; then
+    for extra in "$EXTRA_SERVERS_DIR"/g3-server-*; do
+        if [[ -f "$extra" ]]; then
+            install -Dm644 "$extra" "$root/usr/lib/g3code/$(basename "$extra")"
+        fi
+    done
+fi
 mkdir -p "$(dirname "$root/$icon")"
 rsvg-convert -w 512 -h 512 assets/icon.svg -o "$root/$icon"
 
@@ -59,6 +70,11 @@ scripts/write-update-manifest.sh "$image" "$DIST_DIR/g3code-update-appimage.json
 tarball="$DIST_DIR/g3code-$VERSION-x86_64-linux.tar.gz"
 mkdir "$tmp/g3code-$VERSION"
 cp "$root/usr/bin/"* "$root/$desktop" "$root/$icon" "$root/$meta" LICENSE "$tmp/g3code-$VERSION/"
+for extra in "$root/usr/lib/g3code"/g3-server-*; do
+    if [[ -f "$extra" ]]; then
+        cp "$extra" "$tmp/g3code-$VERSION/"
+    fi
+done
 tar -czf "$tarball" --owner=0 --group=0 -C "$tmp" "g3code-$VERSION"
 scripts/write-update-manifest.sh "$tarball" "$DIST_DIR/g3code-update-linux-x86_64.json"
 

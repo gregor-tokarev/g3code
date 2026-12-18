@@ -305,6 +305,17 @@ mod platform {
     pub fn sample(previous: &HostResources, prev_cpu: &mut Option<CpuSnapshot>) -> HostResources {
         let group = cgroup();
         let quota = cpu_quota(group.as_deref());
+        // If no recent snapshot exists (first open, after idle, or after sleep),
+        // take a brief live delta so CPU% does not average across multi-hour idle gaps.
+        if prev_cpu
+            .as_ref()
+            .is_none_or(|p| p.at.elapsed() > Duration::from_secs(15))
+        {
+            *prev_cpu = snapshot();
+            if prev_cpu.is_some() {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
         let now_usage = cgroup_usage_usec(group.as_deref(), quota);
         let now_cpu = cpu();
         let now_at = Instant::now();
@@ -484,14 +495,27 @@ mod platform {
         })
     }
     pub struct CpuSnapshot {
+        at: Instant,
         ticks: [u32; 4],
     }
 
     pub fn snapshot() -> Option<CpuSnapshot> {
-        ticks().map(|ticks| CpuSnapshot { ticks })
+        ticks().map(|ticks| CpuSnapshot {
+            at: Instant::now(),
+            ticks,
+        })
     }
 
     pub fn sample(previous: &HostResources, prev_cpu: &mut Option<CpuSnapshot>) -> HostResources {
+        if prev_cpu
+            .as_ref()
+            .is_none_or(|p| p.at.elapsed() > Duration::from_secs(15))
+        {
+            *prev_cpu = snapshot();
+            if prev_cpu.is_some() {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
         let current = ticks();
         let before = prev_cpu.as_ref().map(|s| s.ticks);
         let used = before.zip(current).and_then(|(start, end)| {
@@ -500,7 +524,10 @@ mod platform {
             (total > 0).then(|| 1. - elapsed(libc::CPU_STATE_IDLE as usize) as f64 / total as f64)
         });
         if let Some(now_ticks) = current {
-            *prev_cpu = Some(CpuSnapshot { ticks: now_ticks });
+            *prev_cpu = Some(CpuSnapshot {
+                at: Instant::now(),
+                ticks: now_ticks,
+            });
         }
         let cpu_count = sysctl(c"hw.logicalcpu").unwrap_or(1).max(1) as usize;
         let mut avg = 0.;

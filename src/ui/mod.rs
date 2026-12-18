@@ -216,6 +216,8 @@ pub(in crate::ui) struct ComposerTextSummary {
     pub has_newline: bool,
     pub has_inline_refs: bool,
     pub code_only: bool,
+    pub rich_tokens: usize,
+    pub content_height_px: i32,
     pub height_tier: u8,
     pub slash_text: Option<SharedString>,
 }
@@ -229,6 +231,8 @@ impl Default for ComposerTextSummary {
             has_newline: false,
             has_inline_refs: false,
             code_only: false,
+            rich_tokens: 0,
+            content_height_px: 0,
             height_tier: 0,
             slash_text: None,
         }
@@ -247,8 +251,12 @@ impl ComposerTextSummary {
             && value.contains("[[")
             && (api::side_links(&value).next().is_some() || api::reviews(&value).next().is_some());
         let code_only = !is_empty && composer::rich::solo(state).is_some();
+        let rich_tokens = state.tokens().len();
+        let content_height = state.content_height_f64();
+        let content_height_px = content_height.round() as i32;
+        let max_height = f64::from(prompt_size * 1.625 * 8. * scale::current());
         let height_tier = if value.lines().nth(8).is_some()
-            || (!is_empty && state.content_height_f64() > f64::from(prompt_size * 1.625 * 8.))
+            || (!is_empty && content_height > max_height)
         {
             2
         } else if value.lines().nth(2).is_some() {
@@ -264,6 +272,8 @@ impl ComposerTextSummary {
             has_newline,
             has_inline_refs,
             code_only,
+            rich_tokens,
+            content_height_px,
             height_tier,
             slash_text,
         }
@@ -354,6 +364,7 @@ struct Document {
     editor: Entity<EditorState>,
     syntax: kit::component::input::TextDecorationCollection,
     syntax_task: std::cell::RefCell<Option<Task<()>>>,
+    syntax_rev: std::cell::Cell<u64>,
     hash: String,
     saved: String,
     saving: Option<(u64, String)>,
@@ -755,6 +766,7 @@ impl Workspace {
                         && this.review_preview.is_none()
                         && this.model_preview.is_none()
                         && this.skill_preview.is_none()
+                        && !value.contains(['@', '#', '/'])
                         && !composer::trigger::has_symbol(&value)
                         && !(this.sidebar
                             && this.selected_draft_preview.is_none()
@@ -772,6 +784,7 @@ impl Workspace {
                         || this.model_preview.is_some()
                         || this.skill_preview.is_some();
                     if (next.height_tier != this.composer_text_state.height_tier
+                        || next.content_height_px != this.composer_text_state.content_height_px
                         || next.has_newline != this.composer_text_state.has_newline
                         || next.code_only != this.composer_text_state.code_only)
                         && this.near_bottom()

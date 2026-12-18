@@ -27,6 +27,7 @@ update-desktop-database -q /usr/share/applications || :
 %files
 /usr/bin/g3code
 /usr/bin/g3-server
+/usr/lib/g3code
 /usr/share/applications/%{app_id}.desktop
 /usr/share/icons/hicolor/512x512/apps/%{app_id}.png
 /usr/share/metainfo/%{app_id}.metainfo.xml

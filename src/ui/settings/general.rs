@@ -185,8 +185,9 @@ impl Workspace {
         )
     }
 
-    pub(super) fn general_sections_deferred(&self, viewport_height: f32) -> bool {
+    pub(super) fn general_sections_deferred(&self, viewport_height: f32, window: &Window) -> bool {
         viewport_height < 760.
+            && !window.last_input_was_keyboard()
             && self.preferences.scroll.offset().y > px(-20.)
             && self.preferences.target.is_none()
             && self.preferences.selected_labels.is_none()
@@ -199,7 +200,12 @@ impl Workspace {
             && !self.preferences.stacked
     }
 
-    pub(super) fn general(&self, viewport_height: f32, cx: &Context<Self>) -> Vec<Div> {
+    pub(super) fn general(
+        &self,
+        viewport_height: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<Div> {
         let opt = &self.state.options;
         let notifications = self.preference(
             "notifications",
@@ -219,7 +225,7 @@ impl Workspace {
             .localized("{1} of {2} on")
             .replace("{1}", &active.to_string())
             .replace("{2}", &nav.len().to_string());
-        let deferred = self.general_sections_deferred(viewport_height);
+        let deferred = self.general_sections_deferred(viewport_height, window);
         let mut sections = vec![
             self.preference_section("Notifications",vec![
                 self.settings_row("Thread notifications", "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while G3 Code is open.",

@@ -845,7 +845,20 @@ impl Workspace {
             .is_some_and(|d| d.join("diff-hide-tests").is_file())
             && !matches!(self.diff_source, Some(WorkspaceAction::Review { .. }));
         state.filter = Default::default();
-        state.state = parse_files(text).map(|mut files| {
+        state.state = parse_files(text).map(|files| {
+            let mut files: Vec<_> = files
+                .into_iter()
+                .map(|file| {
+                    if file.language().as_str() == "text"
+                        && let Some(lang) =
+                            source::lang_token_for_path(Path::new(file.path().as_str()))
+                    {
+                        file.with_language(lang)
+                    } else {
+                        file
+                    }
+                })
+                .collect();
             state.tabs = tabs::Tabs::project(text, &mut files);
             state.filter = filter::FileFilter::new(&files);
             state.prepare_gutter(text, &files);
@@ -860,19 +873,6 @@ impl Workspace {
                 state.widths = gutter::Widths::new(&files, &state.pairs);
                 state.context = Some(context);
             }
-            let files: Vec<_> = files
-                .into_iter()
-                .map(|file| {
-                    if file.language().as_str() == "text"
-                        && let Some(lang) =
-                            source::lang_token_for_path(Path::new(file.path().as_str()))
-                    {
-                        file.with_language(lang)
-                    } else {
-                        file
-                    }
-                })
-                .collect();
             let highlighter = syntax::diff_highlighter(cx);
             state.syntax_theme = Theme::global(cx).highlight_theme.name.clone();
             let diff = cx.new(|cx| {

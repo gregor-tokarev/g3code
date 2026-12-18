@@ -137,6 +137,25 @@ impl SidebarRows {
             .find(|h| h.is_focused(window))
     }
 
+    pub(in crate::ui) fn focus_fingerprint(&self, window: &Window) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some((row, _)) = self.handles.iter().find(|(_, handle)| handle.is_focused(window)) {
+            1u8.hash(&mut h);
+            row.hash(&mut h);
+        } else if let Some((key, _)) = self
+            .controls
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+        {
+            2u8.hash(&mut h);
+            key.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub(super) fn row_top(&self, id: Id, scroll: &ScrollHandle) -> Option<Pixels> {
         let (_, child) = self.order.iter().find(|(row, _)| *row == Row::Thread(id))?;
         Some(scroll.bounds_for_item(*child)?.top() + scroll.offset().y)

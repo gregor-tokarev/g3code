@@ -13,6 +13,16 @@ for exe in g3code g3-server; do
     lipo "$bin/$exe" -verify_arch arm64
     install -m755 "$bin/$exe" "$app/Contents/MacOS/$exe"
 done
+EXTRA_SERVERS_DIR="${EXTRA_SERVERS_DIR:-$PWD/extra-servers}"
+if [[ -d "$EXTRA_SERVERS_DIR" ]]; then
+    for extra in "$EXTRA_SERVERS_DIR"/g3-server-*; do
+        if [[ -f "$extra" ]]; then
+            # Keep cross-platform SSH server payloads non-executable in Resources
+            # so codesign and Apple notarization seal them as data resources.
+            install -m644 "$extra" "$app/Contents/Resources/$(basename "$extra")"
+        fi
+    done
+fi
 packaging/macos/make-icns.sh "$app/Contents/Resources/AppIcon.icns"
 sed -e "s/__VERSION__/${VERSION%%[-+]*}/g" -e "s/__BUILD_VERSION__/${BUILD_VERSION:-${VERSION%%[-+]*}}/g" \
     packaging/macos/Info.plist > "$app/Contents/Info.plist"

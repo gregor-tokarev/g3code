@@ -184,6 +184,10 @@ struct SettingsTarget {
 }
 
 impl SettingsState {
+    pub(super) fn theme_draft_fingerprint(&self) -> u64 {
+        self.themes.draft_fingerprint()
+    }
+
     fn targets(&self, label: &str) -> bool {
         self.target.as_ref().is_some_and(|t| t.label == label)
     }
