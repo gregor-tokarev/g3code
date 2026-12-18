@@ -1929,6 +1929,9 @@ impl Workspace {
             self.snooze_choice(key, value);
             return;
         }
+        if key == "permissions" {
+            self.before_thread_default_change();
+        }
         let on = value == "true";
         let mut saved_key = key.to_string();
         let mut saved_value = value.to_owned();
@@ -1950,6 +1953,10 @@ impl Workspace {
                     self.preferences.this_machine = local;
                     self.focus.focus(win, cx);
                 }
+                return;
+            }
+            "permissions" if !self.preferences.this_machine => {
+                self.set_shared_permission(Some(saved_value));
                 return;
             }
             "permissions"

@@ -1,6 +1,11 @@
 use super::navigation::TypedPrefix;
 use super::*;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    path::Path,
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::ui) enum ModelTarget {
@@ -50,6 +55,44 @@ const WORKSPACE: &str = "workspace";
 
 fn scoped(key: &str, project: Option<Id>) -> String {
     project.map_or_else(|| key.to_owned(), |id| format!("{key}.{id}"))
+}
+
+// Shared by every connection in the desktop, including hosts opened later.
+// Never seed this from a server snapshot: a host's permissions are local to it.
+#[derive(Clone)]
+pub(in crate::ui) struct ThreadDefaults {
+    path: PathBuf,
+    values: Rc<RefCell<BTreeMap<String, String>>>,
+}
+
+impl Global for ThreadDefaults {}
+
+impl ThreadDefaults {
+    pub(in crate::ui) fn load(root: &Path) -> Self {
+        let path = root.join("thread-defaults.json");
+        let values = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            values: Rc::new(RefCell::new(values)),
+        }
+    }
+
+    fn set(&self, key: String, value: Option<String>) -> anyhow::Result<()> {
+        let mut next = self.values.borrow().clone();
+        if let Some(value) = value {
+            next.insert(key, value);
+        } else {
+            next.remove(&key);
+        }
+        let file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        serde_json::to_writer(file.as_file(), &next)?;
+        file.persist(&self.path)?;
+        *self.values.borrow_mut() = next;
+        Ok(())
+    }
 }
 
 impl ModelTarget {
@@ -138,8 +181,101 @@ fn speed(model: &Selection) -> &'static str {
 }
 
 impl Workspace {
+    fn shared_thread_key(&self, key: &str, project: Option<Id>) -> String {
+        if let Some(id) = project
+            && let Some(group) = self
+                .state
+                .projects
+                .iter()
+                .find(|p| p.id == id)
+                .and_then(|p| self.project_group_key(p))
+        {
+            return format!("{key}.{}", serde_json::to_string(&group).unwrap());
+        }
+        scoped(key, project)
+    }
+
+    fn shared_thread_value(&self, key: &str, project: Option<Id>) -> Option<String> {
+        self.thread_defaults
+            .values
+            .borrow()
+            .get(&self.shared_thread_key(key, project))
+            .cloned()
+    }
+
+    fn thread_value(&self, key: &str, project: Option<Id>) -> Option<String> {
+        self.state
+            .options
+            .preferences
+            .get(&scoped(key, project))
+            .cloned()
+            .or_else(|| self.shared_thread_value(key, project))
+    }
+
+    fn set_shared_thread_value(&mut self, key: &str, project: Option<Id>, value: Option<String>) {
+        let shared = self.shared_thread_key(key, project);
+        if let Err(e) = self.thread_defaults.set(shared, value) {
+            self.toast = Some(format!("Could not save thread defaults. {e}"));
+        }
+    }
+
+    fn editing_shared(&self, key: &str) -> bool {
+        matches!(key, MODEL | PERMISSIONS) && !self.preferences.this_machine
+    }
+
+    fn edited_thread_value(&self, key: &str, project: Option<Id>) -> Option<String> {
+        if self.editing_shared(key) {
+            self.shared_thread_value(key, project)
+        } else {
+            self.state
+                .options
+                .preferences
+                .get(&scoped(key, project))
+                .cloned()
+        }
+    }
+
+    fn override_note(&self, key: &str) -> Option<String> {
+        (self.editing_shared(key)
+            && self
+                .state
+                .options
+                .preferences
+                .contains_key(&self.thread_setting_key(key)))
+        .then(|| {
+            format!(
+                "{} has its own setting. Select that environment to change or reset it.",
+                self.machine()
+            )
+        })
+    }
+
+    pub(super) fn before_thread_default_change(&mut self) {
+        if self.preferences.previous_thread_default.is_none()
+            && let Some(t) = self.current().filter(|t| t.unsent)
+        {
+            self.preferences.previous_thread_default =
+                Some((t.id, self.selection_for_new_thread(t.project)));
+        }
+    }
+
+    pub(super) fn set_shared_permission(&mut self, value: Option<String>) {
+        self.set_shared_thread_value(PERMISSIONS, self.preferences.scope, value);
+        if self.selected.is_none() {
+            self.selection = self.selection_for_new_thread(None);
+        }
+    }
+
     fn stored_model(&self, target: ModelTarget) -> Option<Selection> {
-        let mut s: Selection = serde_json::from_str(self.preference(&target.key(), "")).ok()?;
+        let value = match target {
+            ModelTarget::Default(project) => self.thread_value(MODEL, project)?,
+            _ => self.preference(&target.key(), "").to_owned(),
+        };
+        self.parse_model(&value)
+    }
+
+    fn parse_model(&self, value: &str) -> Option<Selection> {
+        let mut s: Selection = serde_json::from_str(value).ok()?;
         s.resolve_model(&self.state.providers);
         if let std::borrow::Cow::Owned(effort) = self.resolved_effort(&s) {
             s.effort = effort;
@@ -147,7 +283,7 @@ impl Workspace {
         Some(s)
     }
 
-    fn default_model(&self, project: Option<Id>) -> Selection {
+    fn automatic_model(&self) -> Selection {
         let mut automatic = self.state.options.selection.clone();
         automatic.resolve_model(&self.state.providers);
         let providers = self.picker_providers();
@@ -157,6 +293,12 @@ impl Workspace {
         {
             automatic = p.selection_for("", &automatic);
         }
+        automatic
+    }
+
+    fn default_model(&self, project: Option<Id>) -> Selection {
+        let providers = self.picker_providers();
+        let enabled = |s: &Selection| providers.iter().any(|p| p.name == s.provider);
         let mut result = project
             .and_then(|id| self.stored_model(ModelTarget::Default(Some(id))))
             .filter(enabled)
@@ -164,7 +306,7 @@ impl Workspace {
                 self.stored_model(ModelTarget::Default(None))
                     .filter(enabled)
             })
-            .unwrap_or(automatic);
+            .unwrap_or_else(|| self.automatic_model());
         // A model preference must never be allowed to grant tools or change mode.
         result.permission = self.thread_permission(project);
         result.plan = self.state.options.selection.plan;
@@ -181,7 +323,14 @@ impl Workspace {
 
     fn thread_permission(&self, project: Option<Id>) -> Permission {
         let base = &self.state.options.selection.permission;
-        match self.preference(&scoped(PERMISSIONS, project), base.label()) {
+        let permission = self
+            .thread_value(PERMISSIONS, project)
+            .or_else(|| project.and_then(|_| self.thread_value(PERMISSIONS, None)));
+        Self::parse_permission(permission.as_deref().unwrap_or(base.label()))
+    }
+
+    fn parse_permission(value: &str) -> Permission {
+        match value {
             "Full access" => Permission::FullAccess,
             "Auto" => Permission::Auto,
             "Auto-accept edits" => Permission::AcceptEdits,
@@ -325,7 +474,7 @@ impl Workspace {
             }
             return;
         }
-        if let Some(mut value) = value {
+        let value = if let Some(mut value) = value {
             if matches!(
                 target,
                 ModelTarget::Title(_) | ModelTarget::GeneratorTask(_) | ModelTarget::Writer(_)
@@ -341,12 +490,24 @@ impl Workspace {
             value.resolve_model(&self.state.providers);
             value.permission = Permission::Supervised;
             value.plan = false;
-            self.state
-                .options
-                .preferences
-                .insert(target.key(), serde_json::to_string(&value).unwrap());
+            Some(serde_json::to_string(&value).unwrap())
         } else {
-            self.state.options.preferences.remove(&target.key());
+            None
+        };
+        if matches!(target, ModelTarget::Default(_)) {
+            self.before_thread_default_change();
+        }
+        if let ModelTarget::Default(project) = target
+            && !self.preferences.this_machine
+        {
+            self.set_shared_thread_value(MODEL, project, value);
+        } else {
+            if let Some(value) = value {
+                self.state.options.preferences.insert(target.key(), value);
+            } else {
+                self.state.options.preferences.remove(&target.key());
+            }
+            self.save_settings();
         }
         if self.selected.is_none() {
             self.selection = self.selection_for_new_thread(None);
@@ -357,7 +518,6 @@ impl Workspace {
         {
             self.refresh_draft_model(true);
         }
-        self.save_settings();
     }
 
     // A project default already present on creation seeds the draft. Only
@@ -1146,14 +1306,23 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let stored = self.stored_model(target);
-        let explicit = stored.is_some();
+        let model = |target| match target {
+            ModelTarget::Default(project) if self.editing_shared(MODEL) => self
+                .shared_thread_value(MODEL, project)
+                .and_then(|v| self.parse_model(&v)),
+            _ => self.stored_model(target),
+        };
+        let stored = model(target);
+        let explicit = match target {
+            ModelTarget::Default(project) => self.edited_thread_value(MODEL, project).is_some(),
+            _ => stored.is_some(),
+        };
         let parent = match target {
-            ModelTarget::Title(Some(_)) => self.stored_model(ModelTarget::Title(None)),
-            ModelTarget::Default(Some(_)) => self.stored_model(ModelTarget::Default(None)),
+            ModelTarget::Title(Some(_)) => model(ModelTarget::Title(None)),
+            ModelTarget::Default(Some(_)) => model(ModelTarget::Default(None)),
             _ => None,
         };
-        let inherited = !explicit && parent.is_some();
+        let inherited = !explicit && (stored.is_some() || parent.is_some());
         // Keep the actual saved choice in the scoped selector even when
         // the provider is unavailable for new jobs on this machine.
         let current = stored.or(parent).unwrap_or(current);
@@ -1337,6 +1506,11 @@ impl Workspace {
                 format!("{name} is turned off.")
             }
         });
+        let note = if matches!(target, ModelTarget::Default(_)) {
+            self.override_note(MODEL).or(note)
+        } else {
+            note
+        };
         self.defaults_row((label, description), control, reset, note, window, cx)
     }
 
@@ -1669,12 +1843,17 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let saved = self.thread_setting_key(key);
-        self.state
-            .options
-            .preferences
-            .contains_key(&saved)
+        self.edited_thread_value(key, self.preferences.scope)
+            .is_some()
             .then(|| {
                 self.settings_click(format!("reset-{key}"), cx, move |this, _, _| {
+                    if key == PERMISSIONS {
+                        this.before_thread_default_change();
+                    }
+                    if key == PERMISSIONS && !this.preferences.this_machine {
+                        this.set_shared_permission(None);
+                        return;
+                    }
                     if key == "title-instructions" {
                         this.preferences.title_instructions = None;
                     }
@@ -1701,7 +1880,17 @@ impl Workspace {
 
     pub(super) fn new_threads_section(&self, window: &Window, cx: &Context<Self>) -> Div {
         let project = self.preferences.scope;
-        let current = self.default_model(project);
+        let current = if self.preferences.this_machine {
+            self.default_model(project)
+        } else {
+            let permission = self
+                .shared_thread_value(PERMISSIONS, project)
+                .or_else(|| project.and_then(|_| self.shared_thread_value(PERMISSIONS, None)));
+            Selection {
+                permission: Self::parse_permission(permission.as_deref().unwrap_or_default()),
+                ..self.automatic_model()
+            }
+        };
         let mut rows =
             vec![self.model_row(ModelTarget::Default(project), current.clone(), window, cx)];
         if project.is_none() {
@@ -1733,7 +1922,7 @@ impl Workspace {
                     cx,
                 ),
                 self.thread_reset(PERMISSIONS, cx),
-                None,
+                self.override_note(PERMISSIONS),
                 window,
                 cx,
             ));
@@ -1793,7 +1982,8 @@ impl Workspace {
                 if days == "1" { "day" } else { "days" }
             ));
         }
-        let v = prefs.get(&scoped(key, project))?;
+        let value = self.edited_thread_value(key, project)?;
+        let v = &value;
         if key == "snooze-options" {
             let count = serde_json::from_str::<Vec<serde_json::Value>>(v)
                 .ok()?
@@ -1860,7 +2050,7 @@ impl Workspace {
             _ => "Off",
         };
         let has_override = |id| {
-            if key == "project-scripts" {
+            if matches!(key, "project-scripts" | MODEL | PERMISSIONS) {
                 return self.layer_value(key, Some(id)).is_some();
             }
             let prefs = &self.state.options.preferences;
@@ -1925,7 +2115,21 @@ impl Workspace {
         let environment = self
             .layer_value(key, None)
             // Item counts alone cannot distinguish an edited list from the default.
-            .filter(|v| file_backed || key == snooze::KEY || v != base);
+            .filter(|v| {
+                file_backed || matches!(key, MODEL | PERMISSIONS | snooze::KEY) || v != base
+            });
+        let shared = |project| {
+            if !self.preferences.this_machine || !matches!(key, MODEL | PERMISSIONS) {
+                return None;
+            }
+            let value = self.shared_thread_value(key, project)?;
+            if key == MODEL {
+                return self.parse_model(&value).map(|s| s.model);
+            }
+            Some(value)
+        };
+        let shared_project = project.and_then(|id| shared(Some(id)));
+        let shared_default = shared(None);
         let from_file = self
             .project_file_setting(project, key)
             .filter(|_| !overridden && environment.is_none());
@@ -1939,6 +2143,10 @@ impl Workspace {
         let config = if legacy_config { "t3.json" } else { "g3.json" };
         let mut summary: String = if overridden {
             "Overridden for this project".into()
+        } else if shared_project.is_some() || (environment.is_none() && shared_default.is_some()) {
+            "Inherited from All environments".into()
+        } else if self.editing_shared(key) && environment.is_some() {
+            "Set for all environments".into()
         } else if from_file.is_some() {
             self.tr("Inherited from the repository's g3.json")
                 .replace("g3.json", config)
@@ -2064,8 +2272,21 @@ impl Workspace {
             let mut layers = Vec::with_capacity(3);
             if project.is_some() {
                 layers.push(("Project", self.layer_value(key, project)));
+                if shared_project.is_some() {
+                    layers.push(("Shared project", shared_project));
+                }
             }
-            layers.push(("Environment", environment));
+            layers.push((
+                if self.editing_shared(key) {
+                    "All environments"
+                } else {
+                    "Environment"
+                },
+                environment,
+            ));
+            if shared_default.is_some() {
+                layers.push(("All environments", shared_default));
+            }
             if file_backed && project.is_some() {
                 layers.push((config, from_file.map(str::to_owned)));
             }
@@ -2148,7 +2369,18 @@ impl Workspace {
                                         format!("reset-overrides-{key}"),
                                         cx,
                                         move |this, _, _| {
+                                            if matches!(key, MODEL | PERMISSIONS) {
+                                                this.before_thread_default_change();
+                                            }
                                             for id in &ids {
+                                                if this.editing_shared(key) {
+                                                    this.set_shared_thread_value(
+                                                        key,
+                                                        Some(*id),
+                                                        None,
+                                                    );
+                                                    continue;
+                                                }
                                                 for name in
                                                     if matches!(key, "settle-days" | "auto-settle")
                                                     {
@@ -2164,7 +2396,9 @@ impl Workspace {
                                                 }
                                             }
                                             this.preferences.default_source = None;
-                                            this.save_settings();
+                                            if !this.editing_shared(key) {
+                                                this.save_settings();
+                                            }
                                         },
                                     )
                                     .text_color(self.fg())

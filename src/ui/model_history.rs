@@ -4,6 +4,12 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct DraftPermission {
+    pub permission: Permission,
+    pub explicit: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct ModelHistory {
     #[serde(skip)]
@@ -18,6 +24,10 @@ pub(super) struct ModelHistory {
     #[serde(skip)]
     inherited: HashSet<Id>,
     drafts: HashMap<Id, Selection>,
+    // A reused draft's server selection still contains its creation-time
+    // permission. Remember the replacement for this unsent thread only.
+    #[serde(default)]
+    draft_permissions: HashMap<Id, DraftPermission>,
     /// Drafts created here, scoped to this device and environment.
     /// Recheck the live thread before reusing any of these IDs.
     #[serde(default)]
@@ -161,6 +171,23 @@ impl ModelHistory {
         base
     }
 
+    pub(super) fn draft_permission(&self, id: Id) -> Option<&DraftPermission> {
+        self.draft_permissions.get(&id)
+    }
+
+    pub(super) fn remember_permission(&mut self, id: Id, permission: &Permission, explicit: bool) {
+        self.draft_permissions.insert(
+            id,
+            DraftPermission {
+                permission: permission.clone(),
+                explicit,
+            },
+        );
+        if let Err(e) = self.save() {
+            eprintln!("Could not remember draft permission: {e}");
+        }
+    }
+
     pub(super) fn accepted(&mut self, id: Id, choice: &Selection) {
         self.inherited.remove(&id);
         let automatic = self.automatic_drafts.remove(&id);
@@ -172,7 +199,7 @@ impl ModelHistory {
         if accepted {
             self.drafts.remove(&id);
         }
-        if (automatic || seeded || accepted)
+        if (self.draft_permissions.remove(&id).is_some() || automatic || seeded || accepted)
             && let Err(e) = self.save()
         {
             eprintln!("Could not save model history: {e}");
@@ -183,7 +210,8 @@ impl ModelHistory {
         self.inherited.remove(&id);
         let was_automatic = self.automatic_drafts.remove(&id);
         let seeded = self.reseeded.remove(&id).is_some();
-        if (self.drafts.remove(&id).is_some() || was_automatic || seeded)
+        let permission = self.draft_permissions.remove(&id).is_some();
+        if (self.drafts.remove(&id).is_some() || was_automatic || seeded || permission)
             && let Err(e) = self.save()
         {
             eprintln!("Could not clear saved model: {e}");

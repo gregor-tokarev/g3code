@@ -70,6 +70,7 @@ impl Desktop {
             .unwrap_or(Path::new("."))
             .to_owned();
         cx.set_global(DeviceTheme::load(&root));
+        cx.set_global(ThreadDefaults::load(&root));
         let chooser = client.chooser;
         let endpoint = client.endpoint.clone();
         let first = cx.new(|cx| Workspace::new(client, true, path, window, cx));
@@ -794,6 +795,7 @@ impl Workspace {
                 self.project_filter = mapped;
             }
         }
+        self.refresh_selected_draft(None, cx);
         self.device_theme.apply(&mut self.state.options, window);
         let mode = if self.state.options.light {
             ThemeMode::Light
