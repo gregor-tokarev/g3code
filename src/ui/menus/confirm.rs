@@ -9,6 +9,7 @@ impl Menu {
                 | Self::ConfirmOrganize(..)
                 | Self::ConfirmSelection(_)
                 | Self::ConfirmInstallUpdate
+                | Self::ConfirmRewind(..)
         )
     }
 }
@@ -20,16 +21,39 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let items = self.items(cx);
+        let count = items.len();
         match key {
             "escape" => self.act(Act::Dismiss, window, cx),
-            "tab" => {
-                self.cursor = usize::from(self.cursor == 0);
+            "tab" if count > 0 => {
+                let backward = window.modifiers().shift;
+                self.cursor = if self.cursor >= count {
+                    if backward { count - 1 } else { 0 }
+                } else if backward {
+                    (self.cursor + count - 1) % count
+                } else {
+                    (self.cursor + 1) % count
+                };
                 self.menu_navigated = true;
             }
-            "left" | "right" => self.menu_navigated = true,
+            "left" | "up" if count > 0 => {
+                self.cursor = if self.cursor >= count {
+                    count - 1
+                } else {
+                    (self.cursor + count - 1) % count
+                };
+                self.menu_navigated = true;
+            }
+            "right" | "down" if count > 0 => {
+                self.cursor = if self.cursor >= count {
+                    0
+                } else {
+                    (self.cursor + 1) % count
+                };
+                self.menu_navigated = true;
+            }
             "space" | "enter" => {
-                let selected = self
-                    .items(cx)
+                let selected = items
                     .get(self.cursor)
                     .map_or(Act::Dismiss, |i| i.action.clone());
                 self.act(selected, window, cx);
@@ -136,10 +160,17 @@ impl Workspace {
                 "Any running tasks will be interrupted. Make sure you're ready before continuing.",
                 false,
             ),
+            Menu::ConfirmRewind(id, key) => (
+                "Edit from here?".into(),
+                self.rewind_description(id, key),
+                false,
+            ),
             _ => unreachable!(),
         };
+        let rewind = matches!(menu, Menu::ConfirmRewind(..));
         let actions = self.items(cx);
         let mut buttons = row()
+            .flex_wrap()
             .justify_end()
             .gap(px(8.))
             .py(px(16.))
@@ -148,10 +179,30 @@ impl Workspace {
             .border_t_1()
             .border_color(self.edge());
         for (index, item) in actions.into_iter().enumerate() {
-            let label = if index == 0 { "Cancel" } else { "Confirm" };
+            let label = if index == 0 {
+                "Cancel".to_owned()
+            } else if rewind {
+                item.title.clone()
+            } else {
+                "Confirm".to_owned()
+            };
+            let is_destructive = if rewind {
+                matches!(
+                    item.action,
+                    Act::Request(Request::Edit(
+                        _,
+                        Edit::RewindWithFiles {
+                            rollback_files: true,
+                            ..
+                        }
+                    ))
+                )
+            } else {
+                destructive
+            };
             buttons = buttons.child(
                 self.button_base(format!("confirm-{index}"), item.action, cx)
-                    .aria_label(label)
+                    .aria_label(label.clone())
                     .relative()
                     .px(px(11.))
                     .h(px(32.))
@@ -160,7 +211,7 @@ impl Workspace {
                     .border_color(self.fg().opacity(0.14))
                     .when(index == 0, |s| s.bg(self.surface()))
                     .when(index != 0, |s| {
-                        s.bg(if destructive {
+                        s.bg(if is_destructive {
                             rgb(0xff4149)
                         } else {
                             self.scheme_color("accent", rgb(0x346bf1))

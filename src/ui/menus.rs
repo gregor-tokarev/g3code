@@ -127,18 +127,91 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 impl Workspace {
+    pub(super) fn use_24_hour(&self) -> bool {
+        self.preference("time-format", "System default") == "24-hour"
+    }
+
+    fn format_snooze_hint(&self, hint: &str, wake: Option<i64>) -> String {
+        use chrono::{Local, TimeZone};
+        if !self.use_24_hour() {
+            return hint.to_owned();
+        }
+        let Some(ts) = wake else {
+            return hint.to_owned();
+        };
+        let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
+            return hint.to_owned();
+        };
+        let with_weekday = hint.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+        dt.format(if with_weekday { "%a %H:%M" } else { "%H:%M" })
+            .to_string()
+    }
+
+    pub(super) fn has_palette_back(&self) -> bool {
+        self.back_menu.iter().any(|(m, _)| {
+            matches!(
+                m,
+                Menu::Palette
+                    | Menu::PaletteThread(..)
+                    | Menu::AddProject
+                    | Menu::NewThread
+                    | Menu::Themes
+                    | Menu::Appearance
+            )
+        })
+    }
+
+    pub(super) fn in_palette_submenu(&self) -> bool {
+        matches!(
+            self.menu,
+            Some(
+                Menu::Appearance
+                    | Menu::Themes
+                    | Menu::AddProject
+                    | Menu::NewThread
+                    | Menu::PaletteThread(..)
+                    | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
+            )
+        ) || (self.menu.is_some() && self.has_palette_back())
+    }
+
+    fn copy_notice_label(title: &str) -> &'static str {
+        match title {
+            "Copy link" => "Link copied",
+            "Thread ID" | "Copy other: Thread ID" => "Thread ID copied",
+            "Branch" | "Copy other: Branch" => "Branch copied",
+            "Path" | "Copy other: Path" => "Path copied",
+            _ => "Copied",
+        }
+    }
+
+    pub(super) fn activate_item(
+        &mut self,
+        title: &str,
+        action: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let copy_notice = matches!(action, Act::Copy(_)).then(|| Self::copy_notice_label(title));
+        self.activate(action, window, cx);
+        if let Some(notice) = copy_notice {
+            self.temporary_notice(notice.into(), cx);
+            cx.notify();
+        }
+    }
+
     fn can_restore_files(&self, id: Id, key: Id) -> bool {
         self.current()
             .is_some_and(|t| t.id == id && t.rollback_turns(&self.messages, key).is_some())
     }
 
-    fn rewind_description(&self, id: Id, key: Id) -> &'static str {
+    pub(super) fn rewind_description(&self, id: Id, key: Id) -> &'static str {
         if !self.can_restore_files(id, key) {
-            "Remove this prompt and later messages? No file snapshot is available for this turn."
+            "Rewind chat to before this message. Your prompt and attachments return to the composer. No file snapshot is available for this turn."
         } else if !self.can_write_workspace() {
-            "Remove this prompt and later messages? Restoring files requires write access."
+            "Rewind chat to before this message. Your prompt and attachments return to the composer. Restoring files requires write access."
         } else {
-            "Remove this prompt and later messages? Restoring files overwrites later edits to affected files."
+            "Rewind chat to before this message. Your prompt and attachments return to the composer. Restoring files overwrites later edits to affected files."
         }
     }
 
@@ -322,7 +395,25 @@ impl Workspace {
                 | Menu::AddProject
                 | Menu::Field(Field::Clone(_) | Field::Project | Field::Create)
         ) {
-            return self.thread_menu_key(&key.key, window, cx);
+            if self.thread_menu_key(&key.key, window, cx) {
+                return true;
+            }
+            if !matches!(
+                menu,
+                Menu::Thread(_)
+                    | Menu::Title(_)
+                    | Menu::Header(_)
+                    | Menu::Snooze(_)
+                    | Menu::AutoSettle(_)
+                    | Menu::CopyThread(_)
+            ) && !self.back_menu.is_empty()
+                && (key.key == "escape"
+                    || (key.key == "backspace" && self.query.read(cx).value().is_empty()))
+            {
+                self.pop_palette(menu, true, window, cx);
+                return true;
+            }
+            return false;
         }
         let empty = self.query.read(cx).value().is_empty();
         if (key.key == "escape" || key.key == "backspace" && empty) && !self.back_menu.is_empty() {
@@ -347,44 +438,44 @@ impl Workspace {
             // The key also moves the caret when the search field has focus.
             return !self.query.read(cx).focus_handle(cx).is_focused(window);
         }
-        // A typed filter and a pushed view clear the highlight. Enter still
-        // accepts the leading match, but the first Down should land on it.
-        if matches!(menu, Menu::Palette | Menu::PaletteThread(..))
-            && key.key == "enter"
-            && (self.cursor == usize::MAX || (self.cursor == 0 && !self.menu_navigated))
-        {
-            if let Some(first) = self
-                .items(cx)
-                .into_iter()
-                .find(|item| !self.disabled_result(&item.action))
-            {
-                self.activate(first.action, window, cx);
+        if matches!(
+            menu,
+            Menu::Palette
+                | Menu::PaletteThread(..)
+                | Menu::Themes
+                | Menu::Appearance
+                | Menu::AddProject
+        ) {
+            if key.key == "enter" {
+                let items = self.items(cx);
+                let active = items
+                    .get(self.cursor)
+                    .filter(|item| !self.disabled_result(&item.action))
+                    .or_else(|| {
+                        items
+                            .iter()
+                            .find(|item| !self.disabled_result(&item.action))
+                    });
+                if let Some(item) = active {
+                    self.activate_item(&item.title, item.action.clone(), window, cx);
+                }
+                return true;
             }
-            return true;
-        }
-        if key.key == "down"
-            && self.cursor == 0
-            && !self.menu_navigated
-            && (matches!(
-                menu,
-                Menu::Themes | Menu::Appearance | Menu::PaletteThread(..)
-            ) || ((menu == Menu::AddProject || menu == Menu::Palette && !empty)
-                && self.query.read(cx).focus_handle(cx).is_focused(window)))
-        {
-            self.menu_navigated = true;
-            self.menu_scroll.set_offset(Point::default());
-            if matches!(
-                menu,
-                Menu::Palette | Menu::PaletteThread(..) | Menu::AddProject
-            ) && self
-                .items(cx)
-                .first()
-                .is_some_and(|item| self.disabled_result(&item.action))
-            {
-                self.move_menu_selection(false, cx);
+            if !key.modifiers.modified() && matches!(key.key.as_str(), "up" | "down") {
+                let items = self.items(cx);
+                if !items
+                    .get(self.cursor)
+                    .is_some_and(|item| !self.disabled_result(&item.action))
+                    && let Some(first) = items
+                        .iter()
+                        .position(|item| !self.disabled_result(&item.action))
+                {
+                    self.cursor = first;
+                }
+                self.move_menu_selection(key.key == "up", cx);
+                cx.notify();
+                return true;
             }
-            cx.notify();
-            return true;
         }
         if menu == Menu::Palette && key.modifiers.modified() {
             let chord = shortcuts::chord(key);
@@ -396,13 +487,10 @@ impl Workspace {
                 .get("thread.pin")
                 .map_or("Mod+Shift+P", String::as_str);
             if binding == chord
-                && let Some(Item {
-                    icon: "palette-project" | "palette-new",
-                    action: Act::New(Some(id)),
-                    ..
-                }) = self.items(cx).get(self.cursor)
+                && let Some(item) = self.items(cx).get(self.cursor)
+                && let Some(id) = self.palette_project_id(item)
             {
-                self.toggle_project_pin(*id);
+                self.toggle_project_pin(id);
                 cx.notify();
                 return true;
             }
@@ -442,37 +530,25 @@ impl Workspace {
         false
     }
 
-    fn pop_palette(
+    pub(super) fn pop_palette(
         &mut self,
         from: Menu,
-        keyboard: bool,
+        _keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let show_first = match from {
-            Menu::NewThread => self.cursor != usize::MAX,
-            // Opening a directory clears its visible highlight. Back still
-            // remembers that the user navigated until they edit the path.
-            Menu::AddProject | Menu::PaletteThread(..) | Menu::Field(Field::Project) => {
-                self.menu_navigated
-            }
-            Menu::Field(Field::Create) => {
-                self.cursor > 0
-                    || self
-                        .folders
-                        .controls
-                        .as_ref()
-                        .is_some_and(|buttons| buttons.name_option != 0)
-            }
-            _ => false,
-        };
+        let _ = from;
         self.act(Act::MenuBack, window, cx);
-        // A highlighted project option keeps the highlight visible when the
-        // preceding query is restored. Wait for its input-change notification.
-        if show_first
-            && let Some(previous @ (Menu::Palette | Menu::PaletteThread(..) | Menu::AddProject)) =
-                self.menu
+        if let Some(
+            previous @ (Menu::Palette
+            | Menu::PaletteThread(..)
+            | Menu::AddProject
+            | Menu::Themes
+            | Menu::Appearance
+            | Menu::NewThread),
+        ) = self.menu
         {
+            // Keep row 0 highlighted after the restored query emits InputEvent::Change.
             cx.defer_in(window, move |this, _, cx| {
                 if this.menu == Some(previous) {
                     this.cursor = 0;
@@ -480,22 +556,7 @@ impl Workspace {
                     cx.notify();
                 }
             });
-            return;
         }
-        if self.menu != Some(Menu::Palette)
-            || !keyboard && !matches!(from, Menu::AddProject | Menu::PaletteThread(..))
-        {
-            return;
-        }
-        // The input change triggered by replacing the query resets the cursor.
-        // Apply the restored selection after that notification.
-        cx.defer_in(window, |this, _, cx| {
-            if this.menu == Some(Menu::Palette) && this.query.read(cx).value().is_empty() {
-                this.cursor = usize::MAX;
-                this.menu_navigated = false;
-                cx.notify();
-            }
-        });
     }
 
     pub(super) fn show_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
@@ -565,7 +626,7 @@ impl Workspace {
             self.custom_snooze.preset_times = self
                 .snooze_options()
                 .into_iter()
-                .map(|(label, time, _)| (label, time))
+                .map(|(label, time, wake)| (label, self.format_snooze_hint(&time, wake), wake))
                 .collect();
         }
         if let Menu::Thread(id) | Menu::Title(id) | Menu::Header(id) = menu
@@ -586,10 +647,7 @@ impl Workspace {
         self.find_offset = 0;
         self.menu_navigated = false;
         self.cursor = 0;
-        if menu.asks_confirmation()
-            || matches!(menu, Menu::ConfirmRewind(..))
-            || self.default_ref_warning().is_some()
-        {
+        if menu.asks_confirmation() || self.default_ref_warning().is_some() {
             self.menu_navigated = window.last_input_was_keyboard();
             self.focus.focus(window, cx);
             return;
@@ -608,6 +666,9 @@ impl Workspace {
         }
         if matches!(menu, Menu::Projects | Menu::NewThread) {
             self.start_project_picker(menu, cx);
+            if menu == Menu::NewThread {
+                self.cursor = 0;
+            }
         } else if menu == Menu::Palette {
             // The scratch destination has its own shortcut and does not
             // take a number from the project suggestions.
@@ -646,7 +707,7 @@ impl Workspace {
                 Field::CommitDiff => "Commit hash",
                 Field::Promote(_) => "Project name",
                 Field::Wake(_) => {
-                    self.custom_snooze.reset_dialog();
+                    self.custom_snooze.reset_dialog(self.use_24_hour());
                     self.query.update(cx, |q, cx| {
                         q.set_value("2", window, cx);
                         q.set_placeholder("", window, cx);
@@ -787,6 +848,22 @@ impl Workspace {
                 q.select_all(window, cx);
             }
         });
+        if matches!(
+            menu,
+            Menu::Palette
+                | Menu::PaletteThread(..)
+                | Menu::Themes
+                | Menu::Appearance
+                | Menu::AddProject
+                | Menu::NewThread
+        ) {
+            cx.defer_in(window, move |this, _, cx| {
+                if this.menu == Some(menu) && this.cursor == usize::MAX {
+                    this.cursor = 0;
+                    cx.notify();
+                }
+            });
+        }
         if let Menu::Field(field @ (Field::CommitChanges | Field::Pr)) = menu {
             self.start_change(field == Field::Pr, window, cx);
         }
@@ -1061,9 +1138,10 @@ impl Workspace {
         }
 
         h.usize(self.custom_snooze.preset_times.len());
-        for (label, time) in &self.custom_snooze.preset_times {
+        for (label, time, wake) in &self.custom_snooze.preset_times {
             h.str(label);
             h.str(time);
+            h.i64(wake.unwrap_or(i64::MIN));
         }
 
         h.usize(self.checkout_branches.len());
@@ -1748,21 +1826,19 @@ impl Workspace {
                     add("zoom-in", "Increase chat text size", "", Act::TextSize(1));
                     add("zoom-out", "Decrease chat text size", "", Act::TextSize(-1));
                 }
-                if query.starts_with('>') || query.contains("toggle") {
+                add(
+                    "panel-left",
+                    "Toggle sidebar",
+                    &shortcuts::label(self.binding("sidebar.toggle")),
+                    Act::Sidebar,
+                );
+                if current.is_some() {
                     add(
-                        "panel-left",
-                        "Toggle sidebar",
-                        &shortcuts::label(self.binding("sidebar.toggle")),
-                        Act::Sidebar,
+                        "terminal",
+                        "Toggle terminal",
+                        &shortcuts::label(self.binding("terminal.toggle")),
+                        Act::Terminal,
                     );
-                    if current.is_some() {
-                        add(
-                            "terminal",
-                            "Toggle terminal",
-                            &shortcuts::label(self.binding("terminal.toggle")),
-                            Act::Terminal,
-                        );
-                    }
                 }
                 if let Some(t) = current {
                     if query.starts_with('>')
@@ -1939,8 +2015,7 @@ impl Workspace {
                     let organize =
                         |section| Act::Request(Request::Edit(id, Edit::Organize(section, None)));
                     if !t.unsent {
-                        if header
-                            && t.has_checkout_selection()
+                        if t.has_checkout_selection()
                             && let Some(project) = t.project
                             && let Some(branch) =
                                 self.checkout_branches.get(&t.cwd).filter(|b| !b.is_empty())
@@ -1998,11 +2073,23 @@ impl Workspace {
                         }
                         add("folder", "Move to project…", "", Act::Menu(M::Move(id)));
                         if !header {
+                            let group_id = self.project_group_id(t.project.unwrap_or_default());
+                            let scoped = self.project_filter.len() == 1
+                                && self.project_group_id(self.project_filter[0]) == group_id;
+                            let label = if scoped {
+                                "Show all projects".to_owned()
+                            } else {
+                                format!("Filter by {}", self.project_name_str(t.project))
+                            };
                             add(
                                 "funnel",
-                                &format!("Filter by {}", self.project_name_str(t.project)),
+                                &label,
                                 "",
-                                Act::Filter(Some(t.project.unwrap_or_default())),
+                                if scoped {
+                                    Act::Filter(None)
+                                } else {
+                                    Act::Filter(Some(group_id))
+                                },
                             );
                         }
                         if self.state.can_promote_thread(t) {
@@ -2084,13 +2171,23 @@ impl Workspace {
                 }
             }
             M::Snooze(id) => {
-                for (label, hint, wake) in self.snooze_options() {
+                for (index, (label, hint, wake)) in self.snooze_options().into_iter().enumerate() {
+                    let fallback = self.format_snooze_hint(&hint, wake);
                     let shown = self
                         .custom_snooze
                         .preset_times
                         .iter()
-                        .find(|(name, _)| name == &label)
-                        .map_or(hint.as_str(), |(_, time)| time.as_str());
+                        .find(|(name, _, saved_wake)| {
+                            name == &label
+                                && saved_wake.map(|t| t / 60) == wake.map(|t| t / 60)
+                        })
+                        .or_else(|| {
+                            self.custom_snooze
+                                .preset_times
+                                .get(index)
+                                .filter(|(name, _, _)| name == &label)
+                        })
+                        .map_or(fallback.as_str(), |(_, time, _)| time.as_str());
                     add(
                         "clock",
                         &label,

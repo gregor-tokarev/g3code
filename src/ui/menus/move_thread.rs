@@ -170,6 +170,13 @@ impl Workspace {
         if self.move_thread.pending.is_some() {
             return true;
         }
+        if k.modifiers.modified()
+            && self.has_palette_back()
+            && self.bound_command(&shortcuts::chord(k), window, cx) == Some("palette.open")
+        {
+            self.act(Act::Dismiss, window, cx);
+            return true;
+        }
         let key = k.key.as_str();
         let focus = self.move_focus(window, cx);
         if focus == Focus::List
@@ -182,7 +189,16 @@ impl Workspace {
             .iter()
             .position(|t| Some(*t) == self.move_thread.target);
         match key {
-            "escape" => self.close_thread_move(window, cx),
+            "escape" => {
+                if matches!(
+                    self.back_menu.last(),
+                    Some((Menu::Palette | Menu::PaletteThread(..), _))
+                ) {
+                    self.pop_palette(Menu::Move(id), true, window, cx);
+                } else {
+                    self.close_thread_move(window, cx);
+                }
+            }
             "tab" => {
                 let mut stops = vec![Focus::Search];
                 if self.menu_scroll.max_offset().y > px(1.) || focus == Focus::List {

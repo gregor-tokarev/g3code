@@ -159,6 +159,7 @@ impl Workspace {
                 .occlude()
                 .border_1()
                 .border_color(self.fg().opacity(0.12))
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     row()
@@ -212,7 +213,12 @@ impl Workspace {
                         ),
                 );
             }
-            return overlay.child(panel);
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, w, cx| this.act(Act::Dismiss, w, cx)),
+                )
+                .child(panel);
         }
         if menu == Menu::Branches
             && let Some(t) = self.current()
@@ -391,7 +397,8 @@ impl Workspace {
                 })
                 .rounded(px(8.))
                 .shadow_lg()
-                .occlude();
+                .occlude()
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
             for (index, item) in items.into_iter().enumerate() {
                 popup = popup.child(
                     self.button_base(format!("attach-{index}"), item.action, cx)
@@ -422,7 +429,12 @@ impl Workspace {
                         .child(item.title),
                 );
             }
-            return overlay.child(popup);
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, w, cx| this.act(Act::Dismiss, w, cx)),
+                )
+                .child(popup);
         }
         if menu == Menu::Permissions || menu == Menu::Models || menu == Menu::Effort {
             // Settings pickers are non-modal. Their surface handles outside
@@ -465,6 +477,7 @@ impl Workspace {
         }
         if let Menu::Pull(_, _) = menu {
             let mut popup = col()
+                .id("pull-menu")
                 .absolute()
                 .w(px(166.))
                 .p(px(4.))
@@ -478,7 +491,10 @@ impl Workspace {
                 .top(px(
                     unscale_px(self.menu_anchor.y).clamp(6., (h - 102.).max(6.))
                 ))
-                .shadow_lg();
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation());
             for (i, item) in items.into_iter().enumerate() {
                 popup = popup.child(
                     self.button(format!("pull-{i}"), item.action, cx)
@@ -493,7 +509,12 @@ impl Workspace {
                         .child(item.title),
                 );
             }
-            return overlay.child(popup);
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, w, cx| this.act(Act::Dismiss, w, cx)),
+                )
+                .child(popup);
         }
         let sidebar = menu == Menu::FilterProjects;
         if matches!(
@@ -505,7 +526,12 @@ impl Workspace {
                 | Menu::Snooze(_)
                 | Menu::AutoSettle(_)
         ) {
-            return overlay.child(self.thread_menu(menu, items, w, h, window, cx));
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, w, cx| this.act(Act::Dismiss, w, cx)),
+                )
+                .child(self.thread_menu(menu, items, w, h, window, cx));
         }
         let pop = sidebar
             || matches!(
@@ -555,16 +581,24 @@ impl Workspace {
         let no_target = project_search && self.current().is_none();
         let narrow = w < 640.;
         let titlebar = if cfg!(target_os = "linux") { 60. } else { 16. };
+        let max_modal = if menu == Menu::Files {
+            (h * 0.76).min(544.) + 91.
+        } else {
+            420.
+        };
         let (y, bottom) = if narrow {
             let inset = (h * 0.04).max(16.);
             (inset.max(titlebar), inset)
         } else {
             (
-                (h * 0.25).min(h * 0.9 - 420.).max(h * 0.1).max(titlebar),
+                (h * 0.25)
+                    .min(h * 0.9 - max_modal)
+                    .max(h * 0.1)
+                    .max(titlebar),
                 h * 0.1,
             )
         };
-        let height = (h - y - bottom).clamp(0., 420.);
+        let height = (h - y - bottom).clamp(0., max_modal);
         let mut max_list = if pop {
             if sidebar {
                 (h - 94. - 47.).clamp(0., 329.)
@@ -649,15 +683,7 @@ impl Workspace {
                 | Menu::ConfirmPush
                 | Menu::ConfirmScript(_)
         );
-        if let Menu::ConfirmRewind(id, key) = menu {
-            // The disabled search field is single-line and can clip the warning.
-            result = result.child(
-                div()
-                    .px(px(18.))
-                    .py(px(12.))
-                    .child(self.rewind_description(id, key)),
-            );
-        } else {
+        {
             let create = matches!(
                 menu,
                 Menu::Field(Field::Create | Field::Project | Field::Clone(_))
@@ -892,16 +918,16 @@ impl Workspace {
                     "Settings"
                 } else if matches!(item.action, Act::OpenMatch(_)) {
                     "In messages"
+                } else if item.icon == "palette-project" {
+                    "Projects"
+                } else if item.icon == "palette-new" {
+                    "Suggestions"
                 } else if matches!(item.action, Act::Open(_)) {
                     if query_empty {
                         "Recent Threads"
                     } else {
                         "Threads"
                     }
-                } else if item.icon == "palette-project" {
-                    "Projects"
-                } else if item.icon == "palette-new" {
-                    "Suggestions"
                 } else if matches!(item.action, Act::New(None))
                     && item.icon == "message-square-dashed"
                     && item.title.starts_with("New thread in ")
@@ -918,16 +944,17 @@ impl Workspace {
                     h += 28.0;
                 }
                 prev_group = group;
-                let project_target = matches!(
-                    item.action,
-                    Act::New(Some(_)) if matches!(item.icon, "palette-project" | "palette-new")
-                );
-                let has_conversation = match &item.action {
-                    Act::Open(id) => Some(*id),
-                    Act::OpenMatch(hit) => Some(hit.thread),
-                    _ => None,
-                }
-                .is_some_and(|id| self.state.threads.iter().any(|thread| thread.id == id));
+                let project_target = self.palette_project_id(item).is_some();
+                let has_conversation = if project_target {
+                    false
+                } else {
+                    match &item.action {
+                        Act::Open(id) => Some(*id),
+                        Act::OpenMatch(hit) => Some(hit.thread),
+                        _ => None,
+                    }
+                    .is_some_and(|id| self.state.threads.iter().any(|thread| thread.id == id))
+                };
                 let metadata = has_conversation
                     && matches!(item.action, Act::Open(_))
                     && !item.hint.starts_with("Project: ")
@@ -1007,9 +1034,38 @@ impl Workspace {
             };
         }
         let cull_palette = palette_window && items.len() > 20;
-        let scroll_y = unscale_px(-self.menu_scroll.offset().y).max(0.0);
+        let max_scroll = (palette_total_h - max_list).max(0.0);
+        let raw_scroll_y = unscale_px(-self.menu_scroll.offset().y);
+        let scroll_y = if raw_scroll_y.is_nan() {
+            0.0
+        } else {
+            raw_scroll_y.clamp(0.0, max_scroll)
+        };
         let win_top = (scroll_y - 240.0).max(0.0);
         let win_bot = scroll_y + max_list + 240.0;
+        let auto_highlight = matches!(
+            menu,
+            Menu::Palette
+                | Menu::PaletteThread(..)
+                | Menu::Themes
+                | Menu::Appearance
+                | Menu::AddProject
+        );
+        let active_cursor = if auto_highlight {
+            if items
+                .get(self.cursor)
+                .is_some_and(|item| !self.disabled_result(&item.action))
+            {
+                Some(self.cursor)
+            } else {
+                items
+                    .iter()
+                    .position(|item| !self.disabled_result(&item.action))
+            }
+        } else {
+            None
+        };
+        let file_highlight = menu == Menu::Files && self.has_file_highlight_query(&query);
         let mut cursor_y = 8.0_f32;
         let mut last = "";
         for (i, item) in items.into_iter().enumerate() {
@@ -1049,6 +1105,8 @@ impl Workspace {
                 }
                 Menu::Palette if item.hint.starts_with("Settings ·") => "Settings",
                 Menu::Palette if matches!(item.action, Act::OpenMatch(_)) => "In messages",
+                Menu::Palette if item.icon == "palette-project" => "Projects",
+                Menu::Palette if item.icon == "palette-new" => "Suggestions",
                 Menu::Palette if matches!(item.action, Act::Open(_)) => {
                     if query_empty {
                         "Recent Threads"
@@ -1056,8 +1114,6 @@ impl Workspace {
                         "Threads"
                     }
                 }
-                Menu::Palette if item.icon == "palette-project" => "Projects",
-                Menu::Palette if item.icon == "palette-new" => "Suggestions",
                 Menu::Palette
                     if matches!(item.action, Act::New(None))
                         && item.icon == "message-square-dashed"
@@ -1083,6 +1139,7 @@ impl Workspace {
                 cursor_y = row_bot;
                 let wraps = item.title == "Triage an issue";
                 if i > 0
+                    && Some(i) != active_cursor
                     && i != self.cursor
                     && !wraps
                     && (row_bot < win_top || row_top > win_bot)
@@ -1113,18 +1170,17 @@ impl Workspace {
                 );
             }
             last = group;
-            let project_target = match item.action {
-                Act::New(Some(id)) if matches!(item.icon, "palette-project" | "palette-new") => {
-                    Some(id)
+            let project_target = self.palette_project_id(&item);
+            let conversation = if project_target.is_some() {
+                None
+            } else {
+                match &item.action {
+                    Act::Open(id) if menu == Menu::Palette => Some(*id),
+                    Act::OpenMatch(hit) => Some(hit.thread),
+                    _ => None,
                 }
-                _ => None,
+                .and_then(|id| self.state.threads.iter().find(|thread| thread.id == id))
             };
-            let conversation = match &item.action {
-                Act::Open(id) if menu == Menu::Palette => Some(*id),
-                Act::OpenMatch(hit) => Some(hit.thread),
-                _ => None,
-            }
-            .and_then(|id| self.state.threads.iter().find(|thread| thread.id == id));
             let copy_reference = matches!(item.action, Act::CopyReference);
             // The inline project, location and provider metadata occupies an
             // 18px line. Match hints and message snippets have a 16px line.
@@ -1189,9 +1245,7 @@ impl Workspace {
                     .min_w_0()
                     .flex_shrink(1.)
                     .when(wrap_description, |s| s.flex_1())
-                    .when(menu == Menu::Files && !query.trim().is_empty(), |s| {
-                        s.text_color(self.dim())
-                    })
+                    .when(file_highlight, |s| s.text_color(self.dim()))
                     .when(setup, |s| s.opacity(0.60))
                     .child(div().truncate().child(title));
                 if description {
@@ -1209,7 +1263,7 @@ impl Workspace {
                             .text_color(
                                 if project
                                     || menu == Menu::Palette
-                                    || (menu == Menu::Files && query.is_empty())
+                                    || (menu == Menu::Files && !file_highlight)
                                 {
                                     self.dim().opacity(0.72)
                                 } else {
@@ -1222,49 +1276,60 @@ impl Workspace {
                 label
             };
             let disabled = self.disabled_result(&item.action);
-            let mut choice = self
-                .button_base(format!("choice-{i}"), item.action, cx)
-                .justify_start()
-                .w_full()
-                .gap(px(8.))
-                .font_weight(FontWeight::NORMAL)
-                .px(px(8.))
-                .h(px(if metadata {
-                    50.
-                } else if description {
-                    48.
+            let highlighted = !disabled
+                && if auto_highlight {
+                    Some(i) == active_cursor
                 } else {
-                    32.
-                }))
-                .when(wrap_description, |s| s.h_auto().min_h(px(48.)).py(px(6.)))
-                .rounded(px(if pop { 4. } else { 8. }))
-                .when(
-                    !disabled
-                        && i == self.cursor
-                        && (i != 0
-                            || pop
-                            || menu == Menu::Files
-                            || self.menu_navigated
-                            || (menu == Menu::Palette && query_empty)),
-                    |s| {
-                        s.bg(if pop {
-                            self.over()
-                        } else if project || command {
-                            self.project_form_selection()
-                        } else if self.state.options.light {
-                            self.surface()
-                        } else {
-                            self.over().opacity(0.40)
-                        })
-                    },
-                )
-                .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    if !disabled && (this.cursor != i || !this.menu_navigated) {
-                        this.menu_navigated = true;
-                        this.cursor = i;
-                        cx.notify();
-                    }
-                }));
+                    i == self.cursor
+                        && (i != 0 || pop || menu == Menu::Files || self.menu_navigated)
+                };
+            let mut choice = if matches!(item.action, Act::Copy(_)) {
+                let copy_title = item.title.clone();
+                let copy_action = item.action.clone();
+                row()
+                    .id(format!("choice-{i}"))
+                    .cursor_pointer()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.activate_item(&copy_title, copy_action.clone(), window, cx);
+                    }))
+            } else {
+                self.button_base(format!("choice-{i}"), item.action, cx)
+            }
+            .justify_start()
+            .w_full()
+            .gap(px(8.))
+            .font_weight(FontWeight::NORMAL)
+            .px(px(8.))
+            .h(px(if metadata {
+                50.
+            } else if description {
+                48.
+            } else {
+                32.
+            }))
+            .when(wrap_description, |s| s.h_auto().min_h(px(48.)).py(px(6.)))
+            .rounded(px(if pop { 4. } else { 8. }))
+            .when(highlighted, |s| {
+                s.bg(if pop {
+                    self.over()
+                } else if project || command {
+                    self.project_form_selection()
+                } else if self.state.options.light {
+                    self.surface()
+                } else {
+                    self.over().opacity(0.40)
+                })
+            })
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if !disabled && (this.cursor != i || !this.menu_navigated) {
+                    this.menu_navigated = true;
+                    this.cursor = i;
+                    cx.notify();
+                }
+            }));
             if plain_suggestion {
                 choice = choice.pl(px(16.));
             } else if let Some(id) = project_target {
@@ -1296,7 +1361,7 @@ impl Workspace {
                 .child(label)
                 .when(!wrap_description, |s| s.child(spacer()));
             if let Some(id) = project_target {
-                if self.cursor == i || self.project_pinned(id) {
+                if highlighted || self.cursor == i || self.project_pinned(id) {
                     choice = choice.child(self.project_pin_button(id, cx).id(("palette-pin", i)));
                 } else {
                     choice = choice.child(div().size(px(24.)).flex_none());

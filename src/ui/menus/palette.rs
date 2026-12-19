@@ -536,6 +536,38 @@ impl Workspace {
 }
 
 impl Workspace {
+    pub(super) fn latest_project_thread(&self, project_id: Id) -> Option<Id> {
+        self.state
+            .threads
+            .iter()
+            .filter(|t| {
+                t.section != Section::Archived
+                    && !t.unsent
+                    && !t.side_chat
+                    && t.project
+                        .is_some_and(|pid| self.project_group_id(pid) == project_id)
+            })
+            .max_by_key(|t| (t.latest_user_at.unwrap_or(t.updated), t.updated, t.id))
+            .map(|t| t.id)
+    }
+
+    pub(super) fn palette_project_id(&self, item: &Item) -> Option<Id> {
+        if !matches!(item.icon, "palette-project" | "palette-new") {
+            return None;
+        }
+        match item.action {
+            Act::New(Some(id)) => Some(id),
+            Act::Open(thread_id) if item.icon == "palette-project" => self
+                .state
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| t.project)
+                .map(|pid| self.project_group_id(pid)),
+            _ => None,
+        }
+    }
+
     pub(super) fn palette_items(
         &self,
         commands: Vec<(Item, &'static str)>,
@@ -748,13 +780,16 @@ impl Workspace {
                             } else {
                                 hint.take().unwrap()
                             };
+                            let action = self
+                                .latest_project_thread(p.id)
+                                .map_or(Act::New(Some(p.id)), Act::Open);
                             projects.push((
                                 score,
                                 Item {
                                     icon: "palette-project",
                                     title: p.label.to_owned(),
                                     hint: h,
-                                    action: Act::New(Some(p.id)),
+                                    action,
                                 },
                             ));
                         }
