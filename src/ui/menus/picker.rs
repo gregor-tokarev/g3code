@@ -190,17 +190,17 @@ pub(in crate::ui) const MODES: [(Permission, &str, &str); 4] = [
     ),
     (
         Permission::AcceptEdits,
-        "pencil-line",
+        "pen-line",
         "Auto-approve edits, ask before other actions.",
     ),
     (
         Permission::Auto,
-        "shield-check",
+        "sparkles",
         "Supported providers approve routine actions; others still ask.",
     ),
     (
         Permission::FullAccess,
-        "shield-off",
+        "lock-open",
         "Allow commands and edits without prompts.",
     ),
 ];
@@ -223,14 +223,15 @@ fn horizontal(bounds: Bounds<Pixels>, width: f32, viewport: f32) -> f32 {
     (unscale_px(bounds.right()) - width).clamp(5., (viewport - width - 5.).max(5.))
 }
 fn vertical(bounds: Bounds<Pixels>, height: f32, viewport: f32) -> f32 {
+    let min_top = 44f32.min((viewport - height - 8.).max(8.));
     let above = unscale_px(bounds.top()) - height - 4.;
     let below = unscale_px(bounds.bottom()) + 4.;
-    if above >= 8. {
+    if above >= min_top {
         above
     } else if below + height <= viewport - 8. {
         below
     } else {
-        8.
+        min_top
     }
 }
 
@@ -326,6 +327,26 @@ impl Workspace {
             .side
             .and_then(|id| self.side_selection(id))
             .unwrap_or_else(|| self.composer_selection())
+    }
+
+    pub(in crate::ui) fn permission_mode(permission: &Permission) -> (&'static str, &'static str) {
+        MODES
+            .iter()
+            .find(|(p, _, _)| p == permission)
+            .map_or((MODES[0].1, MODES[0].2), |(_, icon, description)| {
+                (*icon, *description)
+            })
+    }
+
+    pub(in crate::ui) fn permission_tooltip(&self, permission: &Permission) -> String {
+        let (_, description) = Self::permission_mode(permission);
+        let text = format!("Permissions: {}. {}", permission.label(), description);
+        let key = self.binding("composer.permissions");
+        if key.is_empty() {
+            text
+        } else {
+            format!("{text} · {}", shortcuts::label(key))
+        }
     }
 
     fn permission_index(&self) -> usize {
@@ -636,6 +657,7 @@ impl Workspace {
         if previous_layout.is_none() && self.model_picker.popup_scroll.offset().y != px(0.) {
             self.model_picker.popup_scroll.set_offset(Point::default());
         }
+        let docked_top = 44f32.min((h - 16.).max(5.));
         let mut catalog_height = 0.;
         let height = if setting.is_some() {
             // Keep the popup at its unfiltered height during a search, even
@@ -697,9 +719,9 @@ impl Workspace {
             catalog_height.min(limit.max(1.))
         } else if stacked {
             // Narrow windows stack a 224px model list over 256px of options.
-            224. + 256. + 45. + 2.
+            (224. + 256. + 45. + 2.).min(h - docked_top - 8.)
         } else {
-            393.
+            393f32.min(h - docked_top - 8.)
         }
         .min(h - 16.)
         .max(1.);
@@ -1459,6 +1481,30 @@ impl Workspace {
             .min_h_0()
             .when(show_rail, |s| s.child(rail))
             .child(models);
+        let left = if let Some(left) = beside {
+            left
+        } else if setting.is_some() {
+            // The settings picker opens at the start edge. Before shifting it
+            // into view, try the other edge of the same button.
+            let start = unscale_px(bounds.left()) - 1.;
+            let end = unscale_px(bounds.right()) + 1. - width;
+            let last = (w - width - 5.).max(5.);
+            if start - last > (5. - end).max(0.) {
+                end.clamp(5., last)
+            } else {
+                start.clamp(5., last)
+            }
+        } else if stacked
+            && self.unavailable_model(self.picker_selection())
+            && !self.model_picker.resting
+        {
+            5.
+        } else if stacked && self.model_picker.resting {
+            unscale_px(bounds.left()).clamp(5., (w - width - 5.).max(5.))
+        } else {
+            horizontal(bounds, width, w)
+        };
+        let access_right = left + width + 180. <= w;
         let body = if clipped {
             col()
                 .flex_1()
@@ -1490,7 +1536,7 @@ impl Workspace {
             catalog
         }
         .when(setting.is_none(), |s| {
-            s.child(self.effort_column(choices, stacked, cx))
+            s.child(self.effort_column(choices, stacked, access_right, cx))
         });
         let top = if beside.is_some() {
             // Use the edge that leaves more room alongside the trigger.
@@ -1524,31 +1570,10 @@ impl Workspace {
             }));
             if open_above { above.max(3.) } else { below }
         } else {
-            // Shift the docked popup over the composer on a short window.
-            (unscale_px(bounds.top()) - height - 4.).max(5.)
-        };
-        let left = if let Some(left) = beside {
-            left
-        } else if setting.is_some() {
-            // The settings picker opens at the start edge. Before shifting it
-            // into view, try the other edge of the same button.
-            let start = unscale_px(bounds.left()) - 1.;
-            let end = unscale_px(bounds.right()) + 1. - width;
-            let last = (w - width - 5.).max(5.);
-            if start - last > (5. - end).max(0.) {
-                end.clamp(5., last)
-            } else {
-                start.clamp(5., last)
-            }
-        } else if stacked
-            && self.unavailable_model(self.picker_selection())
-            && !self.model_picker.resting
-        {
-            5.
-        } else if stacked && self.model_picker.resting {
-            unscale_px(bounds.left()).clamp(5., (w - width - 5.).max(5.))
-        } else {
-            horizontal(bounds, width, w)
+            // Shift the docked popup over the composer on a short window,
+            // leaving room for the titlebar and window controls.
+            (unscale_px(bounds.top()) - height - 4.)
+                .clamp(docked_top, (h - height - 8.).max(docked_top))
         };
         surface = surface
             .w(px(width))
@@ -1566,6 +1591,26 @@ impl Workspace {
             .when(setting.is_none(), |s| {
                 s.child(self.picker_footer(permissions_open, cx))
             });
+        if setting.is_none() && focus == PickerFocus::AccessChoice {
+            surface = surface.child(
+                div()
+                    .id("access-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.model_picker.keyboard = false;
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.focus_picker(PickerFocus::Access, w, cx);
+                    })),
+            );
+        }
         if permissions_open {
             surface = surface
                 .child(
@@ -1574,6 +1619,13 @@ impl Workspace {
                         .absolute()
                         .inset_0()
                         .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.model_picker.keyboard = false;
+                            }),
+                        )
                         .on_click(cx.listener(|this, _, w, cx| {
                             cx.stop_propagation();
                             this.focus_picker(PickerFocus::Permissions, w, cx);
@@ -1591,7 +1643,13 @@ impl Workspace {
         surface
     }
 
-    fn effort_column(&self, choices: Vec<String>, stacked: bool, cx: &Context<Self>) -> Div {
+    fn effort_column(
+        &self,
+        choices: Vec<String>,
+        stacked: bool,
+        access_right: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let current = self.picker_selection();
         let unavailable = self.unavailable_model(current);
         let options = if unavailable {
@@ -1651,6 +1709,7 @@ impl Workspace {
                     .flex_none()
                     .px(px(8.))
                     .h(px(32.))
+                    .gap(px(6.))
                     .rounded(px(4.))
                     .cursor_pointer()
                     .aria_label(label.clone())
@@ -1661,10 +1720,15 @@ impl Workspace {
                     )
                     .hover(|s| s.bg(self.picker_highlight()))
                     .child(div().min_w_0().truncate().child(label))
-                    .child(spacer())
-                    .when(!chosen && default_effort.as_deref() == Some(effort), |r| {
-                        r.child(small().text_color(self.dim().opacity(0.7)).child("Default"))
+                    .when(default_effort.as_deref() == Some(effort), |r| {
+                        r.child(
+                            small()
+                                .flex_none()
+                                .text_color(self.dim().opacity(0.7))
+                                .child("Default"),
+                        )
                     })
+                    .child(spacer())
                     .when(chosen, |r| {
                         r.child(icon("check").size(px(14.)).text_color(self.fg()))
                     })
@@ -1701,7 +1765,15 @@ impl Workspace {
                         .child(div().line_height(px(18.)).child("Standard")),
                 )
                 .child(spacer())
-                .child(icon("chevron-right").size(px(14.)).text_color(self.dim()))
+                .child(
+                    icon(if access_right {
+                        "chevron-right"
+                    } else {
+                        "chevron-left"
+                    })
+                    .size(px(14.))
+                    .text_color(self.dim()),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.focus_picker(
@@ -1719,9 +1791,6 @@ impl Workspace {
                     .picker_surface("access-choices")
                     .w(px(168.))
                     .p(px(4.))
-                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                        this.focus_picker(PickerFocus::Access, window, cx);
-                    }))
                     .child(
                         row()
                             .id("standard-access")
@@ -1742,12 +1811,25 @@ impl Workspace {
                     );
                 entry = entry.child(
                     deferred(
-                        div().absolute().top_0().right_full().child(
-                            anchored()
-                                .anchor(Anchor::TopRight)
-                                .snap_to_window_with_margin(px(8.))
-                                .child(choice),
-                        ),
+                        div()
+                            .absolute()
+                            .top_0()
+                            .when(access_right, |s| s.left_full())
+                            .when(!access_right, |s| s.right_full())
+                            .child(
+                                anchored()
+                                    .anchor(if access_right {
+                                        Anchor::TopLeft
+                                    } else {
+                                        Anchor::TopRight
+                                    })
+                                    .offset(point(
+                                        px(if access_right { 12. } else { -4. }),
+                                        px(0.),
+                                    ))
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(choice),
+                            ),
                     )
                     .priority(5),
                 );
@@ -1948,49 +2030,57 @@ impl Workspace {
         } else {
             self.dim()
         };
-        let label = self.picker_selection().permission.label();
-        footer.child(spacer()).child(
-            row()
-                .id("model-permissions")
-                .relative()
-                .group("model-permissions")
-                .aria_label(format!("Permissions: {label}"))
-                .aria_expanded(permissions_open)
-                .h(px(28.))
-                .cursor_pointer()
-                .gap(px(6.))
-                .px(px(8.))
-                .text_color(color)
-                .rounded(px(6.))
-                .when(permissions_open, |s| s.bg(self.picker_highlight()))
-                .hover(|s| s.bg(self.picker_highlight()).text_color(self.fg()))
-                .child(
-                    icon(MODES[index].1)
-                        .size(px(14.))
-                        .text_color(color)
-                        .group_hover("model-permissions", |s| s.text_color(self.fg())),
+        let permission = &self.picker_selection().permission;
+        let label = permission.label();
+        let (glyph, description) = Self::permission_mode(permission);
+        let tip = self.permission_tooltip(permission);
+        let permissions_button = row()
+            .id("model-permissions")
+            .relative()
+            .group("model-permissions")
+            .aria_label(format!("Permissions: {label}"))
+            .aria_description(description)
+            .aria_expanded(permissions_open)
+            .h(px(28.))
+            .cursor_pointer()
+            .gap(px(6.))
+            .px(px(8.))
+            .text_color(color)
+            .rounded(px(6.))
+            .when(permissions_open, |s| s.bg(self.picker_highlight()))
+            .hover(|s| s.bg(self.picker_highlight()).text_color(self.fg()))
+            .child(
+                icon(glyph)
+                    .size(px(14.))
+                    .text_color(color)
+                    .group_hover("model-permissions", |s| s.text_color(self.fg())),
+            )
+            .child(label)
+            .child(
+                icon("chevron-up")
+                    .size(px(12.))
+                    .text_color(color)
+                    .group_hover("model-permissions", |s| s.text_color(self.fg())),
+            )
+            .when(focused, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .border_color(accent)
+                        .rounded(px(6.)),
                 )
-                .child(label)
-                .child(
-                    icon("chevron-up")
-                        .size(px(12.))
-                        .text_color(color)
-                        .group_hover("model-permissions", |s| s.text_color(self.fg())),
-                )
-                .when(focused, |r| {
-                    r.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .border_2()
-                            .border_color(accent)
-                            .rounded(px(6.)),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.focus_picker(PickerFocus::Mode(index), window, cx);
-                })),
-        )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.hint = None;
+                this.focus_picker(PickerFocus::Mode(index), window, cx);
+            }));
+        footer.child(spacer()).child(if permissions_open {
+            permissions_button
+        } else {
+            self.with_hint(permissions_button, "model-permissions", tip, true, cx)
+        })
     }
 }
