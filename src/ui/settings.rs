@@ -512,10 +512,13 @@ impl Workspace {
         let default = if self.state.options.onboarded {
             !self.pref_on("agents.configured", false)
         } else {
-            self.state
-                .providers
-                .iter()
-                .any(|p| p.name == name && p.installed && p.ready)
+            self.state.providers.iter().any(|p| {
+                p.name == name
+                    && p.installed
+                    && (p.ready
+                        || (welcome::PRIMARY.contains(&name)
+                            && !matches!(p.driver_name(), "Codex" | "Claude")))
+            })
         };
         self.pref_on(&format!("agent.{name}"), default)
     }
