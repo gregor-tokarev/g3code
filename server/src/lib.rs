@@ -2021,6 +2021,21 @@ impl Engine {
         }
         Ok(())
     }
+    fn clear_woke(&mut self, id: Id) {
+        if self
+            .state
+            .options
+            .preferences
+            .remove(&format!("woke.{id}"))
+            .is_some()
+        {
+            if let Err(err) = self.db.options(&self.state.options) {
+                self.emit(Event::Error(err.to_string()));
+            } else {
+                self.emit(Event::Snapshot(self.state.clone()));
+            }
+        }
+    }
     // Use the existing activity tick so a short snooze doesn't sit at "now"
     // until the next maintenance pass. Only scan the list at a deadline.
     fn wake_snoozed(&mut self) {
@@ -2035,9 +2050,24 @@ impl Engine {
             .filter(|t| t.section == Section::Snoozed && t.wake.is_some_and(|w| w <= time))
             .map(|t| t.id)
             .collect();
+        let mut woke = false;
         for id in ids {
-            if let Err(err) = self.edit(id, Edit::Organize(Section::Active, None)) {
+            match self.edit(id, Edit::Organize(Section::Active, None)) {
+                Ok(()) => {
+                    self.state
+                        .options
+                        .preferences
+                        .insert(format!("woke.{id}"), "true".to_owned());
+                    woke = true;
+                }
+                Err(err) => self.emit(Event::Error(err.to_string())),
+            }
+        }
+        if woke {
+            if let Err(err) = self.db.options(&self.state.options) {
                 self.emit(Event::Error(err.to_string()));
+            } else {
+                self.emit(Event::Snapshot(self.state.clone()));
             }
         }
         self.next_wake = self
@@ -2141,10 +2171,13 @@ impl Engine {
             t.snoozed_from = None;
             t.limit_resume = None;
             t.settled_at = None;
-            return self.save(t, None);
+            self.save(t, None)?;
+            self.clear_woke(id);
+            return Ok(());
         }
         let settling = matches!(edit, Edit::Organize(Section::Settled, _))
             && t.underlying_section() != Section::Settled;
+        let clear_woke = matches!(edit, Edit::Organize(..));
         match edit {
             Edit::Place { .. } => unreachable!(),
             Edit::Unpin => {
@@ -2182,7 +2215,14 @@ impl Engine {
                     "Finish the current turn and queue first"
                 );
                 t.clear_sessions();
-                return self.save(t, Some(Message::new(id, Role::Divider, "New session")));
+                let already_divided = self
+                    .db
+                    .history(id)?
+                    .last()
+                    .is_some_and(|m| matches!(m.role, Role::Divider) && m.text == "New session");
+                let divider =
+                    (!already_divided).then(|| Message::new(id, Role::Divider, "New session"));
+                return self.save(t, divider);
             }
             Edit::PlanWorktree(plan) => {
                 ensure!(
@@ -2543,10 +2583,14 @@ impl Engine {
                 self.state.threads.retain(|t| t.id != id);
                 self.terminals.close_thread(id);
                 self.emit(Event::Removed(id));
+                self.clear_woke(id);
                 return Ok(());
             }
         }
         self.save(t, None)?;
+        if clear_woke {
+            self.clear_woke(id);
+        }
         if settling && let Err(error) = self.run_project_action(id, true) {
             self.emit(Event::Error(format!(
                 "Could not run settle action. {error:#}"
@@ -2613,6 +2657,7 @@ impl Engine {
         }
         if t.running {
             self.enqueue(t, prompt)?;
+            self.clear_woke(id);
             if let Some(question) = self.runs.get(&id).and_then(|run| run.pending.clone()) {
                 return Ok(Event::QueuedBehindQuestion(key, question));
             }
@@ -2622,6 +2667,7 @@ impl Engine {
                 "Resume or remove the paused messages first"
             );
             self.launch_turn(t, prompt)?;
+            self.clear_woke(id);
         }
         Ok(Event::Accepted(key))
     }

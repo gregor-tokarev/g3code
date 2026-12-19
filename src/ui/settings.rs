@@ -387,14 +387,25 @@ impl Workspace {
         let Some(thread) = self.state.threads.iter().find(|t| t.id == id) else {
             return;
         };
-        if self.state.options.in_app_notifications && self.selected != Some(id) {
+        let active = window.is_window_active();
+        if self.state.options.in_app_notifications && active && self.selected != Some(id) {
             self.toast = Some(format!("{event} · {}", thread.title));
         }
-        if self.state.options.system_notifications && !window.is_window_active() {
+        let mode = self.preference(
+            "notifications",
+            if self.state.options.system_notifications {
+                "Notifications only"
+            } else {
+                "Off"
+            },
+        );
+        let sound = matches!(
+            mode,
+            "Sound only" | "Notifications with sound" | "Notifications and sound"
+        );
+        let notify = mode != "Off" && mode != "Sound only" && !active;
+        if sound || notify {
             let body = event.to_string();
-            let mode = self.preference("notifications", "Notifications only");
-            let sound = matches!(mode, "Sound only" | "Notifications with sound");
-            let notify = mode != "Sound only";
             std::thread::spawn(move || {
                 if sound {
                     #[cfg(target_os = "linux")]

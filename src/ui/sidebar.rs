@@ -98,6 +98,8 @@ struct CardIds {
     settled: SharedString,
     snooze: SharedString,
     snooze_hint: SharedString,
+    woke: SharedString,
+    woke_hint: SharedString,
     end: SharedString,
     settle_hint: SharedString,
     unsettle: SharedString,
@@ -122,6 +124,8 @@ fn card_ids(host: Option<EntityId>, id: Id) -> CardIds {
             settled: SharedString::from(format!("settled-{id}")),
             snooze: SharedString::from(format!("snooze-{id}")),
             snooze_hint: SharedString::from(format!("thread-control-snooze-{id}")),
+            woke: SharedString::from(format!("woke-{id}")),
+            woke_hint: SharedString::from(format!("thread-control-woke-{id}")),
             end: SharedString::from(format!("end-{id}")),
             settle_hint: SharedString::from(format!("thread-control-restore-settle-{id}")),
             unsettle: SharedString::from(format!("unsettle-{id}")),
@@ -154,12 +158,15 @@ struct SidebarRenderCtx<'a> {
     terminal_tint: Rgba,
     confirm_unpin: bool,
     has_any_unread: bool,
+    has_any_woke: bool,
     has_any_project_icon: bool,
     has_active_consoles: bool,
     local_machine: SharedString,
     scratch_label: SharedString,
     tr_now: SharedString,
     tr_settle: SharedString,
+    tr_woke: SharedString,
+    tr_dismiss_woke: SharedString,
     tr_wake_now: SharedString,
     tr_unsettle: SharedString,
     tr_unsent_draft: SharedString,
@@ -228,12 +235,15 @@ impl<'a> SidebarRenderCtx<'a> {
             terminal_tint: ws.terminal_tint(),
             confirm_unpin: prefs.get("confirm-unpin").is_some_and(|v| v == "true"),
             has_any_unread: has_pref_prefix(prefs, "unread."),
+            has_any_woke: has_pref_prefix(prefs, "woke."),
             has_any_project_icon: has_pref_prefix(prefs, "project.icon."),
             has_active_consoles: ws.consoles.iter().any(|c| c.process.is_some()),
             local_machine: SharedString::from(ws.desktop_host_name(cx)),
             scratch_label: SharedString::from(ws.scratch_project_name().to_owned()),
             tr_now: ws.tr("now"),
             tr_settle: ws.tr("Settle"),
+            tr_woke: ws.tr("Woke"),
+            tr_dismiss_woke: ws.tr("Dismiss Woke notification"),
             tr_wake_now: ws.tr("Wake thread now"),
             tr_unsettle: ws.tr("Un-settle thread"),
             tr_unsent_draft: ws.tr("Unsent draft"),
@@ -593,6 +603,98 @@ impl Workspace {
             )
             .on_click(|_, _, cx| cx.stop_propagation())
     }
+    fn dismiss_woke(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self
+            .state
+            .options
+            .preferences
+            .remove(&format!("woke.{id}"))
+            .is_some()
+        {
+            if self
+                .hint
+                .as_ref()
+                .is_some_and(|h| h.trigger == format!("thread-control-woke-{id}"))
+            {
+                self.hint = None;
+            }
+            self.save_settings();
+            cx.notify();
+        }
+    }
+    fn check_selected_woke_dismiss(&self, cx: &Context<Self>) -> Option<Id> {
+        if !self.loaded {
+            return None;
+        }
+        let current = (self.inbox.is_none()
+            && self.workflows.is_none()
+            && self.settings.is_none())
+        .then_some(self.selected)
+        .flatten();
+        let entity = cx.entity_id();
+        thread_local! {
+            static LAST_OPEN: std::cell::RefCell<HashMap<EntityId, Option<Id>>> =
+                std::cell::RefCell::new(HashMap::new());
+        }
+        let transitioned = LAST_OPEN.with(|cell| {
+            let mut map = cell.borrow_mut();
+            match map.get_mut(&entity) {
+                Some(prev) if *prev != current => {
+                    *prev = current;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    map.insert(entity, current);
+                    false
+                }
+            }
+        });
+        transitioned.then_some(current).flatten().filter(|&id| {
+            pref_uuid_lookup(&self.state.options.preferences, "woke.", id) == Some("true")
+        })
+    }
+    fn woke_badge(
+        &self,
+        id: Id,
+        woke_id: SharedString,
+        woke_hint: SharedString,
+        compact: bool,
+        ctx: &SidebarRenderCtx<'_>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let amber = ctx.pen;
+        let badge = row()
+            .id(woke_id)
+            .flex_none()
+            .h(px(if compact { 20. } else { 16. }))
+            .gap(px(4.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .when(compact, |r| r.text_size(px(12.)))
+            .font_weight(weight())
+            .text_color(amber)
+            .hover(|s| s.underline())
+            .aria_label(ctx.tr_dismiss_woke.clone())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.dismiss_woke(id, cx);
+            }))
+            .child(
+                icon("alarm-clock")
+                    .size(px(if compact { 12. } else { 16. }))
+                    .text_color(amber),
+            )
+            .child(ctx.tr_woke.clone());
+        self.with_hint(
+            badge,
+            woke_hint,
+            ctx.tr_dismiss_woke.to_string(),
+            true,
+            cx,
+        )
+    }
     fn click_thread(
         &mut self,
         id: Id,
@@ -606,6 +708,7 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.dismiss_woke(id, cx);
         let keyboard_row = self.thread_selection.keyboard_row == Some(id);
         self.thread_selection.clear();
         let already_open =
@@ -1073,6 +1176,14 @@ impl Workspace {
                 cx,
             )
         };
+        let woke = !draft
+            && if remote {
+                pref_uuid_lookup(&owner.state.options.preferences, "woke.", id) == Some("true")
+            } else {
+                ctx.has_any_woke
+                    && pref_uuid_lookup(&self.state.options.preferences, "woke.", id)
+                        == Some("true")
+            };
         if matches!(t.section, Section::Settled | Section::Snoozed) {
             if let Some(host) = host {
                 return self.compact_host_card(card, host, when.to_string(), cx);
@@ -1087,6 +1198,7 @@ impl Workspace {
                 || self.menu == Some(Menu::Thread(id))
                 || editing;
             let snoozed = t.section == Section::Snoozed;
+            let show_woke = !snoozed && woke;
             let highlighted = focused || hovered;
             let wake_color = ctx.wake_color;
             return col()
@@ -1161,91 +1273,124 @@ impl Workspace {
                             r.child(self.drag_badge(glyph, label, swept))
                         })
                         .when(!preview, |r| {
-                            r.child(
-                                row()
-                                    .relative()
-                                    .flex_none()
-                                    .min_w(px(32.))
-                                    .h(px(24.))
-                                    .justify_end()
-                                    .child(
-                                        row()
-                                            .text_size(px(12.))
-                                            .gap(px(4.))
-                                            .text_color(if snoozed {
-                                                wake_color
-                                            } else {
-                                                secondary
-                                            })
-                                            .group_hover(group.clone(), |s| s.invisible())
-                                            .when(hovered, |s| s.invisible())
-                                            .when(snoozed, |r| {
-                                                r.child(
-                                                    icon("alarm-clock")
-                                                        .size(px(12.))
-                                                        .text_color(wake_color),
-                                                )
-                                            })
-                                            .child(if snoozed {
-                                                snooze_remaining_at(t.wake, ctx.now)
-                                            } else {
-                                                when
-                                            }),
+                            let settled_controls = hovered || restoring;
+                            let unsettle_btn = self
+                                .button_base(ids.unsettle.clone(), Act::Settle(id, false), cx)
+                                .group("restore-thread")
+                                .when_some(restore.as_ref(), |s, h| {
+                                    s.track_focus(h)
+                                        .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
+                                })
+                                .w(px(if snoozed { 24. } else { 26. }))
+                                .h(px(24.))
+                                .p_0()
+                                .text_color(dim)
+                                .hover(move |s| s.text_color(fg))
+                                .when(!settled_controls, |s| {
+                                    s.opacity(0.).when(!show_woke, |s| {
+                                        s.group_hover(group.clone(), |s| s.opacity(1.))
+                                    })
+                                })
+                                .aria_label(if snoozed {
+                                    ctx.tr_wake_now.clone()
+                                } else {
+                                    ctx.tr_unsettle.clone()
+                                })
+                                .child(
+                                    icon(if snoozed {
+                                        "alarm-clock-off"
+                                    } else {
+                                        "undo-2"
+                                    })
+                                    .size(px(if snoozed { 12. } else { 14. }))
+                                    .text_color(dim)
+                                    .group_hover("restore-thread", move |s| s.text_color(fg)),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e, w, cx| {
+                                        this.press_thread(id, e, true, cx);
+                                        this.focus_thread_title(id, false, w, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .when(!snoozed, |button| {
+                                    self.with_hint(
+                                        button,
+                                        ids.restore_hint.clone(),
+                                        ctx.tr_unsettle.to_string(),
+                                        true,
+                                        cx,
                                     )
-                                    .child(
-                                        self.button_base(ids.unsettle, Act::Settle(id, false), cx)
-                                            .group("restore-thread")
-                                            .when_some(restore.as_ref(), |s, h| {
-                                                s.track_focus(h).focus_visible(|s| {
-                                                    s.shadow(ctx.snooze_ring.clone())
-                                                })
-                                            })
-                                            .w(px(if snoozed { 24. } else { 26. }))
+                                });
+                            if show_woke {
+                                let badge = self.woke_badge(
+                                    id,
+                                    ids.woke,
+                                    ids.woke_hint,
+                                    true,
+                                    ctx,
+                                    cx,
+                                );
+                                if settled_controls {
+                                    r.child(
+                                        row()
+                                            .relative()
+                                            .flex_none()
+                                            .min_w(px(32.))
                                             .h(px(24.))
-                                            .p_0()
-                                            .text_color(dim)
-                                            .hover(move |s| s.text_color(fg))
-                                            .when(!hovered && !restoring, |s| {
-                                                s.opacity(0.).group_hover(group, |s| s.opacity(1.))
-                                            })
-                                            .aria_label(if snoozed {
-                                                ctx.tr_wake_now.clone()
-                                            } else {
-                                                ctx.tr_unsettle.clone()
-                                            })
-                                            .child(
-                                                icon(if snoozed {
-                                                    "alarm-clock-off"
+                                            .gap(px(4.))
+                                            .justify_end()
+                                            .child(badge)
+                                            .child(unsettle_btn.flex_none().mr(px(-4.))),
+                                    )
+                                } else {
+                                    r.child(
+                                        row()
+                                            .relative()
+                                            .flex_none()
+                                            .min_w(px(32.))
+                                            .h(px(24.))
+                                            .justify_end()
+                                            .child(unsettle_btn.absolute().right(px(-4.)))
+                                            .child(badge),
+                                    )
+                                }
+                            } else {
+                                r.child(
+                                    row()
+                                        .relative()
+                                        .flex_none()
+                                        .min_w(px(32.))
+                                        .h(px(24.))
+                                        .justify_end()
+                                        .child(
+                                            row()
+                                                .text_size(px(12.))
+                                                .gap(px(4.))
+                                                .text_color(if snoozed {
+                                                    wake_color
                                                 } else {
-                                                    "undo-2"
+                                                    secondary
                                                 })
-                                                .size(px(if snoozed { 12. } else { 14. }))
-                                                .text_color(dim)
-                                                .group_hover("restore-thread", move |s| {
-                                                    s.text_color(fg)
+                                                .group_hover(group.clone(), |s| s.invisible())
+                                                .when(hovered, |s| s.invisible())
+                                                .when(snoozed, |r| {
+                                                    r.child(
+                                                        icon("alarm-clock")
+                                                            .size(px(12.))
+                                                            .text_color(wake_color),
+                                                    )
+                                                })
+                                                .child(if snoozed {
+                                                    snooze_remaining_at(t.wake, ctx.now)
+                                                } else {
+                                                    when
                                                 }),
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, e, w, cx| {
-                                                    this.press_thread(id, e, true, cx);
-                                                    this.focus_thread_title(id, false, w, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .when(!snoozed, |button| {
-                                                self.with_hint(
-                                                    button,
-                                                    ids.restore_hint,
-                                                    ctx.tr_unsettle.to_string(),
-                                                    true,
-                                                    cx,
-                                                )
-                                            })
-                                            .absolute()
-                                            .right(px(-4.)),
-                                    ),
-                            )
+                                        )
+                                        .child(unsettle_btn.absolute().right(px(-4.))),
+                                )
+                            }
                         }),
                 );
         }
@@ -1255,7 +1400,8 @@ impl Workspace {
             ctx.has_any_unread
                 && pref_uuid_lookup(&self.state.options.preferences, "unread.", id) == Some("true")
         };
-        let recede = !active && !draft && question.is_none() && (!unread || t.running);
+        let recede =
+            !active && !draft && question.is_none() && ((!unread && !woke) || t.running);
         let can_snooze = !draft && !question.is_some_and(chat::inline_approval);
         let snooze_open = !remote && can_snooze && self.menu == Some(Menu::Snooze(id));
         let origin = self
@@ -1294,8 +1440,20 @@ impl Workspace {
                 .when(pinned && !after_mark, |r| r.child(pin()))
         });
         let result = unread && !draft && !t.running && preparing.is_none();
+        let failed = result && t.last_error == Some(true);
+        let show_woke = woke
+            && !draft
+            && !t.running
+            && preparing.is_none()
+            && question.is_none()
+            && !failed;
         let status_badge = (!draft
-            && (question.is_some() || t.running || preparing.is_some() || result))
+            && (question.is_some()
+                || t.running
+                || preparing.is_some()
+                || failed
+                || (show_woke && remote)
+                || (!show_woke && result)))
             .then(|| {
                 let light = ctx.light;
                 let (glyph, label, color) = match question {
@@ -1309,11 +1467,12 @@ impl Workspace {
                         self.tr("Input"),
                         rgb(if light { 0x4f39f6 } else { 0xa3b3ff }),
                     ),
-                    None if result && t.last_error == Some(true) => (
+                    None if failed => (
                         "circle-alert",
                         self.tr("Failed"),
                         rgb(if light { 0xe7000b } else { 0xfb414a }),
                     ),
+                    None if show_woke => ("alarm-clock", ctx.tr_woke.clone(), ctx.pen),
                     None if result => (
                         "circle-check",
                         self.tr("Done"),
@@ -1388,149 +1547,176 @@ impl Workspace {
                 (false, false) => 60.,
             };
             let has_badge = status_badge.is_some();
-            row()
-                .relative()
-                .justify_end()
-                .flex_none()
-                .map(|r| {
-                    if draft {
-                        r.w(px(20.))
-                    } else if show_controls {
-                        r.w(px(action_width))
-                    } else if has_badge {
-                        r.min_w(px(36.))
-                    } else {
-                        r.w(px(36.))
-                    }
+            let woke_inline = show_woke && show_controls && !snooze_open;
+            let action_controls = row()
+                .when(!woke_inline, |r| {
+                    r.absolute().right(px(if draft { 0. } else { -4. }))
                 })
-                .h(px(16.))
-                .when(!draft && !show_controls, |r| {
-                    if let Some(badge) = status_badge {
-                        r.child(badge.group_hover(group.clone(), |s| s.invisible()))
-                    } else if !layout.lines[layout::HIDDEN].contains(&Item::Time) {
-                        r.child(
-                            div()
-                                .group_hover(group.clone(), |s| s.invisible())
-                                .child(when),
-                        )
+                .when(woke_inline, |r| r.flex_none().mr(px(-4.)))
+                // A hidden parent drops its children from GPUI's Tab order.
+                .when(!show_controls, |r| {
+                    r.opacity(0.).when(!show_woke, |r| {
+                        r.group_hover(group.clone(), |s| s.opacity(1.))
+                    })
+                })
+                .when(draft || follow_up, |r| r.child(discard()))
+                .when(!draft, |r| {
+                    let r = if can_snooze {
+                        let bounds = origin.map(|o| o.bounds.clone()).unwrap_or_default();
+                        let keyboard_bounds = bounds.clone();
+                        let clock = row()
+                            .id(ids.snooze)
+                            .group("snooze-thread")
+                            .when_some(clock_focus.as_ref(), |r, focus| {
+                                r.track_focus(focus)
+                                    .rounded(px(6.))
+                                    .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
+                            })
+                            .relative()
+                            .w(px(24.))
+                            .h(px(20.))
+                            .justify_center()
+                            .cursor_pointer()
+                            .aria_label(ctx.tr_snooze_thread.clone())
+                            .on_key_down(cx.listener(
+                                move |this, e: &KeyDownEvent, w, cx| {
+                                    if e.keystroke.key == "down"
+                                        && !e.keystroke.modifiers.modified()
+                                    {
+                                        cx.stop_propagation();
+                                        w.prevent_default();
+                                        this.open_clock_menu(
+                                            id,
+                                            keyboard_bounds.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(Self::clock_anchor(
+                                bounds.clone(),
+                                snooze_open || clock_hover,
+                                cx,
+                            ))
+                            .child(
+                                icon("clock")
+                                    .size(px(12.))
+                                    .text_color(if clock_hover { fg } else { dim })
+                                    .group_hover("snooze-thread", move |s| s.text_color(fg)),
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.open_clock_menu(id, bounds.clone(), w, cx);
+                            }));
+                        r.child(self.with_hint(
+                            clock,
+                            ids.snooze_hint,
+                            ctx.tr_snooze_thread.to_string(),
+                            true,
+                            cx,
+                        ))
                     } else {
                         r
-                    }
-                })
-                .child(
-                    row()
-                        .absolute()
-                        .right(px(if draft { 0. } else { -4. }))
-                        // A hidden parent drops its children from GPUI's Tab order.
-                        .when(!show_controls, |r| {
-                            r.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
-                        })
-                        .when(draft || follow_up, |r| r.child(discard()))
-                        .when(!draft, |r| {
-                            let r = if can_snooze {
-                                let bounds = origin.map(|o| o.bounds.clone()).unwrap_or_default();
-                                let keyboard_bounds = bounds.clone();
-                                let clock = row()
-                                    .id(ids.snooze)
-                                    .group("snooze-thread")
-                                    .when_some(clock_focus.as_ref(), |r, focus| {
-                                        r.track_focus(focus)
-                                            .rounded(px(6.))
-                                            .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
-                                    })
-                                    .relative()
-                                    .w(px(24.))
-                                    .h(px(20.))
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .aria_label(ctx.tr_snooze_thread.clone())
-                                    .on_key_down(cx.listener(
-                                        move |this, e: &KeyDownEvent, w, cx| {
-                                            if e.keystroke.key == "down"
-                                                && !e.keystroke.modifiers.modified()
-                                            {
-                                                cx.stop_propagation();
-                                                w.prevent_default();
-                                                this.open_clock_menu(
-                                                    id,
-                                                    keyboard_bounds.clone(),
-                                                    w,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(Self::clock_anchor(
-                                        bounds.clone(),
-                                        snooze_open || clock_hover,
-                                        cx,
-                                    ))
-                                    .child(
-                                        icon("clock")
-                                            .size(px(12.))
-                                            .text_color(if clock_hover { fg } else { dim })
-                                            .group_hover("snooze-thread", move |s| {
-                                                s.text_color(fg)
-                                            }),
-                                    )
-                                    .on_click(cx.listener(move |this, _, w, cx| {
+                    };
+                    r.child(
+                        self.with_hint(
+                            self.button_base(ids.end, Act::Settle(id, true), cx)
+                                .group("end-thread")
+                                .when_some(settle.as_ref(), |r, focus| {
+                                    r.track_focus(focus)
+                                        .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
+                                })
+                                .aria_label(ctx.tr_settle_thread.clone())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e, _, cx| {
+                                        this.press_thread(id, e, true, cx);
                                         cx.stop_propagation();
-                                        this.open_clock_menu(id, bounds.clone(), w, cx);
-                                    }));
-                                r.child(self.with_hint(
-                                    clock,
-                                    ids.snooze_hint,
-                                    ctx.tr_snooze_thread.to_string(),
-                                    true,
-                                    cx,
-                                ))
-                            } else {
-                                r
-                            };
-                            r.child(
-                                self.with_hint(
-                                    self.button_base(ids.end, Act::Settle(id, true), cx)
-                                        .group("end-thread")
-                                        .when_some(settle.as_ref(), |r, focus| {
-                                            r.track_focus(focus).focus_visible(|s| {
-                                                s.shadow(ctx.snooze_ring.clone())
-                                            })
-                                        })
-                                        .aria_label(ctx.tr_settle_thread.clone())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, e, _, cx| {
-                                                this.press_thread(id, e, true, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .h(px(20.))
-                                        .px(px(6.))
-                                        .gap(px(4.))
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::NORMAL)
+                                    }),
+                                )
+                                .h(px(20.))
+                                .px(px(6.))
+                                .gap(px(4.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(dim)
+                                .hover(move |s| s.text_color(fg))
+                                .child(
+                                    icon("check")
+                                        .size(px(14.))
                                         .text_color(dim)
-                                        .hover(move |s| s.text_color(fg))
-                                        .child(
-                                            icon("check")
-                                                .size(px(14.))
-                                                .text_color(dim)
-                                                .group_hover("end-thread", move |s| {
-                                                    s.text_color(fg)
-                                                }),
-                                        )
-                                        .child(ctx.tr_settle.clone()),
-                                    ids.settle_hint,
-                                    ctx.tr_settle_thread.to_string(),
-                                    true,
-                                    cx,
-                                ),
+                                        .group_hover("end-thread", move |s| s.text_color(fg)),
+                                )
+                                .child(ctx.tr_settle.clone()),
+                            ids.settle_hint,
+                            ctx.tr_settle_thread.to_string(),
+                            true,
+                            cx,
+                        ),
+                    )
+                });
+            if show_woke {
+                if woke_inline {
+                    row()
+                        .relative()
+                        .justify_end()
+                        .flex_none()
+                        .gap(px(4.))
+                        .h(px(16.))
+                        .child(self.woke_badge(id, ids.woke, ids.woke_hint, false, ctx, cx))
+                        .child(action_controls)
+                } else if show_controls {
+                    row()
+                        .relative()
+                        .justify_end()
+                        .flex_none()
+                        .w(px(action_width))
+                        .h(px(16.))
+                        .child(action_controls)
+                } else {
+                    row()
+                        .relative()
+                        .justify_end()
+                        .flex_none()
+                        .min_w(px(36.))
+                        .h(px(16.))
+                        .child(action_controls)
+                        .child(self.woke_badge(id, ids.woke, ids.woke_hint, false, ctx, cx))
+                }
+            } else {
+                row()
+                    .relative()
+                    .justify_end()
+                    .flex_none()
+                    .map(|r| {
+                        if draft {
+                            r.w(px(20.))
+                        } else if show_controls {
+                            r.w(px(action_width))
+                        } else if has_badge {
+                            r.min_w(px(36.))
+                        } else {
+                            r.w(px(36.))
+                        }
+                    })
+                    .h(px(16.))
+                    .when(!draft && !show_controls, |r| {
+                        if let Some(badge) = status_badge {
+                            r.child(badge.group_hover(group.clone(), |s| s.invisible()))
+                        } else if !layout.lines[layout::HIDDEN].contains(&Item::Time) {
+                            r.child(
+                                div()
+                                    .group_hover(group.clone(), |s| s.invisible())
+                                    .child(when),
                             )
-                        }),
-                )
+                        } else {
+                            r
+                        }
+                    })
+                    .child(action_controls)
+            }
         };
         let mut title = if let Some(job) = preparing {
             job.title.clone()
@@ -2120,6 +2306,27 @@ impl Workspace {
             .px(px(8.))
             .pt(px(2.))
             .gap(px(2.));
+        if let Some(woke_id) = self.check_selected_woke_dismiss(cx) {
+            let pending = std::cell::Cell::new(Some(woke_id));
+            let weak = cx.weak_entity();
+            list = list.child(
+                canvas(
+                    move |_, _, cx| {
+                        if let Some(id) = pending.take() {
+                            let weak = weak.clone();
+                            cx.defer(move |cx| {
+                                if let Some(ws) = weak.upgrade() {
+                                    ws.update(cx, |this, cx| this.dismiss_woke(id, cx));
+                                }
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
         let visible = self.sidebar_cards(others);
         let boring_has_projects = self.state.options.group_by_project
             && self
