@@ -9,7 +9,7 @@ pub(super) struct ProviderState {
     pub(super) focus: Option<FocusHandle>,
     pub(super) reveal: bool,
     pub(super) removing: Option<String>,
-    name: String,
+    pub(super) name: String,
     fields: BTreeMap<String, String>,
     keys: Vec<String>,
     loaded: bool,

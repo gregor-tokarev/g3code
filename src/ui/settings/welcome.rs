@@ -446,7 +446,7 @@ impl Workspace {
         }
     }
 
-    pub(in crate::ui) fn welcome_page(&self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(in crate::ui) fn welcome_page(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let ready = self
             .state
             .providers

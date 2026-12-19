@@ -719,7 +719,7 @@ impl Workspace {
             catalog_height.min(limit.max(1.))
         } else if stacked {
             // Narrow windows stack a 224px model list over 256px of options.
-            (224. + 256. + 45. + 2.).min(h - docked_top - 8.)
+            (224.0_f32 + 256. + 45. + 2.).min(h - docked_top - 8.)
         } else {
             393f32.min(h - docked_top - 8.)
         }
