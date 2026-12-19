@@ -13,9 +13,9 @@ pub(in crate::ui) enum Operation {
 impl Operation {
     pub(in crate::ui) fn applies(self, t: &Thread) -> bool {
         match self {
-            Self::Settle => t.underlying_section() != Section::Settled,
+            Self::Settle => t.section != Section::Settled,
             Self::Unpin => t.underlying_section() == Section::Pinned,
-            Self::MarkUnread => !t.running && t.has_completed_run == Some(true),
+            Self::MarkUnread => !t.running,
             _ => true,
         }
     }
@@ -105,23 +105,19 @@ impl Selection {
         self.targets.len()
     }
 
-    fn toggle(&mut self, id: Id, open: Option<Id>) {
-        if self.marked.is_empty()
-            && let Some(other) = open.filter(|current| *current != id)
-        {
-            self.mark(other);
-        }
+    fn toggle(&mut self, id: Id) {
         if !self.contains(id) {
             self.mark(id);
             self.anchor = Some(id);
         } else {
             self.marked.remove(&id);
-            self.anchor.take_if(|a| *a == id);
         }
     }
 
     fn range(&mut self, id: Id, open: Option<Id>, order: &[Id]) {
-        let anchor = if self.is_empty() { open } else { self.anchor };
+        let anchor = self
+            .anchor
+            .or_else(|| self.is_empty().then_some(open).flatten());
         let index = |id| order.iter().position(|row| *row == id);
         if let (Some(a), Some(b)) = (anchor.and_then(index), index(id)) {
             for &row in &order[a.min(b)..=a.max(b)] {
@@ -163,7 +159,7 @@ impl Workspace {
         self.thread_selection.keyboard_row = None;
         self.thread_selection.pointer_row = Some(id);
         if toggle {
-            self.thread_selection.toggle(id, open);
+            self.thread_selection.toggle(id);
         } else {
             self.thread_selection.range(id, open, &order);
         }
@@ -171,26 +167,29 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn prepare_thread_menu(&mut self, menu: Menu, cx: &App) {
-        let selection = &mut self.thread_selection;
         match menu {
             Menu::Thread(id) => {
-                selection.dismiss();
-                selection.menu_row = Some(id);
-                if selection.contains(id) && !self.thread_search.active(cx) {
-                    selection.targets = self
+                self.thread_selection.dismiss();
+                self.thread_selection.menu_row = Some(id);
+                if self.thread_selection.contains(id) && !self.thread_search.active(cx) {
+                    let visible: HashSet<_> = self.shortcut_rows().into_iter().collect();
+                    self.thread_selection.targets = self
                         .state
                         .threads
                         .iter()
                         .filter(|t| {
-                            !t.unsent && t.section != Section::Archived && selection.contains(t.id)
+                            !t.unsent
+                                && t.section != Section::Archived
+                                && visible.contains(&t.id)
+                                && self.thread_selection.contains(t.id)
                         })
                         .map(|t| t.id)
                         .collect();
                 }
             }
             Menu::ConfirmSelection(_) => {}
-            Menu::Field(Field::Wake(id)) if selection.menu_row == Some(id) => {}
-            _ => selection.dismiss(),
+            Menu::Field(Field::Wake(id)) if self.thread_selection.menu_row == Some(id) => {}
+            _ => self.thread_selection.dismiss(),
         }
     }
 
@@ -234,20 +233,17 @@ impl Workspace {
                 Act::Menu(Menu::Snooze(id)),
             );
         }
-        let unread = count(MarkUnread);
-        if unread > 0 {
-            add(
-                "circle",
-                &format!("Mark unread ({unread})"),
-                "",
-                action(MarkUnread),
-            );
-        }
         add(
             "refresh-cw",
             &format!("Regenerate titles ({n})"),
             "",
             action(Regenerate),
+        );
+        add(
+            "circle",
+            &format!("Mark unread ({n})"),
+            "",
+            action(MarkUnread),
         );
         add("trash", &format!("Delete ({n})"), "", action(Delete));
     }
@@ -294,6 +290,7 @@ impl Workspace {
         self.thread_selection.clear();
         // Process the open thread last so advancing skips the other moved rows.
         ids.sort_by_key(|id| Some(*id) == self.selected);
+        let changed = !ids.is_empty();
         for id in ids {
             match op {
                 Settle => self.organize_thread(id, Section::Settled, None, true),
@@ -309,7 +306,7 @@ impl Workspace {
                 }
             }
         }
-        if op == MarkUnread {
+        if op == MarkUnread && changed {
             self.save_settings();
         }
     }
