@@ -93,6 +93,7 @@ impl Workspace {
         self.panel_state.files.show_folder(path.clone(), path);
         self.panel_state.files.show_search = first && !crumb;
         self.panel_state.files.return_crumb = crumb.then_some(0);
+        self.remember_panels();
     }
 
     pub(super) fn visit_crumb(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -144,6 +145,7 @@ impl Workspace {
             self.panel_state.request_focus = first;
             self.panel = Some(Panel::Files);
         }
+        self.remember_panels();
         cx.notify();
     }
 
@@ -297,6 +299,7 @@ impl Workspace {
                 self.close_tab(panel, window, cx);
             }
         }
+        self.remember_panels();
         cx.notify();
     }
 
@@ -586,6 +589,7 @@ impl Workspace {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.hint = None;
         if !matches!(target, Location::Entry(..)) {
             self.panel_state.files.active = None;
         }
@@ -666,7 +670,14 @@ impl Workspace {
                     } else {
                         "Mute tab"
                     };
-                    rows.push((action.into(), Mute(id)));
+                    rows.push((
+                        action.into(),
+                        if browser.url.is_empty() && browser.file.is_none() {
+                            Disabled
+                        } else {
+                            Mute(id)
+                        },
+                    ));
                 }
                 if let Panel::Side(id) = *panel {
                     rows.push(("Open in main view".into(), MainView(id)));
@@ -814,6 +825,7 @@ impl Workspace {
             Choice::Keep => {
                 if let Location::Tab(_, Some(path)) = &state.menu.target {
                     state.keep_tab(&path.clone());
+                    self.remember_panels();
                 }
             }
             Choice::Close(group) => self.close_file_tabs(group, window, cx),

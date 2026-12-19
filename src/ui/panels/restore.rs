@@ -8,6 +8,8 @@ use std::path::{Component, Path};
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) enum Tab {
     Side(Id),
+    Browser(Id),
+    Terminal(Id),
     Device,
     Launcher,
     Diff,
@@ -23,6 +25,9 @@ impl Tab {
     fn saved(panel: Panel) -> Option<Self> {
         match panel {
             Panel::Side(id) => Some(Self::Side(id)),
+            Panel::BrowserTab(id) => Some(Self::Browser(id)),
+            Panel::TerminalTab(group) => Some(Self::Terminal(group)),
+            Panel::Device => Some(Self::Device),
             Panel::Launcher => Some(Self::Launcher),
             Panel::Diff => Some(Self::Diff),
             Panel::Files => Some(Self::Files),
@@ -37,6 +42,8 @@ impl Tab {
     pub(super) fn panel(self) -> Panel {
         match self {
             Self::Side(id) => Panel::Side(id),
+            Self::Browser(id) => Panel::BrowserTab(id),
+            Self::Terminal(group) => Panel::TerminalTab(group),
             Self::Device => Panel::Device,
             Self::Launcher => Panel::Launcher,
             Self::Diff => Panel::Diff,
@@ -84,11 +91,31 @@ impl Review {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedBrowser {
+    id: Id,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chosen: Option<(String, Option<PathBuf>)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedTerminal {
+    group: Id,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shells: Vec<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<Id>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Layout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pull: Option<(String, String)>,
     cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width: Option<f32>,
     tabs: Vec<Tab>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<(Tab, Option<PathBuf>)>,
@@ -96,6 +123,10 @@ struct Layout {
     visible: bool,
     #[serde(default)]
     maximized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    browsers: Vec<SavedBrowser>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    terminals: Vec<SavedTerminal>,
     paths: Vec<PathBuf>,
     temporary: Option<PathBuf>,
     document: Option<PathBuf>,
@@ -146,6 +177,9 @@ pub(super) struct Navigation {
     pub(super) returning: Option<(PathBuf, PathBuf)>,
     pub(super) from_tab: bool,
     reads: HashSet<u64>,
+    pub(super) refreshing: HashMap<u64, (Id, PathBuf)>,
+    pub(super) silent_refresh: bool,
+    pub(super) overwrite_reads: HashMap<u64, (Id, PathBuf, String)>,
 }
 
 mod closed;
@@ -279,7 +313,11 @@ impl Navigation {
         let path = self.path(id);
         // Opening the surface chooser is a visible panel state in its own
         // right. It has no tab until a surface has been picked.
-        if layout.tabs.is_empty() && layout.last != Some(Tab::Launcher) && !layout.maximized {
+        if layout.tabs.is_empty()
+            && layout.last != Some(Tab::Launcher)
+            && !layout.maximized
+            && layout.width.is_none()
+        {
             if path.exists() {
                 std::fs::remove_file(path)?;
             }
@@ -347,6 +385,43 @@ impl Workspace {
         serial: Option<u64>,
         event: &mut api::Event,
     ) -> Option<bool> {
+        if let Some(serial) = serial
+            && let Some((owner, path, local_text)) =
+                self.panel_state.navigation.overwrite_reads.remove(&serial)
+        {
+            match event {
+                api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, fresh_hash))
+                    if *ev_id == owner && *ev_path == path =>
+                {
+                    self.finish_overwrite_save(owner, path, local_text, fresh_hash.clone());
+                }
+                api::Event::Error(reason) => {
+                    if let Some(doc) = self.docs.get_mut(&owner) {
+                        doc.autosave.clear_overwriting();
+                    }
+                    self.toast = Some(reason.clone());
+                }
+                _ => {
+                    if let Some(doc) = self.docs.get_mut(&owner) {
+                        doc.autosave.clear_overwriting();
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(serial) = serial
+            && let Some((owner, path)) = self.panel_state.navigation.refreshing.remove(&serial)
+        {
+            if let api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, _)) = event
+                && *ev_id == owner
+                && *ev_path == path
+            {
+                let temporary = self.panel_state.files.preview_tab.as_ref() == Some(&path);
+                self.panel_state.navigation.silent_refresh = true;
+                return Some(temporary);
+            }
+            return None;
+        }
         let nav = &mut self.panel_state.navigation;
         let Some(serial) = serial.filter(|s| nav.reads.remove(s)) else {
             return Some(false);
@@ -447,6 +522,17 @@ impl Workspace {
             self.cancel_file_open();
         }
         let state = &mut self.panel_state;
+        let dropped: Vec<Id> = state
+            .browser_owners
+            .iter()
+            .filter_map(|(&bid, &owner)| (owner == id).then_some(bid))
+            .collect();
+        for bid in dropped {
+            state.browser_owners.remove(&bid);
+            state.background_browsers.remove(&bid);
+            state.pending_browsers.remove(&bid);
+            state.last_browser_url.remove(&bid);
+        }
         let _ = std::fs::remove_file(state.navigation.path(id));
         let nav = &mut state.navigation;
         let old_count = nav.closed.len();
@@ -544,22 +630,96 @@ impl Workspace {
                 eprintln!("Could not remember local file selections. {err}");
             }
         }
+        let active_tab = self
+            .panel
+            .filter(|panel| *panel != Panel::Launcher)
+            .map(|panel| state.tab(panel));
+        let mut live_tabs = state.tabs.clone();
+        if let Some(tab) = active_tab
+            && !live_tabs.contains(&tab)
+        {
+            live_tabs.push(tab);
+        }
+        let mut live_order = state.tab_order.clone();
+        if let Some(tab) = active_tab
+            && !matches!(tab, Panel::Files | Panel::Document)
+            && !live_order.iter().any(|(panel, _)| *panel == tab)
+        {
+            live_order.push((tab, None));
+        }
+        let browsers = live_tabs
+            .iter()
+            .filter_map(|panel| {
+                let Panel::BrowserTab(bid) = *panel else {
+                    return None;
+                };
+                let bookmark = state
+                    .browser_tab(bid)
+                    .map(browser::Browser::bookmark)
+                    .or_else(|| state.pending_browsers.get(&bid).map(|b| browser::Bookmark {
+                        chosen: b.chosen.clone(),
+                        url: b.url.clone(),
+                        file: None,
+                    }))
+                    .unwrap_or_default();
+                let url = if bookmark.file.is_some() {
+                    String::new()
+                } else {
+                    bookmark.url
+                };
+                Some(SavedBrowser {
+                    id: bid,
+                    url,
+                    chosen: bookmark.chosen,
+                })
+            })
+            .collect();
+        let terminals = live_tabs
+            .iter()
+            .filter_map(|panel| {
+                let Panel::TerminalTab(group) = *panel else {
+                    return None;
+                };
+                let mut shells: Vec<Id> = self
+                    .consoles
+                    .iter()
+                    .filter(|c| c.thread == *id && c.in_panel && c.group == group)
+                    .map(|c| c.id)
+                    .collect();
+                if shells.is_empty()
+                    && let Some(saved) = state.restored_terminals.get(&group)
+                {
+                    shells = saved.clone();
+                }
+                Some(SavedTerminal {
+                    group,
+                    shells,
+                    active: state.terminal_members.get(&group).copied(),
+                })
+            })
+            .collect();
         let layout = Layout {
             pull: self
                 .pull_preview
                 .as_ref()
-                .filter(|_| state.tabs.contains(&Panel::PullRequest))
+                .filter(|_| live_tabs.contains(&Panel::PullRequest))
                 .map(|p| (p.url.clone(), p.tab.to_owned())),
             cwd: cwd.clone(),
-            tabs: state.tabs.iter().copied().filter_map(Tab::saved).collect(),
-            order: state
-                .tab_order
+            width: state.width,
+            tabs: live_tabs.iter().copied().filter_map(Tab::saved).collect(),
+            order: live_order
                 .iter()
                 .filter_map(|(panel, path)| Some((Tab::saved(*panel)?, path.clone())))
                 .collect(),
-            last: self.panel.or(state.last).and_then(Tab::saved),
+            last: self
+                .panel
+                .or(state.last)
+                .map(|panel| state.tab(panel))
+                .and_then(Tab::saved),
             visible: self.panel.is_some(),
             maximized: state.maximized,
+            browsers,
+            terminals,
             paths: state.files.tabs.clone(),
             temporary: state.files.preview_tab.clone(),
             folder: state
@@ -645,18 +805,22 @@ impl Workspace {
                 .collect();
         }
         let Ok(data) = std::fs::read(state.navigation.path(id)) else {
+            self.attach_live_panel_terminals(id);
             return;
         };
         let Ok(layout) = serde_json::from_slice::<Layout>(&data) else {
+            self.attach_live_panel_terminals(id);
             return;
         };
         if layout.cwd != cwd {
+            self.attach_live_panel_terminals(id);
             return;
         }
         self.review_repository = layout
             .repository
             .filter(|path| self.review_roots().contains(path));
         let state = &mut self.panel_state;
+        state.width = layout.width.filter(|w| (360.0..=2400.0).contains(w));
         state.maximized = layout.maximized;
         state.files.tabs = layout
             .paths
@@ -755,7 +919,7 @@ impl Workspace {
             .into_iter()
             .map(Tab::panel)
             .filter(|tab| match tab {
-                Panel::Launcher | Panel::Device => false,
+                Panel::Launcher => false,
                 Panel::PullRequest => layout
                     .pull
                     .as_ref()
@@ -770,6 +934,53 @@ impl Workspace {
         // Older layouts hid all document tabs when a folder was selected.
         if !state.files.tabs.is_empty() && !state.tabs.contains(&Panel::Document) {
             state.tabs.push(Panel::Document);
+        }
+        let saved_browsers: HashMap<Id, SavedBrowser> = layout
+            .browsers
+            .into_iter()
+            .map(|entry| (entry.id, entry))
+            .collect();
+        for panel in &state.tabs {
+            let Panel::BrowserTab(bid) = *panel else {
+                continue;
+            };
+            state.browser_owners.insert(bid, id);
+            if !state.background_browsers.contains_key(&bid) {
+                let saved = saved_browsers.get(&bid);
+                let url = saved.map_or_else(String::new, |entry| entry.url.clone());
+                let chosen = saved.and_then(|entry| entry.chosen.clone());
+                let mut browser = browser::Browser::default();
+                browser.url = url.clone();
+                state.background_browsers.insert(bid, browser);
+                if !url.is_empty() {
+                    state.pending_browsers.insert(
+                        bid,
+                        browser::Bookmark {
+                            chosen,
+                            url,
+                            file: None,
+                        },
+                    );
+                }
+            }
+        }
+        for saved in layout.terminals {
+            if let Some(active) = saved.active {
+                state.terminal_members.insert(saved.group, active);
+            }
+            let mut matched = false;
+            for console in self.consoles.iter_mut() {
+                if console.thread == id
+                    && (console.group == saved.group || saved.shells.contains(&console.id))
+                {
+                    console.in_panel = true;
+                    console.group = saved.group;
+                    matched = true;
+                }
+            }
+            if !matched && !saved.shells.is_empty() {
+                state.restored_terminals.insert(saved.group, saved.shells);
+            }
         }
         // An ordering hint may reorder known tabs, never add an unknown file.
         state.tab_order = layout
@@ -790,10 +1001,32 @@ impl Workspace {
                     }
             })
             .collect();
-        state.last = layout
+        self.attach_live_panel_terminals(id);
+        let state = &mut self.panel_state;
+        let mut saved_last = layout
             .last
             .map(Tab::panel)
             .filter(|p| *p == Panel::Launcher || state.tabs.contains(p));
+        if saved_last.is_none() && layout.visible {
+            saved_last = state
+                .tab_order
+                .first()
+                .map(|(p, _)| *p)
+                .or_else(|| state.tabs.first().copied())
+                .or(Some(Panel::Launcher));
+        }
+        state.last = match saved_last {
+            Some(Panel::BrowserTab(bid)) => {
+                state.activate_browser(bid);
+                state.request_focus = false;
+                Some(Panel::Browser)
+            }
+            Some(Panel::TerminalTab(group)) => {
+                state.terminal_group = Some(group);
+                Some(Panel::Terminal)
+            }
+            other => other,
+        };
         state.navigation.files =
             state.tabs.contains(&Panel::Files) || state.tabs.contains(&Panel::Document);
         if state.tabs.contains(&Panel::Document) {
@@ -812,11 +1045,32 @@ impl Workspace {
         }
         if layout.visible {
             self.panel = state.last;
+            if self.panel == Some(Panel::Terminal)
+                && let Some(group) = self.panel_state.terminal_group
+            {
+                self.console = self.terminal_tab_member(group);
+            }
         }
-        if state.tabs.contains(&Panel::PullRequest)
+        if self.panel_state.tabs.contains(&Panel::PullRequest)
             && let Some((url, tab)) = layout.pull
         {
             self.restore_pull(&url, &tab);
+        }
+    }
+
+    fn attach_live_panel_terminals(&mut self, id: Id) {
+        let mut groups = Vec::new();
+        for console in &self.consoles {
+            if console.thread == id && console.in_panel && !groups.contains(&console.group) {
+                groups.push(console.group);
+            }
+        }
+        for group in groups {
+            let tab = Panel::TerminalTab(group);
+            if !self.panel_state.tabs.contains(&tab) {
+                self.panel_state.tabs.push(tab);
+                self.panel_state.tab_order.push((tab, None));
+            }
         }
     }
 

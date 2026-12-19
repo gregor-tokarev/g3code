@@ -398,6 +398,26 @@ impl DiffPanelState {
     }
 }
 
+// Identify individual files in a multi-file patch that lack a trailing
+// newline so ContextLines only skips folding those specific files rather
+// than falling back globally across the entire diff panel.
+fn no_newline_files(text: &str) -> HashSet<String> {
+    let mut files = HashSet::new();
+    let mut current: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("+++ ") {
+            current = Some(path.strip_prefix("b/").unwrap_or(path));
+        } else if line.starts_with("diff --git ") {
+            current = None;
+        } else if line == "\\ No newline at end of file"
+            && let Some(path) = current
+        {
+            files.insert(path.to_owned());
+        }
+    }
+    files
+}
+
 // Untracked files come from the server as a +++ header and added lines.
 // Give them a complete unified hunk while keeping true Git hunks intact.
 fn parse_files(text: &str) -> Option<Vec<DiffFile>> {
@@ -864,9 +884,9 @@ impl Workspace {
             state.prepare_gutter(text, &files);
             state.sort_files(&mut files);
             state.project_single_columns(&mut files);
+            let skip = no_newline_files(text);
             if !state.markers.is_empty()
-                && !text.contains("\\ No newline at end of file")
-                && let Some(context) = context::ContextLines::new(&files, &state.changes)
+                && let Some(context) = context::ContextLines::new(&files, &state.changes, &skip)
                 && let Some(visible) = context.visible()
             {
                 files = visible;
@@ -1125,23 +1145,46 @@ impl Workspace {
         let commit = matches!(source, WorkspaceAction::ShowCommit(_));
         // With two pickers the upstream toolbar drops the stats and
         // layout switch at 30rem. A commit SHA also tightens the gaps.
+        // At 320-385px sheet widths (761-919px windows), compact toolbar
+        // buttons and hide inline totals so #diff-source keeps its label.
+        let compact_bar = width < 386.;
         let show_layout = !has_choice || width >= 480.;
+        let show_stats = show_layout && width >= 430.;
+        let btn_size = px(if compact_bar { 24. } else { 28. });
         let mut bar = row()
             .flex_none()
             .h(px(28.))
             .mb(px(12.))
-            .px(px(8.))
-            .gap(px(if commit { 0. } else { 4. }))
+            .px(px(if compact_bar { 6. } else { 8. }))
+            .gap(px(if commit {
+                0.
+            } else if compact_bar {
+                2.
+            } else {
+                4.
+            }))
             .text_size(px(12.))
             .child(
                 row()
                     .id("diff-source")
                     .flex_shrink(1.)
                     .when(!commit && !has_choice && width >= 386., |s| s.flex_none())
-                    .min_w(px(if has_choice { 56. } else { 16. }))
+                    .min_w(px(if has_choice {
+                        56.
+                    } else if commit {
+                        72.
+                    } else {
+                        88.
+                    }))
                     .max_w(px(178.))
                     .h(px(24.))
-                    .px(px(if commit && width < 348. { 2. } else { 8. }))
+                    .px(px(if commit && width < 348. {
+                        2.
+                    } else if compact_bar {
+                        6.
+                    } else {
+                        8.
+                    }))
                     .overflow_hidden()
                     .justify_center()
                     .gap(px(5.))
@@ -1249,7 +1292,7 @@ impl Workspace {
                     })
                     .child(hash.chars().take(7).collect::<String>()),
             );
-        } else if width >= (if has_choice { 465. } else { 397. })
+        } else if width >= (if has_choice { 465. } else { 445. })
             && matches!(
                 source,
                 WorkspaceAction::Compare(..)
@@ -1314,7 +1357,7 @@ impl Workspace {
         }
         bar = bar
             .child(spacer())
-            .when(has_files && show_layout, |s| {
+            .when(has_files && show_stats, |s| {
                 s.child(
                     div()
                         .when(commit, |s| s.mr(px(4.)))
@@ -1335,6 +1378,7 @@ impl Workspace {
             .when(!matches!(source, WorkspaceAction::TurnDiff(..)), |s| {
                 s.child(
                     self.diff_button(Stop::Refresh, "refresh-cw", "Refresh diff", false, cx)
+                        .size(btn_size)
                         .on_click(cx.listener({
                             let source = source.clone();
                             move |this, _, _, cx| {
@@ -1361,6 +1405,7 @@ impl Workspace {
                         false,
                         cx,
                     )
+                    .size(btn_size)
                     .on_click(cx.listener({
                         let entity = entity.clone();
                         move |this, _, _, cx| {
@@ -1399,7 +1444,7 @@ impl Workspace {
             let entity = entity.clone();
             layout = layout.child(
                 self.diff_button(stop, name, label, false, cx)
-                    .w(px(32.))
+                    .w(px(if compact_bar { 24. } else { 32. }))
                     .h(px(24.))
                     .rounded(px(5.))
                     .when(active, |s| s.bg(over))
@@ -1427,6 +1472,7 @@ impl Workspace {
                     self.pref_on("word-wrap", true),
                     cx,
                 )
+                .size(btn_size)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_code_wrap();
                     cx.notify();
@@ -1444,6 +1490,7 @@ impl Workspace {
                     self.state.options.ignore_whitespace,
                     cx,
                 )
+                .size(btn_size)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.apply_setting(
                         "space",
@@ -1480,6 +1527,7 @@ impl Workspace {
                 };
                 s.child(
                     self.diff_button(Stop::Tests, "flask-conical-off", label, hidden, cx)
+                        .size(btn_size)
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.hide_test_files(!hidden, cx)),
                         ),
@@ -1498,6 +1546,7 @@ impl Workspace {
                         self.panel_state.diff.show_tree,
                         cx,
                     )
+                    .size(btn_size)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let diff = &mut this.panel_state.diff;
                         diff.show_tree = !diff.show_tree;

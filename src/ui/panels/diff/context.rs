@@ -9,7 +9,6 @@ pub(super) struct Fold {
     hidden: Range<usize>,
     after: Option<DiffLinePosition>,
     tail: bool,
-    resolved: bool,
 }
 
 impl Fold {
@@ -39,16 +38,21 @@ pub(super) struct ContextLines {
 }
 
 impl ContextLines {
-    pub(super) fn new(files: &[DiffFile], changes: &[DiffLineRange]) -> Option<Self> {
+    pub(super) fn new(
+        files: &[DiffFile],
+        changes: &[DiffLineRange],
+        skip: &HashSet<String>,
+    ) -> Option<Self> {
         let changes = changes
             .iter()
             .map(|r| DiffLinePosition::new(r.path().clone(), r.side(), r.start()))
             .collect::<HashSet<_>>();
         let mut folds = Vec::new();
-        for file in files
-            .iter()
-            .filter(|f| f.status() == DiffFileStatus::Modified && !f.is_binary())
-        {
+        for file in files.iter().filter(|f| {
+            f.status() == DiffFileStatus::Modified
+                && !f.is_binary()
+                && !skip.contains(f.path().as_str())
+        }) {
             let source = file.source_lines().map(|(p, _)| p).collect::<Vec<_>>();
             if source.is_empty() {
                 continue;
@@ -57,13 +61,12 @@ impl ContextLines {
             let mut new = 1;
             let mut start = 0;
             let mut add = |start: usize, end: usize, tail| {
-                if start < end || tail {
+                if start < end {
                     folds.push(Fold {
                         path: file.path().clone(),
                         hidden: start..end,
                         after: start.checked_sub(1).map(|i| source[i].clone()),
                         tail,
-                        resolved: false,
                     });
                 }
             };
@@ -156,13 +159,8 @@ impl ContextLines {
     }
 
     fn reveal(&mut self, fold: &Fold) {
-        self.folds.retain_mut(|other| {
-            if other.path != fold.path {
-                return true;
-            }
-            other.resolved = true;
-            !other.hidden.is_empty() && other.hidden != fold.hidden
-        });
+        self.folds
+            .retain(|other| other.path != fold.path || (!other.hidden.is_empty() && other.hidden != fold.hidden));
     }
 }
 
@@ -301,14 +299,10 @@ impl Workspace {
             "chevrons-up-down"
         };
         let count = fold.hidden.len();
-        let label = if fold.tail && !fold.resolved {
-            "More unchanged context may be available".to_owned()
-        } else {
-            format!(
-                "{count} unmodified line{}",
-                if count == 1 { "" } else { "s" }
-            )
-        };
+        let label = format!(
+            "{count} unmodified line{}",
+            if count == 1 { "" } else { "s" }
+        );
         let over = self.fg().opacity(0.08);
         let fg = self.fg();
         let fold = fold.clone();
@@ -364,8 +358,7 @@ impl Workspace {
                                     div()
                                         .min_w_0()
                                         .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .truncate()
                                         .when(split, |s| s.max_w(px((column - 49.).max(0.))))
                                         .child(label),
                                 )

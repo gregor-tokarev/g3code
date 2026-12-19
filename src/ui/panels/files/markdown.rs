@@ -78,22 +78,24 @@ impl MarkdownPlugin for FileLinks {
         };
         let path = relative_file(&self.source, &link.url)?;
         let label = node.to_string();
+        if label.chars().count() > 60 {
+            return None;
+        }
         let filename = path.file_name()?.to_string_lossy().into_owned();
-        let caption = if label.is_empty() || label == filename || label == link.url {
-            String::new()
+        let display = if label.is_empty() || label == link.url {
+            filename
         } else {
             label
         };
         Some(
-            MarkdownNode::new(self.name().to_owned(), (path, caption))
-                .text(filename)
+            MarkdownNode::new(self.name().to_owned(), path)
+                .text(display)
                 .markdown(cx.node_source(node)?.to_owned()),
         )
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (path, caption) = node.data::<(PathBuf, String)>().expect("project-file node");
-        let path = path.clone();
+        let path = node.data::<PathBuf>().expect("project-file node").clone();
         let hint = path.display().to_string();
         let links = self.clone();
         let dark = Theme::global(cx).is_dark();
@@ -107,14 +109,12 @@ impl MarkdownPlugin for FileLinks {
             .text_size(px(14.))
             .line_height(px(23.))
             .max_w_full()
-            .when(!caption.is_empty(), |s| {
-                s.child(div().truncate().child(caption.clone()))
-            })
             .child(file_icon(&path, 14., dark))
             .child(
                 div()
                     .truncate()
                     .text_color(rgb(if dark { 0x00bbef } else { 0x0075ad }))
+                    .hover(|s| s.underline())
                     .child(node.as_text().to_owned()),
             )
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
@@ -153,66 +153,7 @@ pub(super) struct Preview {
     math_enabled: bool,
     source: SharedString,
     formatted: SharedString,
-    inserted_spaces: std::sync::Arc<[usize]>,
     inserted_math: std::sync::Arc<[usize]>,
-}
-
-// A local file's descriptive label is normal prose. Only the following
-// icon and filename form an indivisible chip. GPUI lays a plugin out as one
-// box, so render "[label](path)" as "label [](path)". Record the extra
-// space at each break opportunity to map later task toggles back to disk.
-fn wrap_labels(source: &Path, input: SharedString) -> (SharedString, Vec<usize>) {
-    if input.len() > 256 * 1024 || !input.contains("](") {
-        return (input, Vec::new());
-    }
-    let Ok(tree) = ::markdown::to_mdast(&input, &::markdown::ParseOptions::gfm()) else {
-        return (input, Vec::new());
-    };
-    let mut ranges = Vec::new();
-    let mut nodes = vec![&tree];
-    while let Some(node) = nodes.pop() {
-        if let Some(children) = node.children() {
-            nodes.extend(children);
-        }
-        let markdown_ast::Node::Link(link) = node else {
-            continue;
-        };
-        let [markdown_ast::Node::Text(label)] = link.children.as_slice() else {
-            continue;
-        };
-        let Some(pos) = node.position() else {
-            continue;
-        };
-        let Some(path) = relative_file(source, &link.url) else {
-            continue;
-        };
-        let plain = label.value.as_str();
-        if plain.is_empty()
-            || plain == link.url
-            || path.file_name().and_then(|name| name.to_str()) == Some(plain)
-            || !plain.chars().all(|c| c.is_alphanumeric() || c == ' ')
-            || !input[pos.start.offset..].starts_with(&format!("[{plain}]("))
-        {
-            continue;
-        }
-        ranges.push((pos.start.offset, plain));
-    }
-    if ranges.is_empty() {
-        return (input, Vec::new());
-    }
-    ranges.sort_unstable();
-    let mut output = String::with_capacity(input.len() + ranges.len());
-    let mut inserted = Vec::with_capacity(ranges.len());
-    let mut cursor = 0;
-    for (start, caption) in ranges {
-        output.push_str(&input[cursor..start]);
-        output.push_str(caption);
-        inserted.push(output.len());
-        output.push_str(" [");
-        cursor = start + 1 + caption.len();
-    }
-    output.push_str(&input[cursor..]);
-    (output.into(), inserted)
 }
 
 pub(super) fn preview(
@@ -238,14 +179,12 @@ pub(super) fn preview(
     if cache.as_ref().is_none_or(|entry| {
         entry.path != doc.path || entry.source != content || entry.math_enabled != math.enabled()
     }) {
-        let (formatted, spaces) = wrap_labels(&doc.path, without_frontmatter(content.clone()));
-        let (formatted, extra) = math.mapped_source(formatted);
+        let (formatted, extra) = math.mapped_source(without_frontmatter(content.clone()));
         *cache = Some(Preview {
             path: doc.path.clone(),
             math_enabled: math.enabled(),
             source: content.clone(),
             formatted,
-            inserted_spaces: spaces.into(),
             inserted_math: extra.into(),
         });
     }
@@ -256,7 +195,6 @@ pub(super) fn preview(
         .bytes()
         .take_while(|b| *b == b'#')
         .count();
-    let spaces = preview.inserted_spaces.clone();
     let math_offsets = preview.inserted_math.clone();
     TextView::markdown(
         SharedString::from(format!("preview-{}", doc.editor.entity_id())),
@@ -269,8 +207,6 @@ pub(super) fn preview(
         let marker = event.marker_range();
         let extra = math_offsets.partition_point(|offset| *offset < marker.start);
         let marker = marker.start - extra..marker.end - extra;
-        let shift = spaces.partition_point(|offset| *offset < marker.start);
-        let marker = marker.start - shift..marker.end - shift;
         if !matches!(content.get(marker.clone()), Some("[ ]" | "[x]" | "[X]")) {
             return;
         }
@@ -284,16 +220,16 @@ pub(super) fn preview(
             if doc.editor.downgrade() != editor || doc.editor.read(cx).value() != content {
                 return;
             }
-            // A task on a clean preview saves immediately. Never write other
-            // unsaved edits from the source editor as a side effect of a click.
+            // A task on a clean preview saves immediately and quietly. Never
+            // write other unsaved edits from the source editor as a side effect.
             let clean = !doc.dirty(cx);
             doc.editor.update(cx, |state, cx| {
                 state.set_selected_range(marker, cx);
                 state.replace(if event.checked() { "[x]" } else { "[ ]" }, window, cx);
                 cx.notify();
             });
-            if clean {
-                this.save_file(cx);
+            if clean && let Some(id) = this.selected {
+                this.write_document(id, true, cx);
             }
             cx.notify();
         });

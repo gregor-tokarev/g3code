@@ -9,6 +9,8 @@ pub(in crate::ui) struct Autosave {
     queued: bool,
     quiet: bool,
     failed: bool,
+    conflict: bool,
+    overwriting: bool,
     after: Option<(Option<Panel>, AfterSave)>,
 }
 
@@ -20,16 +22,29 @@ pub(in crate::ui::panels) enum AfterSave {
 
 impl Workspace {
     pub(in crate::ui::panels) fn file_edited(&mut self, id: Id, cx: &mut Context<Self>) {
+        let promoted = if self.selected == Some(id)
+            && let Some(path) = self.docs.get(&id).map(|doc| doc.path.clone())
+            && self.panel_state.files.preview_tab.as_deref() == Some(path.as_path())
+        {
+            self.panel_state.files.keep_tab(&path);
+            true
+        } else {
+            false
+        };
+        if promoted {
+            self.remember_panels();
+        }
         let Some(doc) = self.docs.get_mut(&id) else {
             return;
         };
-        if self.selected == Some(id) {
-            self.panel_state.files.keep_tab(&doc.path);
-        }
         let editor = doc.editor.entity_id();
         let autosave = &mut doc.autosave;
         autosave.after = None;
         autosave.queued = false;
+        if autosave.conflict {
+            autosave.timer = None;
+            return;
+        }
         autosave.timer = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -69,7 +84,7 @@ impl Workspace {
             return;
         };
         doc.autosave.timer = None;
-        if self.disconnected || self.closing.is_some() {
+        if self.disconnected || self.closing.is_some() || (quiet && doc.autosave.conflict) {
             return;
         }
         if doc.saving.is_some() {
@@ -112,9 +127,14 @@ impl Workspace {
         let (_, saved) = doc.saving.take().expect("matching save");
         let api::Event::Workspace(owner, WorkspaceResult::Saved(path, hash)) = event else {
             // A conflicting disk revision remains unsaved. Never retry a failed
-            // write without another edit or an explicit Save request.
+            // write without another edit or an explicit Save/Overwrite request.
+            let conflict = matches!(
+                event,
+                api::Event::Error(reason) if reason.contains("File changed on disk")
+            );
             doc.autosave = Autosave {
                 failed: true,
+                conflict,
                 ..Default::default()
             };
             return;
@@ -125,6 +145,8 @@ impl Workspace {
         doc.saved = saved;
         doc.hash = hash.clone();
         doc.autosave.failed = false;
+        doc.autosave.conflict = false;
+        doc.autosave.overwriting = false;
         let quiet = doc.autosave.quiet;
         let queued = std::mem::take(&mut doc.autosave.queued);
         let clean = !doc.dirty(cx);
@@ -134,6 +156,13 @@ impl Workspace {
         }
         if self.selected != Some(id) {
             return;
+        }
+        if self
+            .toast
+            .as_deref()
+            .is_some_and(|t| t.contains("File changed on disk"))
+        {
+            self.toast = None;
         }
         if !quiet {
             self.toast = Some("Saved".into());
@@ -156,10 +185,139 @@ impl Workspace {
             }
         }
     }
+    pub(in crate::ui::panels) fn refresh_clean_document(&mut self, id: Id, cx: &App) {
+        if self.disconnected {
+            return;
+        }
+        let Some(doc) = self.docs.get(&id) else {
+            return;
+        };
+        if doc.dirty(cx) || doc.reviewing(cx) || doc.saving.is_some() {
+            return;
+        }
+        let path = doc.path.clone();
+        let request = if self.client.local.is_some()
+            && let Some(root) = self.panel_state.files.local_documents.get(&path)
+        {
+            Request::DesktopRead(id, root.clone(), path.clone())
+        } else {
+            Self::file_request(
+                &self.state.projects,
+                id,
+                WorkspaceAction::Read(path.clone()),
+                &self.selection.provider,
+            )
+        };
+        if let Ok(serial) = self.client.send(request) {
+            self.panel_state
+                .navigation
+                .refreshing
+                .insert(serial, (id, path));
+        }
+    }
+
+    pub(in crate::ui::panels) fn reload_document(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(&id) else {
+            return;
+        };
+        if doc.saving.is_some() {
+            return;
+        }
+        let path = doc.path.clone();
+        let temporary = self.panel_state.files.preview_tab.as_ref() == Some(&path);
+        self.docs.remove(&id);
+        self.toast = None;
+        self.request_file(id, path, temporary);
+        cx.notify();
+    }
+
+    pub(in crate::ui::panels) fn overwrite_document(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.disconnected || self.closing.is_some() {
+            return;
+        }
+        let Some(doc) = self.docs.get_mut(&id) else {
+            return;
+        };
+        if doc.saving.is_some() || doc.autosave.overwriting {
+            return;
+        }
+        let path = doc.path.clone();
+        let text = doc.editor.read(cx).value().to_string();
+        doc.autosave.timer = None;
+        doc.autosave.overwriting = true;
+        let request = if self.client.local.is_some()
+            && let Some(root) = self.panel_state.files.local_documents.get(&path)
+        {
+            Request::DesktopRead(id, root.clone(), path.clone())
+        } else {
+            Self::file_request(
+                &self.state.projects,
+                id,
+                WorkspaceAction::Read(path.clone()),
+                &self.selection.provider,
+            )
+        };
+        match self.client.send(request) {
+            Ok(serial) => {
+                self.panel_state
+                    .navigation
+                    .overwrite_reads
+                    .insert(serial, (id, path, text));
+            }
+            Err(e) => {
+                if let Some(doc) = self.docs.get_mut(&id) {
+                    doc.autosave.overwriting = false;
+                }
+                self.toast = Some(e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui::panels) fn finish_overwrite_save(
+        &mut self,
+        id: Id,
+        path: PathBuf,
+        text: String,
+        fresh_hash: String,
+    ) {
+        let Some(doc) = self.docs.get_mut(&id) else {
+            return;
+        };
+        if doc.path != path || doc.saving.is_some() {
+            doc.autosave.overwriting = false;
+            return;
+        }
+        doc.hash = fresh_hash.clone();
+        let action = WorkspaceAction::Save(path, text.clone(), fresh_hash);
+        match self.client.send(Request::Workspace(id, action)) {
+            Ok(key) => {
+                doc.autosave.quiet = true;
+                doc.autosave.queued = true;
+                doc.saving = Some((key, text));
+            }
+            Err(e) => {
+                doc.autosave.overwriting = false;
+                self.toast = Some(e.to_string());
+            }
+        }
+    }
 }
 
 impl Autosave {
     pub(super) fn failed(&self) -> bool {
         self.failed
+    }
+
+    pub(super) fn conflict(&self) -> bool {
+        self.conflict
+    }
+
+    pub(super) fn overwriting(&self) -> bool {
+        self.overwriting
+    }
+
+    pub(in crate::ui::panels) fn clear_overwriting(&mut self) {
+        self.overwriting = false;
     }
 }
