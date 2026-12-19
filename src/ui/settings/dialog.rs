@@ -12,6 +12,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     (scale::KEY, "100", "Interface scale"),
     ("appearance-contrast", "100", "Contrast"),
     ("glass-opacity", "80", "Glass opacity"),
+    ("shared-panel-width", "false", "Shared panel width"),
     ("diff-colors", "Red & green", "Diff colors"),
     ("chat-width", "Comfortable", "Chat width"),
     ("html-preview-width", "Match chat", "HTML preview width"),
@@ -63,6 +64,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     ),
     ("skills", "true", "Show skills in slash menu"),
     ("rich-text", "true", "Rich text composer"),
+    ("composer-collapse", "true", "Collapse composer on scroll"),
     ("send", "Enter", "Send shortcut"),
     (
         "resize-image-attachments",

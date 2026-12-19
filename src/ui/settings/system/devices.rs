@@ -92,11 +92,181 @@ struct Sources {
     hosts: Vec<Host>,
 }
 
+const DEVICE_HUB_VERSION: &str = "0.12.0";
+const AGENT_DEVICE_VERSION: &str = "0.21.12";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    Hub,
+    Agent,
+}
+
+#[derive(Clone)]
+struct ToolVersion {
+    running: Option<String>,
+    required: &'static str,
+    installed: Vec<String>,
+}
+
+impl ToolVersion {
+    fn display_version(&self) -> Option<&str> {
+        if let Some(running) = self.running.as_deref() {
+            return Some(running);
+        }
+        if self.installed.iter().any(|v| v == self.required) {
+            return Some(self.required);
+        }
+        self.installed.last().map(String::as_str)
+    }
+}
+
+#[derive(Clone)]
+struct ToolVersions {
+    hub: ToolVersion,
+    agent: ToolVersion,
+}
+
+impl Default for ToolVersions {
+    fn default() -> Self {
+        Self {
+            hub: ToolVersion {
+                running: None,
+                required: DEVICE_HUB_VERSION,
+                installed: Vec::new(),
+            },
+            agent: ToolVersion {
+                running: None,
+                required: AGENT_DEVICE_VERSION,
+                installed: Vec::new(),
+            },
+        }
+    }
+}
+
+fn parse_semver_token(raw: &str) -> Option<String> {
+    for token in raw.split(|c: char| c.is_whitespace() || c == '/' || c == ',') {
+        let trimmed = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+            .trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let major = parts.next().unwrap_or("");
+        let minor = parts.next().unwrap_or("");
+        if !major.is_empty()
+            && !minor.is_empty()
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && minor
+                .split('-')
+                .next()
+                .is_some_and(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn version_sort_key(v: &str) -> Vec<(u64, String)> {
+    v.split('.')
+        .map(|part| match part.parse::<u64>() {
+            Ok(n) => (n, String::new()),
+            Err(_) => (u64::MAX, part.to_owned()),
+        })
+        .collect()
+}
+
+fn scan_installed_tool_dirs(state_dir: &std::path::Path, package: &str) -> Vec<String> {
+    let mut versions = Vec::new();
+    let tools_root = state_dir.join("device").join("tools");
+    if let Ok(entries) = fs::read_dir(tools_root.join(package)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join(".install-complete").is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.is_empty() {
+                    versions.push(name);
+                }
+            }
+        }
+    }
+    let prefix = format!("{package}@");
+    if let Ok(entries) = fs::read_dir(&tools_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(ver) = name.strip_prefix(&prefix)
+                && entry.path().is_dir()
+                && !ver.is_empty()
+            {
+                versions.push(ver.to_owned());
+            }
+        }
+    }
+    versions
+}
+
+async fn probe_cli_version(program: &str) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("G3_TOKEN")
+        .env_remove("G3_READ_TOKEN")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_semver_token(&stdout).or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_semver_token(&stderr)
+    })
+}
+
+async fn probe_device_tools(state_dir: PathBuf) -> ToolVersions {
+    let mut hub_versions = scan_installed_tool_dirs(&state_dir, "expo-device-hub");
+    let mut agent_versions = scan_installed_tool_dirs(&state_dir, "agent-device");
+    let (hub_cli, agent_cli) = tokio::join!(
+        probe_cli_version("expo-device-hub"),
+        probe_cli_version("agent-device"),
+    );
+    if let Some(v) = hub_cli {
+        hub_versions.push(v);
+    }
+    if let Some(v) = agent_cli {
+        agent_versions.push(v);
+    }
+    hub_versions.sort_by_cached_key(|v| version_sort_key(v));
+    hub_versions.dedup();
+    agent_versions.sort_by_cached_key(|v| version_sort_key(v));
+    agent_versions.dedup();
+    ToolVersions {
+        hub: ToolVersion {
+            running: None,
+            required: DEVICE_HUB_VERSION,
+            installed: hub_versions,
+        },
+        agent: ToolVersion {
+            running: None,
+            required: AGENT_DEVICE_VERSION,
+            installed: agent_versions,
+        },
+    }
+}
+
 #[derive(Default)]
 pub(in crate::ui::settings) struct DeviceSettings {
     sources: OnceCell<Result<Sources, String>>,
     adding: bool,
     form: Option<HostForm>,
+    tool_popover: Option<ToolKind>,
+    popover_dismissed: Option<(ToolKind, std::time::Instant)>,
+    tools: Option<ToolVersions>,
+    tools_checking: Option<Id>,
+    tools_error: Option<String>,
 }
 
 struct HostForm {
@@ -125,7 +295,9 @@ impl HostForm {
 
 impl DeviceSettings {
     pub(in crate::ui::settings) fn close_menu(&mut self) -> bool {
-        std::mem::take(&mut self.adding)
+        let adding = std::mem::take(&mut self.adding);
+        let popover = self.tool_popover.take().is_some();
+        adding || popover
     }
 
     pub(in crate::ui::settings) fn clear_form(&mut self) {
@@ -513,6 +685,7 @@ impl Workspace {
         let open = self.preferences.devices.adding;
         let mut trigger = div().relative().child(
             self.settings_button("add-source", cx, move |this, _, _| {
+                this.preferences.devices.tool_popover = None;
                 this.preferences.devices.adding = !open;
             })
             .font_weight(FontWeight::NORMAL)
@@ -582,6 +755,221 @@ impl Workspace {
         })
         .px(px(8.))
         .child(if selected == id { "Selected" } else { "Use" })
+    }
+
+    fn check_device_tools(&mut self, cx: &mut Context<Self>) {
+        if self.preferences.devices.tools_checking.is_some() {
+            return;
+        }
+        let request = Id::new_v4();
+        self.preferences.devices.tools_checking = Some(request);
+        self.preferences.devices.tools_error = None;
+        let state_dir = self
+            .client
+            .recovery_dir
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.client.recovery_dir.clone());
+        let task = tokio::spawn(async move { probe_device_tools(state_dir).await });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.preferences.devices.tools_checking == Some(request) {
+                    this.preferences.devices.tools_checking = None;
+                    match result {
+                        Ok(tools) => {
+                            this.preferences.devices.tools = Some(tools);
+                            this.preferences.devices.tools_error = None;
+                        }
+                        Err(error) => {
+                            this.preferences.devices.tools_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn device_tool_popover(&self, kind: ToolKind, cx: &Context<Self>) -> Div {
+        let defaults = ToolVersions::default();
+        let tools = self.preferences.devices.tools.as_ref().unwrap_or(&defaults);
+        let (id, title_text, prefix, tool) = match kind {
+            ToolKind::Hub => ("device-tool-hub", "Device hub", "Hub", &tools.hub),
+            ToolKind::Agent => (
+                "device-tool-agent",
+                "Agent device",
+                "agent-device",
+                &tools.agent,
+            ),
+        };
+        let open = self.preferences.devices.tool_popover == Some(kind);
+        let checking = self.preferences.devices.tools_checking.is_some();
+        let version = tool.display_version();
+        let trigger_label = match version {
+            Some(v) => format!("{prefix}: v{v}"),
+            None => format!("{prefix}: Not installed"),
+        };
+        let aria = match version {
+            Some(v) => format!("{title_text}: version {v}. Show details"),
+            None => format!("{title_text}: not installed. Show details"),
+        };
+        let height = px(if self.preferences.phone { 28. } else { 24. });
+        let trigger = self
+            .settings_click(id, cx, move |this, _, _| {
+                let just_closed = this
+                    .preferences
+                    .devices
+                    .popover_dismissed
+                    .take()
+                    .is_some_and(|(prev, at)| {
+                        prev == kind && at.elapsed() < Duration::from_millis(250)
+                    });
+                this.preferences.devices.adding = false;
+                this.preferences.devices.tool_popover = (!open && !just_closed).then_some(kind);
+            })
+            .tab_index(0)
+            .h(height)
+            .px(px(8.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(self.dim())
+            .aria_label(aria)
+            .child(trigger_label);
+        let mut control = div().relative().flex_none().child(trigger);
+        if open {
+            let mono = if cfg!(target_os = "macos") {
+                "Menlo"
+            } else {
+                "Liberation Mono"
+            };
+            let metric = |label: &'static str, value: String| {
+                row()
+                    .w_full()
+                    .justify_between()
+                    .gap(px(16.))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .child(div().flex_none().text_color(self.dim()).child(label))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_right()
+                            .font_family(mono)
+                            .text_color(self.fg())
+                            .child(value),
+                    )
+            };
+            let running = tool
+                .running
+                .as_deref()
+                .map_or_else(|| "Not running".to_owned(), |v| format!("v{v}"));
+            let required = tool.required.to_owned();
+            let installed = if tool.installed.is_empty() {
+                "None".to_owned()
+            } else {
+                tool.installed.join(", ")
+            };
+            let error = self.preferences.devices.tools_error.clone();
+            let popup = col()
+                .id(format!("{id}-popover"))
+                .w(px(288.))
+                .p(px(16.))
+                .gap(px(12.))
+                .bg(self.dropdown_glass(self.surface()))
+                .text_color(self.fg())
+                .border_1()
+                .border_color(self.edge())
+                .rounded(px(10.))
+                .shadow_lg()
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if let Some(prev) = this.preferences.devices.tool_popover.take() {
+                        this.preferences.devices.popover_dismissed =
+                            Some((prev, std::time::Instant::now()));
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title_text),
+                )
+                .child(
+                    col()
+                        .gap(px(4.))
+                        .child(metric("Running", running))
+                        .child(metric("Required", required))
+                        .child(metric("Installed", installed)),
+                )
+                .child(
+                    div()
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(self.settings_line())
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(self.dim())
+                        .whitespace_normal()
+                        .child("Tools update automatically on this host when needed."),
+                )
+                .when_some(error, |s, message| {
+                    s.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .whitespace_normal()
+                            .text_color(rgb(if self.state.options.light {
+                                0xdc2626
+                            } else {
+                                0xff6467
+                            }))
+                            .child(message),
+                    )
+                })
+                .child(
+                    row().gap(px(8.)).child(
+                        self.settings_button(format!("{id}-check"), cx, move |this, _, cx| {
+                            if !checking {
+                                this.check_device_tools(cx);
+                            }
+                        })
+                        .h(px(28.))
+                        .px(px(10.))
+                        .font_weight(FontWeight::NORMAL)
+                        .when(checking, |s| s.opacity(0.65).cursor_default())
+                        .child(if checking {
+                            "Checking…"
+                        } else {
+                            "Check versions"
+                        }),
+                    ),
+                );
+            control = control.child(
+                deferred(
+                    div().absolute().right_0().top_0().child(
+                        anchored()
+                            .position_mode(AnchoredPositionMode::Local)
+                            .attach(
+                                Bounds::new(Point::default(), size(px(0.), height)),
+                                Anchor::BottomRight,
+                            )
+                            .anchor(Anchor::TopRight)
+                            .offset(point(px(0.), px(4.)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(popup),
+                    ),
+                )
+                .priority(5),
+            );
+        }
+        control
     }
 
     pub(in crate::ui::settings) fn devices_preferences(&self, cx: &Context<Self>) -> Vec<Div> {
@@ -657,11 +1045,48 @@ impl Workspace {
                     .child(self.add_device_source(cx)),
             )
             .child(self.group(details));
-        vec![self.scope_row(false,cx),
-            self.section("Devices",vec![
-                self.general_switch("use-devices","Use devices","Open simulators and emulators in the Device panel. Hub: Not installed",false,cx),
-                self.settings_row("Agents can use devices","New agent sessions can open and drive these devices. agent-device: Not installed",self.toggle_track(false).opacity(0.5).id("agent-devices-disabled").aria_label("Agent device controls unavailable")),
-            ]),
-            sources]
+        let use_devices = self.pref_on("use-devices", false);
+        let use_devices_switch = self
+            .settings_click("use-devices", cx, move |this, win, cx| {
+                this.apply_setting(
+                    "use-devices",
+                    if use_devices { "false" } else { "true" },
+                    win,
+                    cx,
+                )
+            })
+            .aria_label("Use devices")
+            .h(px(if self.preferences.phone { 22. } else { 18. }))
+            .rounded_full()
+            .child(self.toggle_track(use_devices));
+        let use_devices_row = self.settings_row_with_reset(
+            "Use devices",
+            "Open simulators and emulators in the Device panel.",
+            row()
+                .gap(px(12.))
+                .flex_none()
+                .child(self.device_tool_popover(ToolKind::Hub, cx))
+                .child(use_devices_switch),
+            self.reset_general("use-devices", use_devices, "Use devices", cx),
+        );
+        let agent_devices_row = self.settings_row(
+            "Agents can use devices",
+            "New agent sessions can open and drive these devices.",
+            row()
+                .gap(px(12.))
+                .flex_none()
+                .child(self.device_tool_popover(ToolKind::Agent, cx))
+                .child(
+                    self.toggle_track(false)
+                        .opacity(0.5)
+                        .id("agent-devices-disabled")
+                        .aria_label("Agent device controls unavailable"),
+                ),
+        );
+        vec![
+            self.scope_row(false, cx),
+            self.section("Devices", vec![use_devices_row, agent_devices_row]),
+            sources,
+        ]
     }
 }

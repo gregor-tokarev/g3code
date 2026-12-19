@@ -64,7 +64,7 @@ impl Workspace {
             "Nightly artwork" => true,
             _ => return None,
         };
-        let current = self.preference("theme-name", "G3 Code");
+        let current = self.theme_for_mode(self.state.options.light);
         let theme = THEMES.iter().position(|name| *name == current)?;
         let image = stage_image(
             nightly,
@@ -92,13 +92,19 @@ impl Workspace {
             })
             .aria_label("Reset environment identification to default")
             .size(px(20.))
+            .rounded(px(3.))
             .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
         });
-        let description = if reset.is_some() && self.preference("theme-name", "G3 Code") == "Custom"
-        {
+        let current = self.theme_for_mode(self.state.options.light);
+        let description = if reset.is_some() && !THEMES.contains(&current) {
             "Only built-in themes show artwork."
         } else {
             "Show Dev or Nightly artwork in the sidebar header."
+        };
+        let select_width = if self.preferences.phone {
+            self.preferences.row_width
+        } else {
+            160.
         };
         self.settings_row_with_reset(
             "Environment identification",
@@ -107,7 +113,7 @@ impl Workspace {
                 key,
                 value,
                 &["None", "Nightly artwork", "Dev artwork"],
-                160.,
+                select_width,
                 cx,
             ),
             reset,

@@ -1,7 +1,569 @@
 use super::*;
 use g3_server::gateway::{Change, Entry, Field, Found, Problem, Registration, Status, Variable};
+use serde_json::Value;
 mod editor;
 use editor::{Editor, Mode};
+
+fn read_agent_file(path: PathBuf) -> Option<String> {
+    let info = path.symlink_metadata().ok()?;
+    if !info.is_file() || info.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn looks_like_secret(key: &str, value: &str, http: bool) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    const SECRET_PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "pk_live_",
+        "rk_live_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxs-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "npm_",
+        "hf_",
+        "Bearer ",
+        "Basic ",
+        "Token ",
+        "-----BEGIN ",
+    ];
+    if SECRET_PREFIXES.iter().any(|p| value.starts_with(p)) {
+        return true;
+    }
+    // JWT token shape (header.payload.signature).
+    if value.len() >= 40
+        && value.starts_with("eyJ")
+        && let Some((_, rest)) = value.split_once('.')
+        && rest.starts_with("eyJ")
+        && rest.contains('.')
+    {
+        return true;
+    }
+    // URL containing embedded user:password@ credentials.
+    if let Some((_, after)) = value.split_once("://") {
+        let authority = after.split('/').next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.split_once('@')
+            && userinfo.contains(':')
+        {
+            return true;
+        }
+    }
+    let lower = key.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if http {
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "api-key"
+                | "x-auth-token"
+        ) {
+            return true;
+        }
+        return words.iter().any(|w| {
+            matches!(
+                *w,
+                "secret"
+                    | "secrets"
+                    | "token"
+                    | "tokens"
+                    | "password"
+                    | "passwd"
+                    | "credential"
+                    | "credentials"
+                    | "bearer"
+                    | "cookie"
+                    | "cookies"
+                    | "auth"
+                    | "apikey"
+                    | "private"
+                    | "key"
+            )
+        });
+    }
+    let last = words.last().copied().unwrap_or("");
+    let is_path_or_flag = matches!(
+        last,
+        "path"
+            | "file"
+            | "dir"
+            | "folder"
+            | "home"
+            | "mode"
+            | "type"
+            | "name"
+            | "url"
+            | "host"
+            | "port"
+            | "enabled"
+            | "disable"
+            | "disabled"
+    );
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "secret"
+                | "secrets"
+                | "token"
+                | "tokens"
+                | "password"
+                | "passwd"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "cookie"
+                | "cookies"
+                | "apikey"
+                | "passphrase"
+                | "private"
+                | "pat"
+                | "jwt"
+        )
+    }) {
+        return !is_path_or_flag;
+    }
+    if words.iter().any(|w| matches!(*w, "key" | "keys" | "auth")) && !is_path_or_flag {
+        return true;
+    }
+    false
+}
+
+// Lightweight TOML extractor for Codex `[mcp_servers.<name>.env]` / `http_headers`
+// (both subtable sections, dotted keys, and inline tables).
+struct TomlCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TomlCursor<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+    fn advance_char(&mut self) {
+        if let Some(ch) = self.rest().chars().next() {
+            self.pos += ch.len_utf8();
+        }
+    }
+    fn skip_ws(&mut self, newlines: bool) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t') || (newlines && matches!(b, b'\n' | b'\r')) {
+                self.pos += 1;
+            } else if b == b'#' {
+                while let Some(c) = self.peek() {
+                    self.pos += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+                if !newlines {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    fn parse_basic_string(&mut self, multiline: bool) -> Option<String> {
+        self.pos += if multiline { 3 } else { 1 };
+        if multiline {
+            if self.rest().starts_with("\r\n") {
+                self.pos += 2;
+            } else if self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+        }
+        let mut out = String::new();
+        while self.pos < self.src.len() {
+            if multiline && self.rest().starts_with("\"\"\"") {
+                self.pos += 3;
+                return Some(out);
+            }
+            let ch = self.rest().chars().next()?;
+            self.pos += ch.len_utf8();
+            if !multiline && ch == '"' {
+                return Some(out);
+            }
+            if ch == '\\' {
+                let esc = self.rest().chars().next()?;
+                self.pos += esc.len_utf8();
+                match esc {
+                    'b' => out.push('\u{0008}'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'f' => out.push('\u{000c}'),
+                    'r' => out.push('\r'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' | 'U' => {
+                        let digits = if esc == 'u' { 4 } else { 8 };
+                        let hex = self.rest().get(..digits)?;
+                        self.pos += digits;
+                        out.push(char::from_u32(u32::from_str_radix(hex, 16).ok()?)?);
+                    }
+                    '\n' | '\r' | ' ' | '\t' if multiline => {
+                        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                            self.pos += 1;
+                        }
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+    fn parse_literal_string(&mut self, multiline: bool) -> Option<String> {
+        self.pos += if multiline { 3 } else { 1 };
+        if multiline {
+            if self.rest().starts_with("\r\n") {
+                self.pos += 2;
+            } else if self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+        }
+        let end_marker = if multiline { "'''" } else { "'" };
+        let offset = self.rest().find(end_marker)?;
+        let out = self.rest()[..offset].to_owned();
+        self.pos += offset + end_marker.len();
+        Some(out)
+    }
+    fn parse_string(&mut self) -> Option<String> {
+        if self.rest().starts_with("\"\"\"") {
+            self.parse_basic_string(true)
+        } else if self.rest().starts_with("'''") {
+            self.parse_literal_string(true)
+        } else if self.peek() == Some(b'"') {
+            self.parse_basic_string(false)
+        } else if self.peek() == Some(b'\'') {
+            self.parse_literal_string(false)
+        } else {
+            None
+        }
+    }
+    fn parse_key_part(&mut self) -> Option<String> {
+        self.skip_ws(false);
+        if matches!(self.peek(), Some(b'"' | b'\'')) {
+            return self.parse_string();
+        }
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        (self.pos > start).then(|| self.src[start..self.pos].to_owned())
+    }
+    fn parse_key_path(&mut self) -> Option<Vec<String>> {
+        let mut path = vec![self.parse_key_part()?];
+        loop {
+            self.skip_ws(false);
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                path.push(self.parse_key_part()?);
+            } else {
+                break;
+            }
+        }
+        Some(path)
+    }
+    fn skip_value(&mut self) {
+        self.skip_ws(false);
+        match self.peek() {
+            Some(b'"' | b'\'') => {
+                let _ = self.parse_string();
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut depth = 1usize;
+                while depth > 0 && self.pos < self.src.len() {
+                    self.skip_ws(true);
+                    match self.peek() {
+                        Some(b'"' | b'\'') => {
+                            let _ = self.parse_string();
+                        }
+                        Some(b'[') => {
+                            depth += 1;
+                            self.pos += 1;
+                        }
+                        Some(b']') => {
+                            depth -= 1;
+                            self.pos += 1;
+                        }
+                        Some(_) => self.advance_char(),
+                        None => break,
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut depth = 1usize;
+                while depth > 0 && self.pos < self.src.len() {
+                    self.skip_ws(true);
+                    match self.peek() {
+                        Some(b'"' | b'\'') => {
+                            let _ = self.parse_string();
+                        }
+                        Some(b'{') => {
+                            depth += 1;
+                            self.pos += 1;
+                        }
+                        Some(b'}') => {
+                            depth -= 1;
+                            self.pos += 1;
+                        }
+                        Some(_) => self.advance_char(),
+                        None => break,
+                    }
+                }
+            }
+            _ => {
+                while let Some(b) = self.peek() {
+                    if matches!(b, b'\n' | b'\r' | b'#' | b',' | b'}' | b']') {
+                        break;
+                    }
+                    self.advance_char();
+                }
+            }
+        }
+    }
+    fn parse_value(
+        &mut self,
+        prefix: &[String],
+        out: &mut HashMap<(String, bool), HashMap<String, String>>,
+    ) {
+        self.skip_ws(false);
+        if matches!(self.peek(), Some(b'"' | b'\'')) {
+            if let Some(value) = self.parse_string() {
+                record_toml_var(prefix, value, out);
+            }
+        } else if self.peek() == Some(b'{') {
+            self.pos += 1;
+            loop {
+                self.skip_ws(true);
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    break;
+                }
+                let Some(key) = self.parse_key_path() else {
+                    break;
+                };
+                self.skip_ws(true);
+                if self.peek() != Some(b'=') {
+                    break;
+                }
+                self.pos += 1;
+                let mut full = prefix.to_vec();
+                full.extend(key);
+                self.parse_value(&full, out);
+                self.skip_ws(true);
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                } else if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            self.skip_value();
+        }
+    }
+}
+
+fn record_toml_var(
+    path: &[String],
+    value: String,
+    out: &mut HashMap<(String, bool), HashMap<String, String>>,
+) {
+    if path.len() == 4 && path[0] == "mcp_servers" {
+        let http = match path[2].as_str() {
+            "env" => false,
+            "http_headers" => true,
+            _ => return,
+        };
+        out.entry((path[1].clone(), http))
+            .or_default()
+            .insert(path[3].clone(), value);
+    }
+}
+
+fn parse_codex_toml_vars(text: &str) -> HashMap<(String, bool), HashMap<String, String>> {
+    let mut out = HashMap::new();
+    let mut cursor = TomlCursor { src: text, pos: 0 };
+    let mut section: Vec<String> = Vec::new();
+    while cursor.pos < cursor.src.len() {
+        cursor.skip_ws(true);
+        let Some(b) = cursor.peek() else {
+            break;
+        };
+        if b == b'[' {
+            let array = cursor.rest().starts_with("[[");
+            cursor.pos += if array { 2 } else { 1 };
+            if let Some(path) = cursor.parse_key_path() {
+                section = path;
+            }
+            while let Some(c) = cursor.peek() {
+                cursor.pos += 1;
+                if c == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let before = cursor.pos;
+        if let Some(key) = cursor.parse_key_path() {
+            cursor.skip_ws(false);
+            if cursor.peek() == Some(b'=') {
+                cursor.pos += 1;
+                let mut full = section.clone();
+                full.extend(key);
+                cursor.parse_value(&full, &mut out);
+                continue;
+            }
+        }
+        if cursor.pos == before {
+            cursor.advance_char();
+        }
+        while let Some(c) = cursor.peek() {
+            cursor.advance_char();
+            if c == b'\n' {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_json_agent_vars(
+    agent: &str,
+    text: &str,
+) -> HashMap<(String, bool), HashMap<String, String>> {
+    let mut out = HashMap::new();
+    let Ok(data) = serde_json::from_str::<Value>(text) else {
+        return out;
+    };
+    let mut scopes = vec![&data];
+    if agent == "Claude"
+        && let Some(projects) = data["projects"].as_object()
+    {
+        scopes.extend(projects.values());
+    }
+    for scope in scopes {
+        for (name, def) in scope["mcpServers"].as_object().into_iter().flatten() {
+            let http = def["command"].as_str().is_none();
+            let field = if http { "headers" } else { "env" };
+            for (k, v) in def[field].as_object().into_iter().flatten() {
+                if let Some(s) = v.as_str() {
+                    out.entry((name.clone(), http))
+                        .or_default()
+                        .entry(k.clone())
+                        .or_insert_with(|| s.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+// Preserve non-secret literal env var / header values from local agent configs
+// so importing discovered servers (e.g. Codex's `node_repl`) does not wipe
+// plain paths and flags into required blank secrets.
+fn hydrate_found_vars(found: &mut [Found]) {
+    if !found
+        .iter()
+        .any(|f| f.entry.variables.iter().any(|v| v.value.is_empty() && v.saved.is_none()))
+    {
+        return;
+    }
+    let Some(home) = std::env::home_dir() else {
+        return;
+    };
+    let dir = |key: &str, default: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(default))
+    };
+    let paths: [(&str, PathBuf); 6] = [
+        ("Claude", dir("CLAUDE_CONFIG_DIR", "").join(".claude.json")),
+        ("Codex", dir("CODEX_HOME", ".codex").join("config.toml")),
+        ("Cursor", dir("CURSOR_CONFIG_DIR", ".cursor").join("mcp.json")),
+        ("Kiro", home.join(".kiro/settings/mcp.json")),
+        (
+            "Antigravity",
+            home.join(".gemini/antigravity/mcp_config.json"),
+        ),
+        ("fx", dir("FX_HOME", ".fx").join("mcp.json")),
+    ];
+    let mut loaded: HashMap<&str, HashMap<(String, bool), HashMap<String, String>>> =
+        HashMap::new();
+    for item in found {
+        let http = item.entry.http;
+        for var in &mut item.entry.variables {
+            if !var.value.is_empty() || var.saved.is_some() {
+                continue;
+            }
+            let literal = item.sources.iter().find_map(|&source| {
+                let vars = loaded.entry(source).or_insert_with(|| {
+                    let Some((_, path)) = paths.iter().find(|(agent, _)| *agent == source) else {
+                        return HashMap::new();
+                    };
+                    let Some(text) = read_agent_file(path.clone()) else {
+                        return HashMap::new();
+                    };
+                    if source == "Codex" {
+                        parse_codex_toml_vars(&text)
+                    } else {
+                        parse_json_agent_vars(source, &text)
+                    }
+                });
+                let table = vars.get(&(item.entry.name.clone(), http))?;
+                if http {
+                    table
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&var.name))
+                        .map(|(_, v)| v.clone())
+                } else {
+                    table.get(&var.name).cloned()
+                }
+            });
+            if let Some(value) = literal
+                && !looks_like_secret(&var.name, &value, http)
+            {
+                var.value = value;
+                var.secret = false;
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(in crate::ui::settings) struct GatewayState {
@@ -41,7 +603,11 @@ impl Workspace {
         }
         let id = Id::new_v4();
         self.preferences.gateway.scan = Some(id);
-        let task = cx.background_spawn(async move { server.agent_mcp_servers() });
+        let task = cx.background_spawn(async move {
+            let mut found = server.agent_mcp_servers();
+            hydrate_found_vars(&mut found);
+            found
+        });
         cx.spawn(async move |weak, cx| {
             let found = task.await;
             let _ = weak.update(cx, |this, cx| {

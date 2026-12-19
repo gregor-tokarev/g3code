@@ -86,10 +86,10 @@ impl Workspace {
                 .flex_none()
                 .child(
                     self.provider_field(&v.key, w, cx)
-                        .w(px(176.))
-                        .min_w(px(68.)),
+                        .flex_1()
+                        .min_w(px(120.)),
                 )
-                .child(self.provider_field(&v.value, w, cx).flex_1().min_w(px(55.)));
+                .child(self.provider_field(&v.value, w, cx).flex_1().min_w(px(120.)));
             line = line
                 .child(
                     self.settings_control(format!("gateway-secret-{i}"), cx, move |this, w, cx| {
@@ -144,7 +144,17 @@ impl Workspace {
                 s.child(small().text_color(rgb(0xff6467)).child(e.1))
             });
         }
-        body.child(small().line_height(px(16.)).text_color(self.dim()).child("Write ${NAME} to read a value from the environment's variables instead of saving it here."))
+        let has_blank_import_secret = f.mode == Mode::Import
+            && f.variables
+                .iter()
+                .any(|v| v.secret && v.value.read(cx).value().is_empty() && v.saved.is_none());
+        body.child(small().line_height(px(16.)).text_color(self.dim()).child(
+            if has_blank_import_secret {
+                "Secret values aren't copied automatically. Enter a value, write ${NAME} to read it from the environment, or remove it."
+            } else {
+                "Write ${NAME} to read a value from the environment's variables instead of saving it here."
+            },
+        ))
     }
     fn server_fields(&self, f: &Editor, w: &Window, cx: &Context<Self>) -> Div {
         let field = |name: &'static str, key: Option<Field>, input: &Entity<InputState>| {
@@ -341,7 +351,7 @@ impl Workspace {
             .id("gateway-modal")
             .relative()
             .max_w_full()
-            .w(px(if remove { 512. } else { 576. }))
+            .w(px(if remove { 512. } else { 640. }))
             .max_h_full()
             .overflow_hidden()
             .border_1()

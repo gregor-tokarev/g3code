@@ -269,7 +269,19 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         changed.then(|| {
-            self.settings_click(format!("reset-{key}"), cx, move |this, _, _| {
+            let extra_focus = matches!(key, "shared-panel-width" | "composer-collapse");
+            let reset_id: SharedString = format!("reset-{key}").into();
+            let handle = extra_focus.then(|| self.preferences.discovery.control(&reset_id, cx));
+            let keyboard = handle.is_some() && handle == self.preferences.row_focus;
+            let retained = extra_focus && handle == self.preferences.nav_focus;
+            self.settings_click(reset_id.clone(), cx, move |this, win, cx| {
+                if extra_focus {
+                    this.preferences
+                        .discovery
+                        .control(&format!("row-{key}").into(), cx)
+                        .tab_stop(false)
+                        .focus(win, cx);
+                }
                 this.preferences.picker = None;
                 let opt = &mut this.state.options;
                 opt.preferences.remove(key);
@@ -297,6 +309,20 @@ impl Workspace {
                     _ => {}
                 }
                 this.save_settings();
+            })
+            .when_some(handle, |s, h| s.track_focus(&h).tab_index(0))
+            .when(extra_focus, |s| {
+                self.usage_hint(
+                    s.when_else(
+                        retained,
+                        |s| s.shadow(self.inset_focus_ring(1.)),
+                        |s| s.focus_visible(|s| s.shadow(self.inset_focus_ring(1.))),
+                    ),
+                    reset_id.to_string(),
+                    self.tr("Reset to default"),
+                    keyboard || retained,
+                    cx,
+                )
             })
             .size(px(18.))
             .when(
@@ -338,11 +364,27 @@ impl Workspace {
         let focused = focus
             .as_ref()
             .is_some_and(|handle| *handle == self.preferences.discovery.control(&key.into(), cx));
+        let extra_focus = matches!(key, "shared-panel-width" | "composer-collapse");
+        let extra_handle = extra_focus.then(|| self.preferences.discovery.control(&key.into(), cx));
+        let extra_reveal =
+            extra_handle.is_some() && extra_handle == self.preferences.row_focus && self.preferences.reveal_row_control;
         self.settings_row_with_reset(
             label,
             detail,
             self.settings_click(key, cx, move |this, win, cx| {
+                if extra_focus {
+                    this.preferences
+                        .discovery
+                        .control(&key.into(), cx)
+                        .focus(win, cx);
+                }
                 this.apply_setting(key, if on { "false" } else { "true" }, win, cx)
+            })
+            .when_some(extra_handle, |s, h| s.track_focus(&h).tab_index(0))
+            .when(extra_reveal, |s| {
+                let bounds = div().absolute().inset_0().child(div().size_full());
+                s.relative()
+                    .child(self.reveal_settings_control(bounds, false))
             })
             .aria_label(label)
             .h(px(if self.preferences.phone { 22. } else { 18. }))
@@ -525,6 +567,13 @@ impl Workspace {
                 true,
                 cx,
             ),
+            self.general_switch(
+                "composer-collapse",
+                "Collapse composer on scroll",
+                "Rest the composer of an existing thread into a single line when you scroll the conversation. Focus the composer or start typing to expand it again.",
+                true,
+                cx,
+            ),
             self.settings_row_with_reset(
                 "Send shortcut",
                 "Choose when Enter sends a prompt or inserts a new line",
@@ -564,7 +613,19 @@ impl Workspace {
             ));
         }
         vec![
-            self.preference_section("Composer",composer, &["rich-text", "send", "resize-image-attachments", "advanced-chat", "skills"],cx),
+            self.preference_section(
+                "Composer",
+                composer,
+                &[
+                    "rich-text",
+                    "composer-collapse",
+                    "send",
+                    "resize-image-attachments",
+                    "advanced-chat",
+                    "skills",
+                ],
+                cx,
+            ),
             self.preference_section("Follow-ups",vec![self.settings_row_with_reset("Follow-up behavior",
                 format!("Queue follow-ups while the agent runs or steer the current run. Press {alternate} to do the opposite for one message."),
                 self.choice("follow-up",follow,&["Queue","Steer"],160.,cx),self.reset_general("follow-up",follow!="Steer","follow-up behavior",cx))], &["follow-up"],cx),
