@@ -11,6 +11,12 @@ pub(super) enum Stop {
     Changes,
     Usage,
     Tasks,
+    Server(usize),
+    ManageAutomations,
+    RunAutomation(Id),
+    ToggleAutomation(Id),
+    Subagents,
+    Relation(Id),
     Choose,
 }
 
@@ -79,6 +85,42 @@ impl Workspace {
                 }
                 "usage" => stops.push(Usage),
                 "tasks" => stops.push(Tasks),
+                "servers" => {
+                    let count = self.terminal_servers().len().min(4);
+                    stops.extend((0..count).map(Server));
+                }
+                "automations" => {
+                    if let Some(thread) = self.current()
+                        && !thread.tasks.is_empty()
+                    {
+                        stops.push(ManageAutomations);
+                        let now_ts = now();
+                        for task in &thread.tasks {
+                            let can_run = !self.disconnected
+                                && thread.section != Section::Archived
+                                && thread.active_turn != Some(task.prompt.id)
+                                && !thread.running
+                                && thread.queue.is_empty();
+                            if can_run {
+                                stops.push(RunAutomation(task.id));
+                            }
+                            let enabled = task.next.is_some();
+                            let expired = !enabled
+                                && matches!(task.schedule, Schedule::Once { .. })
+                                && matches!(task.schedule.after(now_ts), Ok(None));
+                            if !self.disconnected && !expired {
+                                stops.push(ToggleAutomation(task.id));
+                            }
+                        }
+                    }
+                }
+                "relationships" => {
+                    let (subagents, relations) = self.detail_relationships();
+                    if subagents {
+                        stops.push(Subagents);
+                    }
+                    stops.extend(relations.into_iter().map(|(id, _)| Relation(id)));
+                }
                 _ => {}
             }
         }
@@ -101,7 +143,10 @@ impl Workspace {
         if let Some(menu) = self.panel_state.details.menu {
             return self.detail_menu_keys(menu, k, w, cx);
         }
-        if !self.area_focus.details.is_focused(w) || self.panel_state.details.visibility.is_some() {
+        if self.panel_state.details.visibility.is_some() {
+            return self.detail_visibility_keys(k, w, cx);
+        }
+        if !self.area_focus.details.is_focused(w) {
             return false;
         }
         let kb = &mut self.panel_state.details.keyboard;
@@ -179,7 +224,7 @@ impl Workspace {
             return false;
         }
         match stop {
-            Stop::Control(DetailMenu::Files) => self.detail_action(Act::OpenFolder, w, cx),
+            Stop::Control(DetailMenu::Files) => self.open_in_preferred_editor(w, cx),
             Stop::Control(DetailMenu::Scripts) => {
                 self.detail_action(Act::Menu(Menu::ConfirmScript(0)), w, cx)
             }
@@ -203,11 +248,172 @@ impl Workspace {
             Stop::Changes => self.open_git_preview(cx),
             Stop::Usage => self.detail_action(Act::Settings("Usage"), w, cx),
             Stop::Tasks => self.panel_state.details.tasks_expanded ^= true,
-            Stop::Choose => self.panel_state.details.visibility = Some(w.mouse_position()),
+            Stop::Server(index) => {
+                if let Some(url) = self.terminal_servers().into_iter().nth(index) {
+                    if self.client.remote {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url));
+                    } else {
+                        cx.open_url(&url);
+                    }
+                }
+            }
+            Stop::ManageAutomations => {
+                self.detail_action(Act::Settings("Scheduled tasks"), w, cx);
+            }
+            Stop::RunAutomation(id) => {
+                if let Some(thread) = self.current()
+                    && !self.disconnected
+                    && thread.section != Section::Archived
+                    && !thread.running
+                    && thread.queue.is_empty()
+                    && thread
+                        .tasks
+                        .iter()
+                        .any(|t| t.id == id && thread.active_turn != Some(t.prompt.id))
+                {
+                    let thread_id = thread.id;
+                    self.request(Request::Task(thread_id, TaskAction::Run(id)));
+                }
+            }
+            Stop::ToggleAutomation(id) => {
+                if let Some(thread) = self.current()
+                    && !self.disconnected
+                    && let Some(task) = thread.tasks.iter().find(|t| t.id == id)
+                {
+                    let enabled = task.next.is_some();
+                    let expired = !enabled
+                        && matches!(task.schedule, Schedule::Once { .. })
+                        && matches!(task.schedule.after(now()), Ok(None));
+                    if !expired {
+                        let thread_id = thread.id;
+                        self.request(Request::Task(thread_id, TaskAction::Pause(id, enabled)));
+                    }
+                }
+            }
+            Stop::Subagents => self.detail_action(Act::Panel(Panel::Agents), w, cx),
+            Stop::Relation(id) => {
+                let (_, relations) = self.detail_relationships();
+                if let Some((_, side_or_agent)) = relations.into_iter().find(|(rid, _)| *rid == id)
+                {
+                    self.detail_action(
+                        if side_or_agent {
+                            Act::ShowSide(id)
+                        } else {
+                            Act::Open(id)
+                        },
+                        w,
+                        cx,
+                    );
+                }
+            }
+            Stop::Choose => {
+                self.panel_state.details.visibility = Some(w.mouse_position());
+                self.panel_state.details.visibility_row = Some(0);
+                self.panel_state.details.visibility_scroll = ScrollHandle::new();
+                self.panel_state.details.visibility_typing = None;
+            }
             Stop::Grip(_) => {}
         }
         cx.notify();
         true
+    }
+
+    fn detail_visibility_keys(
+        &mut self,
+        k: &Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = k.key.as_str();
+        if matches!(key, "escape" | "tab") {
+            self.panel_state.details.visibility = None;
+            self.panel_state.details.visibility_row = None;
+            self.panel_state.details.visibility_typing = None;
+            self.area_focus.details.focus(w, cx);
+            cx.notify();
+            return true;
+        }
+        let customized = self.details_is_customized();
+        let count = VISIBILITY_ITEMS.len() + usize::from(customized);
+        if count == 0 {
+            return true;
+        }
+        if matches!(key, "up" | "down" | "home" | "end") {
+            let current = self.panel_state.details.visibility_row;
+            let next = match key {
+                "home" => 0,
+                "end" => count - 1,
+                "up" => current.map_or(count - 1, |i| (i + count - 1) % count),
+                _ => current.map_or(0, |i| (i + 1) % count),
+            };
+            self.panel_state.details.visibility_row = Some(next);
+            self.panel_state.details.visibility_typing = None;
+            let scroll_index = if next == 0 {
+                0
+            } else {
+                next + 1 + usize::from(next == VISIBILITY_ITEMS.len())
+            };
+            self.panel_state
+                .details
+                .visibility_scroll
+                .scroll_to_item(scroll_index);
+            cx.notify();
+            return true;
+        }
+        if matches!(key, "enter" | "space")
+            && (key != "space"
+                || !settings::TypedPrefix::accepts(
+                    k,
+                    self.panel_state.details.visibility_typing.as_ref(),
+                ))
+        {
+            if let Some(index) = self.panel_state.details.visibility_row {
+                if index < VISIBILITY_ITEMS.len() {
+                    self.toggle_detail_visibility_item(VISIBILITY_ITEMS[index].0);
+                } else if index == VISIBILITY_ITEMS.len() && customized {
+                    self.toggle_detail_visibility_item("reset");
+                    self.panel_state.details.visibility_row = Some(VISIBILITY_ITEMS.len() - 1);
+                }
+            } else {
+                self.panel_state.details.visibility_row = Some(0);
+            }
+            cx.notify();
+            return true;
+        }
+        if settings::TypedPrefix::accepts(k, self.panel_state.details.visibility_typing.as_ref()) {
+            let mut labels: Vec<String> = VISIBILITY_ITEMS
+                .iter()
+                .map(|&(_, label, _)| label.to_owned())
+                .collect();
+            if customized {
+                labels.push("Reset to default".to_owned());
+            }
+            let start = self
+                .panel_state
+                .details
+                .visibility_row
+                .map_or(0, |i| (i + 1) % labels.len());
+            if let Some(found) = settings::TypedPrefix::find(
+                &mut self.panel_state.details.visibility_typing,
+                k,
+                &labels,
+                start,
+            ) {
+                self.panel_state.details.visibility_row = Some(found);
+                let scroll_index = if found == 0 {
+                    0
+                } else {
+                    found + 1 + usize::from(found == VISIBILITY_ITEMS.len())
+                };
+                self.panel_state
+                    .details
+                    .visibility_scroll
+                    .scroll_to_item(scroll_index);
+                cx.notify();
+            }
+            return true;
+        }
+        false
     }
 
     fn detail_menu_indices(&self, menu: DetailMenu, cx: &App) -> Vec<usize> {
@@ -219,7 +425,7 @@ impl Workspace {
                 .filter_map(|(i, cmd)| self.git_blocked(cmd).is_none().then_some(i))
                 .collect(),
             DetailMenu::Scripts => (0..=self.scripts.len()).collect(),
-            DetailMenu::Files => vec![0],
+            DetailMenu::Files => (0..self.available_editors().len()).collect(),
             DetailMenu::Checkout => Vec::new(),
             DetailMenu::Branch => (0..self.branch_matches(cx).len()).collect(),
         }
@@ -326,7 +532,11 @@ impl Workspace {
         self.area_focus.details.focus(w, cx);
         match menu {
             DetailMenu::Commit => self.run_git_control(self.git_choices()[index], w, cx),
-            DetailMenu::Files => self.detail_action(Act::OpenFolder, w, cx),
+            DetailMenu::Files => {
+                if let Some(editor) = self.available_editors().get(index) {
+                    self.open_in_editor(editor.id, w, cx);
+                }
+            }
             DetailMenu::Scripts if index == self.scripts.len() => self.start_action(None, w, cx),
             DetailMenu::Scripts => self.detail_action(Act::Menu(Menu::ConfirmScript(index)), w, cx),
             DetailMenu::Checkout => {}
@@ -367,11 +577,7 @@ impl Workspace {
         }
         use DetailMenu::*;
         match d.keyboard.current()? {
-            Stop::Control(Files) => Some(if cfg!(target_os = "macos") {
-                "Open in Finder"
-            } else {
-                "Open in Files"
-            }),
+            Stop::Control(Files) => Some("details-open-in"),
             Stop::Menu(Files) => Some("Choose editor"),
             Stop::Control(Scripts) => Some("Run project script"),
             Stop::Menu(Scripts) => Some("Project scripts"),

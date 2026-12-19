@@ -51,9 +51,21 @@ impl GitCommand {
 }
 
 impl Workspace {
+    pub(super) fn quiet_git_thread(&self) -> bool {
+        self.current().is_some_and(|thread| {
+            thread.unsent
+                || (!thread.running
+                    && thread.has_completed_run == Some(false)
+                    && self.messages.iter().all(|m| m.imported))
+        })
+    }
+
     pub(in crate::ui) fn git_succeeded(&mut self, label: String, cx: &mut Context<Self>) {
         if self.details_open() && self.detail_enabled("gitActions") {
-            self.panel_state.details.git_success = Some((label, std::time::Instant::now()));
+            self.panel_state.details.git_success = Some((label.clone(), std::time::Instant::now()));
+            if self.quiet_git_thread() {
+                self.toast = Some(label);
+            }
         } else {
             self.toast = Some(label);
         }
@@ -220,8 +232,38 @@ impl Workspace {
     }
 
     pub(super) fn open_git_preview(&mut self, cx: &mut Context<Self>) {
-        self.panel_state.details = Default::default();
-        self.open_panel(Panel::Diff);
+        if !self.panel_state.inline {
+            self.panel_state.details = Default::default();
+        } else {
+            self.panel_state.details.menu = None;
+            self.panel_state.details.visibility = None;
+        }
+        self.panel_state.popup = None;
+        self.cancel_file_open();
+        if self.terminal_in_panel() {
+            self.leave_side_terminal();
+        }
+        if let Some(t) = self.current() {
+            self.panel_state.set_owner((t.id, t.cwd.clone()));
+        }
+        let reopening = self.panel.is_none();
+        self.panel_state.restore_surface_focus = reopening;
+        self.panel_state.request_focus = true;
+        self.panel_state.surface_cursor = None;
+        self.panel = Some(Panel::Diff);
+        self.cancel_restored_diff();
+        self.review_repository = None;
+        self.follow_turn = false;
+        self.shown_turn = None;
+        let action = self
+            .panel_state
+            .diff
+            .remembered_base
+            .clone()
+            .map_or(WorkspaceAction::Diff(None), |branch| {
+                WorkspaceAction::Compare(branch, false)
+            });
+        self.workspace(action);
         cx.notify();
     }
 

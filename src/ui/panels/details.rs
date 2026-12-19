@@ -20,6 +20,7 @@ pub(super) struct DetailsState {
     git_dialog: bool,
     git_refresh: Option<(std::time::Instant, Option<u64>)>,
     git_success: Option<(String, std::time::Instant)>,
+    last_quota_refresh: Option<std::time::Instant>,
     tasks_expanded: bool,
     anchors: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 5],
     menu: Option<DetailMenu>,
@@ -28,9 +29,699 @@ pub(super) struct DetailsState {
     keyboard: keyboard::Keyboard,
     list_scroll: ScrollHandle,
     visibility: Option<Point<Pixels>>,
+    visibility_row: Option<usize>,
+    visibility_scroll: ScrollHandle,
+    visibility_typing: Option<settings::TypedPrefix>,
     refs: Option<Entity<InputState>>,
     editor: Option<ActionEditor>,
     publish: Option<publish::Wizard>,
+}
+
+pub(super) const VISIBILITY_ITEMS: &[(&str, &str, bool)] = &[
+    ("environment", "Environment and worktree", true),
+    ("openIn", "Open in editor", true),
+    ("scripts", "Project scripts", true),
+    ("branch", "Branch and pull request", true),
+    ("gitActions", "Git actions", true),
+    ("changes", "Changes", true),
+    ("servers", "Servers", true),
+    ("automations", "Automations", true),
+    ("lineage", "Lineage", true),
+    ("sideChats", "Side chats", true),
+    ("tasks", "Agent tasks", false),
+    ("usage", "Usage limits", false),
+    ("context", "Context window", false),
+    ("machineLoad", "Machine load", false),
+];
+
+#[derive(Clone)]
+pub(super) struct ExternalEditor {
+    pub(super) id: &'static str,
+    pub(super) label: &'static str,
+    pub(super) icon: &'static str,
+    command: Option<PathBuf>,
+    base_args: &'static [&'static str],
+    terminal: bool,
+}
+
+struct EditorSpec {
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    commands: &'static [&'static str],
+    base_args: &'static [&'static str],
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    mac_apps: &'static [&'static str],
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    win_dirs: &'static [&'static str],
+    jetbrains: bool,
+    terminal: bool,
+}
+
+const EDITOR_SPECS: &[EditorSpec] = &[
+    EditorSpec {
+        id: "cursor",
+        label: "Cursor",
+        icon: "file-code-corner",
+        commands: &["cursor"],
+        base_args: &[],
+        mac_apps: &["Cursor"],
+        win_dirs: &["Cursor"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "vscode",
+        label: "VS Code",
+        icon: "file-code-corner",
+        commands: &["code"],
+        base_args: &[],
+        mac_apps: &["Visual Studio Code"],
+        win_dirs: &["Microsoft VS Code"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "vscode-insiders",
+        label: "VS Code Insiders",
+        icon: "file-code-corner",
+        commands: &["code-insiders"],
+        base_args: &[],
+        mac_apps: &["Visual Studio Code - Insiders"],
+        win_dirs: &["Microsoft VS Code Insiders"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "vscodium",
+        label: "VSCodium",
+        icon: "file-code-corner",
+        commands: &["codium"],
+        base_args: &[],
+        mac_apps: &["VSCodium"],
+        win_dirs: &["VSCodium"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "zed",
+        label: "Zed",
+        icon: "file-code-corner",
+        commands: &["zed", "zeditor"],
+        base_args: &[],
+        mac_apps: &["Zed"],
+        win_dirs: &["Zed"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "windsurf",
+        label: "Windsurf",
+        icon: "file-code-corner",
+        commands: &["windsurf"],
+        base_args: &[],
+        mac_apps: &["Windsurf"],
+        win_dirs: &["Windsurf"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "trae",
+        label: "Trae",
+        icon: "file-code-corner",
+        commands: &["trae"],
+        base_args: &[],
+        mac_apps: &["Trae"],
+        win_dirs: &["Trae"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "kiro",
+        label: "Kiro",
+        icon: "file-code-corner",
+        commands: &["kiro"],
+        base_args: &[],
+        mac_apps: &["Kiro"],
+        win_dirs: &["Kiro"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "antigravity",
+        label: "Antigravity",
+        icon: "file-code-corner",
+        commands: &["antigravity-ide", "agy-ide"],
+        base_args: &[],
+        mac_apps: &["Antigravity IDE"],
+        win_dirs: &["Antigravity IDE"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "subl",
+        label: "Sublime Text",
+        icon: "file-code-corner",
+        commands: &["subl"],
+        base_args: &[],
+        mac_apps: &["Sublime Text"],
+        win_dirs: &["Sublime Text"],
+        jetbrains: false,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "idea",
+        label: "IntelliJ IDEA",
+        icon: "app-window",
+        commands: &["idea"],
+        base_args: &[],
+        mac_apps: &["IntelliJ IDEA", "IntelliJ IDEA CE", "IntelliJ IDEA Ultimate"],
+        win_dirs: &["IntelliJ IDEA", "IntelliJ IDEA Community Edition"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "clion",
+        label: "CLion",
+        icon: "app-window",
+        commands: &["clion"],
+        base_args: &[],
+        mac_apps: &["CLion"],
+        win_dirs: &["CLion"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "rustrover",
+        label: "RustRover",
+        icon: "app-window",
+        commands: &["rustrover"],
+        base_args: &[],
+        mac_apps: &["RustRover"],
+        win_dirs: &["RustRover"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "pycharm",
+        label: "PyCharm",
+        icon: "app-window",
+        commands: &["pycharm"],
+        base_args: &[],
+        mac_apps: &["PyCharm", "PyCharm CE"],
+        win_dirs: &["PyCharm", "PyCharm Community Edition"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "goland",
+        label: "GoLand",
+        icon: "app-window",
+        commands: &["goland"],
+        base_args: &[],
+        mac_apps: &["GoLand"],
+        win_dirs: &["GoLand"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "webstorm",
+        label: "WebStorm",
+        icon: "app-window",
+        commands: &["webstorm"],
+        base_args: &[],
+        mac_apps: &["WebStorm"],
+        win_dirs: &["WebStorm"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "phpstorm",
+        label: "PhpStorm",
+        icon: "app-window",
+        commands: &["phpstorm"],
+        base_args: &[],
+        mac_apps: &["PhpStorm"],
+        win_dirs: &["PhpStorm"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "rider",
+        label: "Rider",
+        icon: "app-window",
+        commands: &["rider"],
+        base_args: &[],
+        mac_apps: &["Rider", "JetBrains Rider"],
+        win_dirs: &["JetBrains Rider", "Rider"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "rubymine",
+        label: "RubyMine",
+        icon: "app-window",
+        commands: &["rubymine"],
+        base_args: &[],
+        mac_apps: &["RubyMine"],
+        win_dirs: &["RubyMine"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "datagrip",
+        label: "DataGrip",
+        icon: "app-window",
+        commands: &["datagrip"],
+        base_args: &[],
+        mac_apps: &["DataGrip"],
+        win_dirs: &["DataGrip"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "dataspell",
+        label: "DataSpell",
+        icon: "app-window",
+        commands: &["dataspell"],
+        base_args: &[],
+        mac_apps: &["DataSpell"],
+        win_dirs: &["DataSpell"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "aqua",
+        label: "Aqua",
+        icon: "app-window",
+        commands: &["aqua"],
+        base_args: &[],
+        mac_apps: &["Aqua"],
+        win_dirs: &["Aqua"],
+        jetbrains: true,
+        terminal: false,
+    },
+    EditorSpec {
+        id: "nvim",
+        label: "Neovim",
+        icon: "terminal",
+        commands: &["nvim"],
+        base_args: &[],
+        mac_apps: &[],
+        win_dirs: &[],
+        jetbrains: false,
+        terminal: true,
+    },
+    EditorSpec {
+        id: "hx",
+        label: "Helix",
+        icon: "terminal",
+        commands: &["hx", "helix"],
+        base_args: &[],
+        mac_apps: &[],
+        win_dirs: &[],
+        jetbrains: false,
+        terminal: true,
+    },
+];
+
+fn file_manager_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Finder"
+    } else if cfg!(target_os = "windows") {
+        "File Explorer"
+    } else {
+        "Files"
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path(command: &str) -> Option<PathBuf> {
+    let direct = std::path::Path::new(command);
+    if direct.is_absolute() || command.contains(std::path::MAIN_SEPARATOR) {
+        return is_executable_file(direct).then(|| direct.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(command);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        for ext in &exts {
+            let with_ext = dir.join(format!("{command}{ext}"));
+            if is_executable_file(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_editor_binary(spec: &EditorSpec) -> Option<PathBuf> {
+    for &cmd in spec.commands {
+        if let Some(found) = find_in_path(cmd) {
+            return Some(found);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut candidates = Vec::new();
+    #[cfg(not(target_os = "linux"))]
+    let primary = spec.commands[0];
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(h) = &home {
+            roots.insert(0, h.join("Applications"));
+        }
+        for root in roots {
+            for &app in spec.mac_apps {
+                let contents = root.join(format!("{app}.app")).join("Contents");
+                if spec.id == "zed" {
+                    candidates.push(contents.join("MacOS").join("cli"));
+                } else if spec.id == "subl" {
+                    candidates.push(contents.join("SharedSupport/bin/subl"));
+                } else if spec.jetbrains {
+                    candidates.push(contents.join("MacOS").join(primary));
+                } else {
+                    candidates.push(contents.join("Resources/app/bin").join(primary));
+                    candidates.push(contents.join("Resources/app/bin/code"));
+                }
+            }
+        }
+        if spec.jetbrains
+            && let Some(h) = &home
+        {
+            candidates.push(
+                h.join("Library/Application Support/JetBrains/Toolbox/scripts")
+                    .join(primary),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/snap/bin"),
+        ];
+        if let Some(h) = &home {
+            dirs.insert(0, h.join(".local/bin"));
+        }
+        if spec.jetbrains {
+            let data = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+            if let Some(d) = data {
+                dirs.push(d.join("JetBrains/Toolbox/scripts"));
+            }
+        }
+        if spec.id == "subl" {
+            candidates.push(PathBuf::from("/opt/sublime_text/sublime_text"));
+        } else if spec.id == "vscode" {
+            candidates.push(PathBuf::from("/usr/share/code/bin/code"));
+        }
+        for dir in dirs {
+            for &cmd in spec.commands {
+                candidates.push(dir.join(cmd));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut roots = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            roots.push(local.join("Programs"));
+            if spec.jetbrains {
+                candidates.push(
+                    local
+                        .join("JetBrains/Toolbox/scripts")
+                        .join(format!("{primary}.cmd")),
+                );
+            }
+        }
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(v) = std::env::var_os(var) {
+                roots.push(PathBuf::from(v));
+            }
+        }
+        for root in &roots {
+            if spec.jetbrains {
+                for base in [root.clone(), root.join("JetBrains")] {
+                    if let Ok(entries) = std::fs::read_dir(base) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy();
+                            if spec
+                                .win_dirs
+                                .iter()
+                                .any(|d| name == *d || name.starts_with(&format!("{d} ")))
+                            {
+                                candidates.push(entry.path().join("bin").join(format!("{primary}64.exe")));
+                                candidates.push(entry.path().join("bin").join(format!("{primary}.exe")));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &dir in spec.win_dirs {
+                    let base = root.join(dir);
+                    candidates.push(base.join("resources/app/bin").join(format!("{primary}.cmd")));
+                    candidates.push(base.join("resources/app/bin/code.cmd"));
+                    candidates.push(base.join("bin").join(format!("{primary}.cmd")));
+                    candidates.push(base.join("bin/code.cmd"));
+                    if spec.id == "zed" {
+                        candidates.push(base.join("bin/zed.exe"));
+                        candidates.push(base.join("zed.exe"));
+                    } else if spec.id == "subl" {
+                        candidates.push(base.join("subl.exe"));
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+fn detect_installed_editors(force_refresh: bool) -> Vec<ExternalEditor> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Vec<ExternalEditor>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if !force_refresh
+        && let Ok(guard) = cache.lock()
+        && let Some((at, list)) = guard.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return list.clone();
+    }
+    let mut found = Vec::new();
+    for spec in EDITOR_SPECS {
+        if let Some(command) = resolve_editor_binary(spec) {
+            found.push(ExternalEditor {
+                id: spec.id,
+                label: spec.label,
+                icon: spec.icon,
+                command: Some(command),
+                base_args: spec.base_args,
+                terminal: spec.terminal,
+            });
+        }
+    }
+    found.push(ExternalEditor {
+        id: "file-manager",
+        label: file_manager_label(),
+        icon: "folder-closed",
+        command: None,
+        base_args: &[],
+        terminal: false,
+    });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn spawn_detached(
+    program: &std::path::Path,
+    args: &[std::ffi::OsString],
+    cwd: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn().map(|_| ())
+}
+
+fn spawn_terminal_editor(
+    editor_bin: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<bool, std::io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_gui {
+            return Ok(false);
+        }
+        let mut candidates: Vec<(String, &'static str)> = Vec::new();
+        if let Some(term) = std::env::var("TERMINAL").ok().filter(|s| !s.trim().is_empty()) {
+            candidates.push((term, "generic"));
+        }
+        for &(name, kind) in &[
+            ("ghostty", "dash-e"),
+            ("kitty", "kitty"),
+            ("alacritty", "alacritty"),
+            ("wezterm", "wezterm"),
+            ("gnome-terminal", "dash-dash"),
+            ("konsole", "dash-e"),
+            ("xfce4-terminal", "dash-e"),
+            ("x-terminal-emulator", "dash-e"),
+            ("foot", "dash-e"),
+            ("xterm", "dash-e"),
+        ] {
+            candidates.push((name.to_owned(), kind));
+        }
+        for (name, kind) in candidates {
+            let Some(term_bin) = find_in_path(&name) else {
+                continue;
+            };
+            let args: Vec<std::ffi::OsString> = match kind {
+                "kitty" => vec![
+                    "--directory".into(),
+                    cwd.as_os_str().to_owned(),
+                    editor_bin.as_os_str().to_owned(),
+                    cwd.as_os_str().to_owned(),
+                ],
+                "alacritty" => vec![
+                    "--working-directory".into(),
+                    cwd.as_os_str().to_owned(),
+                    "-e".into(),
+                    editor_bin.as_os_str().to_owned(),
+                    cwd.as_os_str().to_owned(),
+                ],
+                "wezterm" => vec![
+                    "start".into(),
+                    "--cwd".into(),
+                    cwd.as_os_str().to_owned(),
+                    "--".into(),
+                    editor_bin.as_os_str().to_owned(),
+                    cwd.as_os_str().to_owned(),
+                ],
+                "dash-dash" => vec![
+                    "--working-directory".into(),
+                    cwd.as_os_str().to_owned(),
+                    "--".into(),
+                    editor_bin.as_os_str().to_owned(),
+                    cwd.as_os_str().to_owned(),
+                ],
+                _ => vec![
+                    "-e".into(),
+                    editor_bin.as_os_str().to_owned(),
+                    cwd.as_os_str().to_owned(),
+                ],
+            };
+            spawn_detached(&term_bin, &args, cwd)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (editor_bin, cwd);
+        Ok(false)
+    }
+}
+
+struct DetailQuotaWindow {
+    label: String,
+    left: u8,
+    reset: Option<i64>,
+    color: Rgba,
+}
+
+enum DetailQuotaState {
+    Windows(Vec<DetailQuotaWindow>),
+    Refreshing,
+    Unavailable,
+}
+
+fn quota_duration(seconds: i64) -> String {
+    match seconds {
+        86400.. => format!("{}d {}h", seconds / 86400, seconds / 3600 % 24),
+        3600.. => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{}m", (seconds / 60).max(1)),
+    }
+}
+
+fn quota_reset_time(reading: &QuotaReading) -> Option<i64> {
+    Some(
+        chrono::DateTime::parse_from_rfc3339(reading.reset.as_ref()?)
+            .ok()?
+            .timestamp(),
+    )
+}
+
+fn quota_weight(plan: Option<&str>, label: &str) -> f64 {
+    match (plan, label) {
+        (Some("ChatGPT Plus Subscription"), "Session" | "Weekly") => 1.,
+        (Some("ChatGPT Pro 100 Subscription"), "Session" | "Weekly") => 5.,
+        (Some("ChatGPT Pro 200 Subscription"), "Session" | "Weekly") => 20.,
+        _ => 0.,
+    }
+}
+
+fn quota_label_order(label: &str) -> u8 {
+    match label {
+        "Session" => 0,
+        "Weekly" => 1,
+        l if l.starts_with("Weekly · ") => 2,
+        _ => 3,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +764,7 @@ impl Workspace {
     /// Inline cards are on by default. The floating card at narrower widths
     /// is independent and doesn't change the saved per-thread choice.
     pub(in crate::ui) fn sync_details(&mut self, window: &Window) {
+        self.sync_terminal_layout();
         let inline = self.inline_details_fit(window);
         let changed = self.panel_state.inline != inline;
         self.panel_state.inline = inline;
@@ -188,9 +880,510 @@ impl Workspace {
     pub(in crate::ui) fn restore_detail_stop(&self, window: &mut Window, cx: &mut Context<Self>) {
         // Reopening the floating card restores its last control. On the
         // first mouse open the composer retains focus.
-        if self.floating_details(window) && self.panel_state.details.keyboard.active.is_some() {
+        if self.floating_details(window)
+            && window.last_input_was_keyboard()
+            && self.panel_state.details.keyboard.active.is_some()
+        {
             self.area_focus.details.focus(window, cx);
         }
+    }
+
+    pub(super) fn available_editors(&self) -> Vec<ExternalEditor> {
+        detect_installed_editors(false)
+    }
+
+    pub(super) fn preferred_editor(&self) -> ExternalEditor {
+        let editors = self.available_editors();
+        let preferred = self.preference("preferred-editor", "");
+        editors
+            .iter()
+            .find(|e| e.id == preferred)
+            .or_else(|| editors.first())
+            .cloned()
+            .unwrap_or(ExternalEditor {
+                id: "file-manager",
+                label: file_manager_label(),
+                icon: "folder-closed",
+                command: None,
+                base_args: &[],
+                terminal: false,
+            })
+    }
+
+    pub(in crate::ui) fn open_in_preferred_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.preferred_editor();
+        self.open_in_editor(editor.id, window, cx);
+    }
+
+    pub(in crate::ui) fn open_in_editor(
+        &mut self,
+        editor_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_state.details.menu = None;
+        self.panel_state.details.menu_row = None;
+        let editors = detect_installed_editors(false);
+        let Some(editor) = editors.into_iter().find(|e| e.id == editor_id) else {
+            return;
+        };
+        if self.preference("preferred-editor", "") != editor.id {
+            self.state
+                .options
+                .preferences
+                .insert("preferred-editor".into(), editor.id.to_owned());
+            self.save_settings();
+        }
+        if self.client.remote {
+            self.toast = Some("Remote workspace. Use the server’s file panel.".into());
+            cx.notify();
+            return;
+        }
+        let Some(cwd) = self.current().map(|t| t.cwd.clone()) else {
+            cx.notify();
+            return;
+        };
+        if let Some(binary) = editor.command {
+            if editor.terminal {
+                match spawn_terminal_editor(&binary, &cwd) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let cmd_name = binary
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| editor.id.to_owned());
+                        self.open_terminal(true, false, window, cx);
+                        self.write_terminal(format!(" {cmd_name} .\r").into_bytes());
+                    }
+                    Err(e) => {
+                        self.toast = Some(format!("Failed to open in {}: {e}", editor.label));
+                    }
+                }
+            } else {
+                let mut args: Vec<std::ffi::OsString> =
+                    editor.base_args.iter().map(Into::into).collect();
+                args.push(cwd.as_os_str().to_owned());
+                if let Err(e) = spawn_detached(&binary, &args, &cwd) {
+                    self.toast = Some(format!("Failed to open in {}: {e}", editor.label));
+                }
+            }
+        } else if let Err(e) = open::that_detached(&cwd) {
+            self.toast = Some(e.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn details_is_customized(&self) -> bool {
+        self.state.options.preferences.contains_key("details.order")
+            || VISIBILITY_ITEMS
+                .iter()
+                .any(|&(id, _, on)| self.detail_enabled(id) != on)
+    }
+
+    pub(super) fn toggle_detail_visibility_item(&mut self, id: &str) {
+        if id == "reset" {
+            self.state
+                .options
+                .preferences
+                .retain(|key, _| !key.starts_with("details."));
+        } else if let Some(&(_, _, default)) = VISIBILITY_ITEMS.iter().find(|&&(key, _, _)| key == id)
+        {
+            let key = format!("details.{id}");
+            let on = !self.detail_enabled(id);
+            if on == default {
+                self.state.options.preferences.remove(&key);
+            } else {
+                self.state.options.preferences.insert(key, on.to_string());
+            }
+        } else {
+            return;
+        }
+        self.save_settings();
+    }
+
+    fn active_quota_provider(&self) -> Option<QuotaProvider> {
+        let driver = self
+            .state
+            .providers
+            .iter()
+            .find(|p| p.name == self.selection.provider)
+            .map(Provider::driver_name)
+            .unwrap_or(self.selection.provider.as_str());
+        match driver {
+            "Claude" => Some(QuotaProvider::Claude),
+            "Codex" => Some(QuotaProvider::Codex),
+            "Grok Build" | "Grok" => Some(QuotaProvider::Grok),
+            _ => None,
+        }
+    }
+
+    fn detail_quota_state(&self) -> DetailQuotaState {
+        let time = now();
+        let target = self.active_quota_provider();
+        if let Some(driver) = target {
+            let mut accounts: HashMap<Id, HashMap<&str, (&QuotaSource, &HubAccount, &QuotaReading)>> =
+                HashMap::new();
+            for source in self.state.quota_sources.iter().filter(|s| s.enabled && s.hub) {
+                for reading in &source.readings {
+                    let Some(account) = &reading.hub_account else {
+                        continue;
+                    };
+                    if account.provider != driver {
+                        continue;
+                    }
+                    let windows = accounts.entry(account.id).or_default();
+                    if windows
+                        .get(reading.label.as_str())
+                        .is_none_or(|(prev, _, _)| source.checked_at > prev.checked_at)
+                    {
+                        windows.insert(&reading.label, (source, account, reading));
+                    }
+                }
+            }
+            if !accounts.is_empty() {
+                let mut labels: Vec<&str> = accounts
+                    .values()
+                    .flat_map(|w| w.keys().copied())
+                    .collect();
+                labels.sort_by_key(|l| (quota_label_order(l), *l));
+                labels.dedup();
+                let mut result = Vec::new();
+                for label in labels {
+                    let mut entries = Vec::new();
+                    for windows in accounts.values() {
+                        let Some(&(source, account, reading)) = windows.get(label) else {
+                            continue;
+                        };
+                        let mut used = reading.used.clamp(0., 100.);
+                        let mut reset = quota_reset_time(reading);
+                        if reading.label == "Session"
+                            && let Some(weekly) = source.readings.iter().find(|r| {
+                                r.label == "Weekly"
+                                    && r.used >= 100.
+                                    && r.hub_account.as_ref().is_some_and(|a| {
+                                        a.id == account.id && a.provider == account.provider
+                                    })
+                            })
+                        {
+                            let cutoff = source.checked_at.max(time);
+                            reset = match (reset, quota_reset_time(weekly)) {
+                                (Some(s), Some(w)) if s > cutoff && w > cutoff => {
+                                    if s <= w || used >= 100. {
+                                        Some(s.max(w))
+                                    } else {
+                                        Some(w)
+                                    }
+                                }
+                                _ => None,
+                            };
+                            used = 100.;
+                        }
+                        let w = quota_weight(account.plan.as_deref(), &reading.label);
+                        entries.push((used, w, reset));
+                    }
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let equal = entries.iter().any(|&(_, w, _)| w == 0.);
+                    let mut total = 0.;
+                    let mut used_sum = 0.;
+                    let mut next_reset = None;
+                    for (u, w, r) in entries {
+                        let weight = if equal { 1. } else { w };
+                        total += weight;
+                        used_sum += u * weight;
+                        if let Some(at) = r
+                            && at > time
+                        {
+                            next_reset = Some(next_reset.map_or(at, |prev: i64| prev.min(at)));
+                        }
+                    }
+                    let left = (100. - used_sum / total).round().clamp(0., 100.) as u8;
+                    let color = if left <= 10 {
+                        rgb(0xff5353)
+                    } else if left <= 20 {
+                        rgb(0xfd9e28)
+                    } else if driver == QuotaProvider::Claude {
+                        rgb(0xd97757)
+                    } else {
+                        self.fg().opacity(0.65)
+                    };
+                    result.push(DetailQuotaWindow {
+                        label: label.to_owned(),
+                        left,
+                        reset: next_reset,
+                        color,
+                    });
+                }
+                if !result.is_empty() {
+                    return DetailQuotaState::Windows(result);
+                }
+            }
+        }
+        // Fall back to enabled non-hub HTTP quota feeds when present.
+        let mut feed_windows = Vec::new();
+        let mut refreshing = false;
+        for source in self.state.quota_sources.iter().filter(|s| s.enabled) {
+            if source.readings.is_empty() && source.status.is_empty() {
+                refreshing = true;
+            }
+            if !source.hub || !source.readings.iter().any(|r| r.hub_account.is_some()) {
+                for reading in &source.readings {
+                    let left = (100. - reading.used.clamp(0., 100.)).round() as u8;
+                    let color = if left <= 10 {
+                        rgb(0xff5353)
+                    } else if left <= 20 {
+                        rgb(0xfd9e28)
+                    } else {
+                        self.fg().opacity(0.65)
+                    };
+                    feed_windows.push(DetailQuotaWindow {
+                        label: reading.label.clone(),
+                        left,
+                        reset: quota_reset_time(reading),
+                        color,
+                    });
+                }
+            }
+        }
+        if !feed_windows.is_empty() {
+            return DetailQuotaState::Windows(feed_windows);
+        }
+        if refreshing {
+            DetailQuotaState::Refreshing
+        } else {
+            DetailQuotaState::Unavailable
+        }
+    }
+
+    fn detail_usage_rows(&self, over: Rgba, cx: &Context<Self>) -> Div {
+        let highlighted = self
+            .panel_state
+            .details
+            .keyboard
+            .highlighted(Stop::Usage);
+        let time = now();
+        match self.detail_quota_state() {
+            DetailQuotaState::Windows(windows) => {
+                let mut group = col()
+                    .id("details-limits")
+                    .relative()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(over))
+                    .when(highlighted, |s| s.child(self.detail_ring(0., false)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.detail_action(Act::Settings("Usage"), window, cx);
+                    }));
+                for (i, w) in windows.into_iter().take(4).enumerate() {
+                    let reset_text = w.reset.map(|at| {
+                        if at > time {
+                            format!(" · resets in {}", quota_duration(at - time))
+                        } else {
+                            " · resets now".into()
+                        }
+                    });
+                    let tip = format!(
+                        "{}: {}% left{}\nOpen usage",
+                        w.label,
+                        w.left,
+                        reset_text.as_deref().unwrap_or("")
+                    );
+                    let ink = if w.left <= 20 { w.color } else { self.dim() };
+                    group = group.child(
+                        row()
+                            .id(("details-limit-row", i))
+                            .flex_none()
+                            .h(px(24.))
+                            .px(px(10.))
+                            .gap(px(10.))
+                            .text_size(px(12.))
+                            .text_color(self.dim())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                            .child(
+                                div()
+                                    .max_w(px(88.))
+                                    .truncate()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(w.label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(24.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(self.dim().opacity(if self.state.options.light {
+                                        0.3
+                                    } else {
+                                        0.2
+                                    }))
+                                    .when(w.left > 0, |s| {
+                                        s.child(
+                                            div()
+                                                .h_full()
+                                                .min_w(px(6.))
+                                                .w(relative(f32::from(w.left) / 100.))
+                                                .rounded_full()
+                                                .bg(w.color),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(if w.left <= 20 {
+                                        ink
+                                    } else {
+                                        self.fg().opacity(0.8)
+                                    })
+                                    .child(format!("{}% left", w.left)),
+                            ),
+                    );
+                }
+                col().child(group)
+            }
+            DetailQuotaState::Refreshing => col().child(
+                row()
+                    .id("details-limits")
+                    .relative()
+                    .when(highlighted, |s| s.child(self.detail_ring(0., false)))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .text_size(px(12.))
+                    .text_color(self.dim())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(over))
+                    .tooltip(|window, cx| Tooltip::new("Open usage").build(window, cx))
+                    .child(div().font_weight(FontWeight::NORMAL).child("Limits"))
+                    .child(spacer())
+                    .child("Refreshing…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.detail_action(Act::Settings("Usage"), window, cx);
+                    })),
+            ),
+            DetailQuotaState::Unavailable => col().child(
+                row()
+                    .id("details-limits")
+                    .relative()
+                    .when(highlighted, |s| s.child(self.detail_ring(0., false)))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .text_size(px(12.))
+                    .text_color(self.dim())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(over))
+                    .tooltip(|window, cx| Tooltip::new("Open usage").build(window, cx))
+                    .child(div().font_weight(FontWeight::NORMAL).child("Limits"))
+                    .child(spacer())
+                    .child("Unavailable")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.detail_action(Act::Settings("Usage"), window, cx);
+                    })),
+            ),
+        }
+    }
+
+    fn details_visibility_menu(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let edge = if !self.state.options.light {
+            self.scheme_color("edge", rgb(0x252525))
+        } else {
+            self.edge()
+        };
+        let over = self.over();
+        let selected = self.panel_state.details.visibility_row;
+        let mut items = col()
+            .id("thread-visibility-items")
+            .occlude()
+            .w(px(232.))
+            .max_h((window.viewport_size().height - px(16.)).min(px(468.)))
+            .track_scroll(&self.panel_state.details.visibility_scroll)
+            .overflow_y_scroll()
+            .p(px(4.))
+            .bg(self.dropdown_glass(self.surface()))
+            .text_color(self.fg())
+            .border_1()
+            .border_color(edge)
+            .rounded(px(8.))
+            .shadow_lg()
+            .text_size(px(14.))
+            .child(
+                muted_label("Show in thread details")
+                    .px(px(8.))
+                    .py(px(6.)),
+            );
+        for (i, &(id, label, _)) in VISIBILITY_ITEMS.iter().enumerate() {
+            items = items.child(
+                row()
+                    .id(format!("detail-{id}"))
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .font_weight(FontWeight::NORMAL)
+                    .when(selected == Some(i), |s| s.bg(over))
+                    .hover(move |s| s.bg(over))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.panel_state.details.visibility_row != Some(i) {
+                            this.panel_state.details.visibility_row = Some(i);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        icon("check")
+                            .size(px(16.))
+                            .text_color(self.fg())
+                            .when(!self.detail_enabled(id), |s| s.opacity(0.)),
+                    )
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_detail_visibility_item(id);
+                        cx.notify();
+                    })),
+            );
+        }
+        let modified = self.details_is_customized();
+        let reset_idx = VISIBILITY_ITEMS.len();
+        items
+            .child(div().flex_none().h(px(1.)).bg(edge).my(px(4.)).mx(px(8.)))
+            .child(
+                row()
+                    .id("reset-thread-visibility")
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .font_weight(FontWeight::NORMAL)
+                    .when(modified, |s| {
+                        s.cursor_pointer()
+                            .when(selected == Some(reset_idx), |s| s.bg(over))
+                            .hover(move |s| s.bg(over))
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.panel_state.details.visibility_row != Some(reset_idx) {
+                                    this.panel_state.details.visibility_row = Some(reset_idx);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_detail_visibility_item("reset");
+                                this.panel_state.details.visibility_row = None;
+                                cx.notify();
+                            }))
+                    })
+                    .when(!modified, |s| s.opacity(0.55).cursor_default())
+                    .child("Reset to default"),
+            )
     }
 
     fn show_details(&mut self) {
@@ -324,8 +1517,9 @@ impl Workspace {
             }
         }
         let chord = shortcuts::chord(k);
-        if chord == "Mod+O" && self.current().is_some() {
-            self.detail_action(Act::OpenFolder, window, cx);
+        let favorite = self.binding("editor.favorite");
+        if !favorite.is_empty() && chord == favorite && self.current().is_some() {
+            self.open_in_preferred_editor(window, cx);
             return true;
         }
         // The application's own accelerators take precedence if a later
@@ -339,12 +1533,24 @@ impl Workspace {
             && !shortcuts::COMMANDS
                 .iter()
                 .any(|c| self.binding(c.0) == chord)
-            && let Some(index) = self.project_actions().iter().position(|s| s.chord == chord)
         {
-            // The shortcut is available before the first server script listing.
-            self.load_project_actions(Vec::new());
-            self.detail_action(Act::Menu(Menu::ConfirmScript(index)), window, cx);
-            return true;
+            let actions = self.project_actions();
+            if let Some(index) = actions.iter().position(|s| s.chord == chord) {
+                let server: Vec<_> = self
+                    .scripts
+                    .iter()
+                    .filter(|(name, cmd)| {
+                        !actions
+                            .iter()
+                            .any(|a| &a.name == name && &a.command == cmd)
+                    })
+                    .cloned()
+                    .collect();
+                // The shortcut is available before the first server script listing.
+                self.load_project_actions(server);
+                self.detail_action(Act::Menu(Menu::ConfirmScript(index)), window, cx);
+                return true;
+            }
         }
         false
     }
@@ -369,23 +1575,30 @@ impl Workspace {
                 return;
             }
         }
+        if menu == DetailMenu::Files && self.panel_state.details.menu != Some(menu) {
+            let _ = detect_installed_editors(true);
+        }
         self.hint = None;
         let workspace_index = self.draft_selection(Menu::DraftWorkspace, cx);
         let state = &mut self.panel_state.details;
         state.visibility = None;
+        state.visibility_row = None;
+        state.visibility_typing = None;
         state.navigation = Default::default();
         state.menu_row = None;
         state.list_scroll = ScrollHandle::new();
-        state.keyboard.active = Some(
-            if matches!(
-                menu,
-                DetailMenu::Files | DetailMenu::Scripts | DetailMenu::Commit
-            ) {
-                Stop::Menu(menu)
-            } else {
-                Stop::Control(menu)
-            },
-        );
+        if window.last_input_was_keyboard() {
+            state.keyboard.active = Some(
+                if matches!(
+                    menu,
+                    DetailMenu::Files | DetailMenu::Scripts | DetailMenu::Commit
+                ) {
+                    Stop::Menu(menu)
+                } else {
+                    Stop::Control(menu)
+                },
+            );
+        }
         state.menu = (state.menu != Some(menu)).then_some(menu);
         if state.menu == Some(DetailMenu::Checkout) {
             state.menu_row = Some(workspace_index);
@@ -524,18 +1737,26 @@ impl Workspace {
             .then(|| self.git_blocked(self.quick_git()))
             .flatten();
         let disabled_menu = menu == DetailMenu::Commit && !self.git_menu_available();
-        let hints = match menu {
-            DetailMenu::Scripts => Some(("Run project script", "Project scripts")),
+        let preferred_editor_tip = (menu == DetailMenu::Files)
+            .then(|| format!("Open in {}", self.preferred_editor().label));
+        let hints: Option<(&'static str, String, &'static str)> = match menu {
+            DetailMenu::Scripts => Some((
+                "Run project script",
+                "Run project script".into(),
+                "Project scripts",
+            )),
             DetailMenu::Files => Some((
-                if cfg!(target_os = "macos") {
-                    "Open in Finder"
-                } else {
-                    "Open in Files"
-                },
+                "details-open-in",
+                preferred_editor_tip.unwrap_or_else(|| format!("Open in {}", file_manager_label())),
                 "Choose editor",
             )),
             DetailMenu::Commit => Some((
-                blocked.unwrap_or_else(|| self.quick_git().label()),
+                if blocked.is_some() {
+                    "details-git-blocked"
+                } else {
+                    self.quick_git().label()
+                },
+                blocked.unwrap_or_else(|| self.quick_git().label()).into(),
                 "Git action options",
             )),
             _ => None,
@@ -615,15 +1836,11 @@ impl Workspace {
                 cx.stop_propagation();
                 this.toggle_detail_menu(menu, window, cx);
             }));
-        if let Some((main, chooser)) = hints
+        let has_hints = hints.is_some();
+        if let Some((trigger, main_tip, chooser)) = hints
             && state.menu.is_none()
         {
-            let trigger = if blocked.is_some() {
-                "details-git-blocked"
-            } else {
-                main
-            };
-            primary = self.with_hint(primary, trigger, main.into(), blocked.is_none(), cx);
+            primary = self.with_hint(primary, trigger, main_tip, blocked.is_none(), cx);
             if !disabled_menu {
                 arrow = self.with_hint(arrow, chooser, chooser.into(), true, cx);
             }
@@ -634,15 +1851,19 @@ impl Workspace {
                 s.child(self.detail_ring(0., true))
             }))
             .when(kb.highlighted(Stop::Control(menu)), |s| {
-                s.child(self.detail_ring(if hints.is_some() { 32. } else { 0. }, false))
+                s.child(self.detail_ring(if has_hints { 32. } else { 0. }, false))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if menu == DetailMenu::Commit {
+                if menu == DetailMenu::Files {
+                    this.open_in_preferred_editor(window, cx);
+                } else if menu == DetailMenu::Commit {
                     if blocked.is_some() {
                         this.workspace(WorkspaceAction::Status);
                         return;
                     }
-                    this.panel_state.details.keyboard.active = Some(Stop::Control(menu));
+                    if window.last_input_was_keyboard() {
+                        this.panel_state.details.keyboard.active = Some(Stop::Control(menu));
+                    }
                     this.run_git_control(this.quick_git(), window, cx);
                 } else if let Some(act) = &action {
                     this.detail_action(act.clone(), window, cx);
@@ -778,25 +1999,52 @@ impl Workspace {
                 }
             }
             DetailMenu::Files => {
-                body = body.child(
-                    self.detail_item(
-                        0,
-                        "folder-closed",
-                        if cfg!(target_os = "macos") {
-                            "Finder"
-                        } else {
-                            "Files"
-                        },
-                        Some(Act::OpenFolder),
-                        cx,
-                    )
-                        .child(spacer())
-                        .child(
-                            small()
-                                .text_color(self.dim())
-                                .child(shortcuts::label("Mod+O")),
-                        ),
-                )
+                let editors = self.available_editors();
+                let preferred = self.preferred_editor().id;
+                let shortcut = shortcuts::label(self.binding("editor.favorite"));
+                let over = self.over();
+                let mut list = col()
+                    .id("editor-list")
+                    .track_scroll(&self.panel_state.details.list_scroll)
+                    .max_h(px(
+                        (unscale_px(window.viewport_size().height) - 220.).clamp(80., 360.),
+                    ))
+                    .overflow_y_scroll();
+                for (index, editor) in editors.into_iter().enumerate() {
+                    let editor_id = editor.id;
+                    let is_preferred = editor_id == preferred;
+                    list = list.child(
+                        row()
+                            .id(("detail-editor", index))
+                            .when(self.panel_state.details.menu_row == Some(index), |s| {
+                                s.bg(over)
+                            })
+                            .cursor_pointer()
+                            .rounded(px(4.))
+                            .h(px(28.))
+                            .flex_none()
+                            .px(px(6.))
+                            .gap(px(6.))
+                            .hover(move |s| s.bg(over))
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.panel_state.details.menu_row != Some(index) {
+                                    this.panel_state.details.menu_row = Some(index);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(icon(editor.icon).text_color(self.dim()))
+                            .child(div().truncate().child(editor.label))
+                            .child(spacer())
+                            .when(is_preferred && !shortcut.is_empty(), |s| {
+                                s.child(small().text_color(self.dim()).child(shortcut.clone()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_in_editor(editor_id, window, cx);
+                            })),
+                    );
+                }
+                body = body.child(list);
             }
             DetailMenu::Commit => {
                 let compact = window.viewport_size().width < px(640.);
@@ -1078,6 +2326,23 @@ impl Workspace {
         }
         self.poll_resources(window);
         self.update_git_preview(false);
+        if self.detail_enabled("usage") {
+            let now_ts = now();
+            let needs_refresh = self
+                .state
+                .quota_sources
+                .iter()
+                .any(|s| s.enabled && (s.checked_at == 0 || now_ts - s.checked_at > 60));
+            let cooled_down = self
+                .panel_state
+                .details
+                .last_quota_refresh
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60));
+            if needs_refresh && cooled_down && !self.disconnected {
+                self.panel_state.details.last_quota_refresh = Some(std::time::Instant::now());
+                self.request(Request::RefreshQuotas);
+            }
+        }
         let d = &mut self.panel_state.details;
         if !covered {
             d.git_dialog = false;
@@ -1085,7 +2350,8 @@ impl Workspace {
         d.keyboard.visible = !covered
             && d.visibility.is_none()
             && d.menu.is_none()
-            && self.area_focus.details.is_focused(window);
+            && self.area_focus.details.is_focused(window)
+            && (window.last_input_was_keyboard() || d.keyboard.moving_to.is_some());
         if !d.keyboard.visible {
             d.keyboard.moving_to = None;
         }
@@ -1106,10 +2372,7 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|root| !thread.cwd.starts_with(root)));
         let repo = offers_git && !self.status.branch.is_empty();
-        let quiet = thread.unsent
-            || (!thread.running
-                && thread.has_completed_run == Some(false)
-                && self.messages.iter().all(|m| m.imported));
+        let quiet = self.quiet_git_thread();
         let summary = self.panel_state.details.git.summary.as_ref();
         let (added, removed) = summary
             .map(|s| (s.added, s.removed))
@@ -1120,6 +2383,7 @@ impl Workspace {
                 || added > 0
                 || removed > 0
                 || quick == git::GitCommand::Pulling
+                || self.panel_state.details.git_success.is_some()
                 || self.git_blocked(quick).is_none());
         let usage = self.detail_enabled("usage");
         let state = &self.panel_state.details;
@@ -1137,9 +2401,13 @@ impl Workspace {
             .occlude()
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     this.panel_state.details.menu = None;
                     this.panel_state.details.visibility = Some(e.position);
+                    this.panel_state.details.visibility_row = None;
+                    this.panel_state.details.visibility_scroll = ScrollHandle::new();
+                    this.panel_state.details.visibility_typing = None;
+                    this.area_focus.details.focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1191,18 +2459,14 @@ impl Workspace {
             ));
         }
         if self.detail_enabled("openIn") {
+            let preferred = self.preferred_editor();
             blocks.push((
                 "openIn",
                 col().child(self.details_control(
                     DetailMenu::Files,
-                    "folder-closed",
-                    if cfg!(target_os = "macos") {
-                        "Open in Finder"
-                    } else {
-                        "Open in Files"
-                    }
-                    .into(),
-                    Some(Act::OpenFolder),
+                    preferred.icon,
+                    format!("Open in {}", preferred.label),
+                    None,
                     cx,
                 )),
             ));
@@ -1421,31 +2685,7 @@ impl Workspace {
         }
 
         if usage {
-            blocks.push((
-                "usage",
-                col().child(
-                    row()
-                        .id("details-limits")
-                        .relative()
-                        .when(state.keyboard.highlighted(Stop::Usage), |s| {
-                            s.child(self.detail_ring(0., false))
-                        })
-                        .h(px(24.))
-                        .px(px(10.))
-                        .rounded(px(8.))
-                        .text_size(px(12.))
-                        .text_color(self.dim())
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(over))
-                        .tooltip(|window, cx| Tooltip::new("Open usage").build(window, cx))
-                        .child(div().font_weight(FontWeight::NORMAL).child("Limits"))
-                        .child(spacer())
-                        .child("Unavailable")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.detail_action(Act::Settings("Usage"), window, cx);
-                        })),
-                ),
-            ));
+            blocks.push(("usage", self.detail_usage_rows(over, cx)));
         }
         if let Some(context) = context {
             blocks.push(("context", col().child(self.context_row(context))));
@@ -1485,17 +2725,14 @@ impl Workspace {
                     .child("Choose what to show")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.panel_state.details.visibility = Some(window.mouse_position());
+                        this.panel_state.details.visibility_row = None;
+                        this.panel_state.details.visibility_scroll = ScrollHandle::new();
+                        this.panel_state.details.visibility_typing = None;
                         cx.notify();
                     })),
             );
         } else {
-            card = card.children(self.ordered_details(
-                blocks,
-                state.visibility.is_none()
-                    && state.menu.is_none()
-                    && self.area_focus.details.is_focused(window),
-                cx,
-            ));
+            card = card.children(self.ordered_details(blocks, state.keyboard.visible, cx));
         }
         let mut overlay = div().absolute().inset_0();
         if !inline || state.menu.is_some() {
@@ -1518,6 +2755,8 @@ impl Workspace {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.panel_state.details.visibility = None;
+                        this.panel_state.details.visibility_row = None;
+                        this.panel_state.details.visibility_typing = None;
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -1532,11 +2771,7 @@ impl Workspace {
                                 Anchor::TopLeft
                             })
                             .snap_to_window_with_margin(px(8.))
-                            .child(
-                                self.detail_items(cx)
-                                    .max_h(window.viewport_size().height - px(16.))
-                                    .text_size(px(14.)),
-                            ),
+                            .child(self.details_visibility_menu(window, cx)),
                     )
                     .priority(4),
                 );

@@ -70,6 +70,9 @@ impl ProjectAction {
         .flatten()
     }
     fn binding(&self) -> String {
+        format!("project-action.{}", self.id)
+    }
+    fn legacy_binding(&self) -> String {
         format!("project-action.{}", self.name.to_lowercase())
     }
 }
@@ -211,7 +214,17 @@ impl Workspace {
             .unwrap_or_default();
         for script in &mut actions {
             script.source = key.to_string();
-            script.chord = self.binding(&script.binding()).to_owned();
+            let id_key = script.binding();
+            script.chord = if let Some(chord) = self.state.options.keybindings.get(&id_key) {
+                chord.clone()
+            } else {
+                self.state
+                    .options
+                    .keybindings
+                    .get(&script.legacy_binding())
+                    .cloned()
+                    .unwrap_or_default()
+            };
         }
         actions
     }
@@ -439,22 +452,55 @@ impl Workspace {
     }
 
     fn save_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(message) = self.update_action(cx) {
-            if let Some(editor) = &mut self.panel_state.details.editor {
-                editor.error = Some(message);
-                editor.deleting = false;
-                self.focus.focus(window, cx);
-                editor.scroll.scroll_to_bottom();
-                cx.notify();
+        match self.update_action(cx) {
+            Err(message) => {
+                if let Some(editor) = &mut self.panel_state.details.editor {
+                    editor.error = Some(message);
+                    editor.deleting = false;
+                    self.focus.focus(window, cx);
+                    editor.scroll.scroll_to_bottom();
+                    cx.notify();
+                }
             }
-        } else {
-            self.finish_action(window, cx);
+            Ok(deleted) => {
+                self.finish_action(window, cx);
+                if let Some(name) = deleted {
+                    self.temporary_notice(format!("Deleted action \"{name}\""), cx);
+                }
+            }
         }
     }
 
-    fn update_action(&mut self, cx: &App) -> Result<(), String> {
+    fn prune_orphaned_action_keybindings(&mut self) {
+        let mut valid_keys = HashSet::new();
+        for (pref_key, json) in &self.state.options.preferences {
+            if !pref_key.starts_with("project-scripts.")
+                && !pref_key.starts_with("scratch-scripts.")
+            {
+                continue;
+            }
+            let Ok(list) = serde_json::from_str::<Vec<ProjectAction>>(json) else {
+                continue;
+            };
+            for action in list {
+                let id_key = action.binding();
+                if !action.id.is_nil() {
+                    valid_keys.insert(id_key.clone());
+                }
+                if !self.state.options.keybindings.contains_key(&id_key) {
+                    valid_keys.insert(action.legacy_binding());
+                }
+            }
+        }
+        self.state
+            .options
+            .keybindings
+            .retain(|k, v| !k.starts_with("project-action.") || (!v.is_empty() && valid_keys.contains(k)));
+    }
+
+    fn update_action(&mut self, cx: &App) -> Result<Option<String>, String> {
         let Some(editor) = &self.panel_state.details.editor else {
-            return Ok(());
+            return Ok(None);
         };
         if self.disconnected {
             return Err("Reconnect before changing project actions.".into());
@@ -471,17 +517,26 @@ impl Workspace {
         let count = self.project_actions().len();
         let mut actions = self.actions_for(&key);
         let mut index = actions.len();
+        let mut deleted_name = None;
         if let Some(original) = &editor.original {
             index = actions
                 .iter()
                 .position(|s| s == original)
                 .ok_or("Action changed or removed. Reopen the editor.")?;
-            actions.remove(index);
+            let removed = actions.remove(index);
+            if editor.deleting {
+                self.state.options.keybindings.remove(&removed.binding());
+                deleted_name = Some(removed.name);
+            }
         }
         if !editor.deleting {
             let script = ProjectAction {
                 source: key.clone(),
-                id: editor.original.as_ref().map_or_else(Id::new_v4, |s| s.id),
+                id: editor
+                    .original
+                    .as_ref()
+                    .filter(|s| !s.id.is_nil())
+                    .map_or_else(Id::new_v4, |s| s.id),
                 name: editor.name.read(cx).value().trim().to_owned(),
                 command: editor.command.read(cx).value().trim().to_owned(),
                 preview: editor.preview.read(cx).value().trim().to_owned(),
@@ -519,10 +574,14 @@ impl Workspace {
             {
                 return Err("This shortcut is already in use.".into());
             }
-            self.state
-                .options
-                .keybindings
-                .insert(script.binding(), script.chord.clone());
+            if script.chord.is_empty() {
+                self.state.options.keybindings.remove(&script.binding());
+            } else {
+                self.state
+                    .options
+                    .keybindings
+                    .insert(script.binding(), script.chord.clone());
+            }
             // The provider runs one setup action and one settle action.
             // Selecting a new one transfers that role in this same scope.
             for other in &mut actions {
@@ -545,10 +604,23 @@ impl Workspace {
             })
             .map_err(|e| e.to_string())?;
         self.state.options.preferences.insert(key, json);
+        self.prune_orphaned_action_keybindings();
+        // Keep BindingFile's snapshot in sync when keybindings.json already exists
+        // so the subsequent server Snapshot does not revert project-action shortcuts.
+        if !self.client.remote
+            && self.client.local.is_some()
+            && self
+                .client
+                .recovery_dir
+                .parent()
+                .is_some_and(|dir| dir.join("keybindings.json").is_file())
+        {
+            let _ = self.write_keybindings();
+        }
         let server = self.scripts.iter().skip(count).cloned().collect();
         self.load_project_actions(server);
         self.save_settings();
-        Ok(())
+        Ok(deleted_name)
     }
 
     pub(in crate::ui) fn editor_key(
@@ -656,27 +728,32 @@ impl Workspace {
             return true;
         }
         if editor.key.is_focused(window) {
+            let has_modifier = k.modifiers.control
+                || k.modifiers.platform
+                || k.modifiers.alt
+                || k.modifiers.shift;
             if matches!(k.key.as_str(), "backspace" | "delete") && !k.modifiers.modified() {
                 editor.chord.clear();
-            } else if k.key.chars().count() == 1
-                || matches!(
-                    k.key.as_str(),
-                    "enter"
-                        | "space"
-                        | "left"
-                        | "right"
-                        | "up"
-                        | "down"
-                        | "backspace"
-                        | "delete"
-                        | "home"
-                        | "end"
-                        | "pageup"
-                        | "pagedown"
-                )
-                || k.key.strip_prefix('f').is_some_and(|n| {
-                    (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
-                })
+            } else if has_modifier
+                && (k.key.chars().count() == 1
+                    || matches!(
+                        k.key.as_str(),
+                        "enter"
+                            | "space"
+                            | "left"
+                            | "right"
+                            | "up"
+                            | "down"
+                            | "backspace"
+                            | "delete"
+                            | "home"
+                            | "end"
+                            | "pageup"
+                            | "pagedown"
+                    )
+                    || k.key.strip_prefix('f').is_some_and(|n| {
+                        (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+                    }))
             {
                 let chord = shortcuts::chord(k);
                 if !matches!(
@@ -965,7 +1042,7 @@ impl Workspace {
                 .on_click(cx.listener(|this,_,window,cx|{
                     if let Some(form) = &this.panel_state.details.editor {form.key.focus(window,cx);cx.notify();}
                 })))
-            .child(hint("Press a shortcut. Use Backspace to clear. Shortcuts are environment-wide. Projects using the same action share its shortcut.").mb(px(19.)))
+            .child(hint("Press a shortcut with a modifier key. Use Backspace to clear.").mb(px(19.)))
             .child(label("Command"))
             .child(field(editor.command.read(cx).focus_handle(cx).is_focused(window)).relative().h(px(command_height)).flex_none().mb(px(19.))
                 .child(Textarea::new(&editor.command).appearance(false).bordered(false).aria_label("Command").h(px(command_height - 2.)).w_full().text_size(px(14.)))
@@ -1081,7 +1158,7 @@ impl Workspace {
             .border_color(self.edge()).bg(self.bg()).shadow_xl()
             .child(col().pt(px(24.)).pb(px(19.)).px(px(24.)).gap(px(8.)).flex_none()
                 .child(title(if editing {"Edit Action"}else{"Add Action"}).text_size(px(20.)).line_height(px(28.)).h(px(28.)))
-                .child(div().text_color(self.dim()).child("Actions are project-scoped commands you can run from the top bar or keybindings.")))
+                .child(div().text_color(self.dim()).child("Actions are project-scoped commands you can run from thread details or keybindings.")))
             .child(row().id("close-action").cursor_pointer().absolute().top(px(10.)).right(px(10.)).size(px(28.)).justify_center()
                 .aria_label("Close").track_focus(&editor.close).rounded(px(6.))
                 .focus_visible(|s|s.border_2().border_color(rgb(0x3265f5)))

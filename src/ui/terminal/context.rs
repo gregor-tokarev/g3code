@@ -345,26 +345,41 @@ impl Workspace {
                 cursor,
                 ..
             } if Some(*id) == self.console => {
+                let over = self.over();
                 let mut menu = base
-                    .w(px(133.))
-                    .py(px(4.))
-                    .bg(rgb(0xfafafa))
-                    .left(point.x.min(viewport.width - px(133.)).max(px(0.)))
-                    .top(point.y.min(viewport.height - px(168.)).max(px(0.)))
-                    .font_family("DejaVu Sans")
-                    .text_size(px(14.));
+                    .w(px(148.))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if self.state.options.light {
+                        self.edge()
+                    } else {
+                        rgb(0x282828)
+                    })
+                    .bg(self.surface())
+                    .text_color(self.fg())
+                    .left(point.x.min(viewport.width - px(156.)).max(px(8.)))
+                    .top(point.y.min(viewport.height - px(176.)).max(px(8.)))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::NORMAL);
                 for (index, label) in ACTIONS.into_iter().enumerate() {
                     let enabled = index >= 2 || selection.is_some();
                     menu = menu.child(
                         row()
                             .id(("terminal-action", index))
-                            .h(px(32.))
-                            .pl(px(20.))
-                            .text_color(rgb(if enabled { 0x303030 } else { 0xa1a1a1 }))
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(4.))
+                            .text_color(if enabled {
+                                self.fg()
+                            } else {
+                                self.dim().opacity(0.55)
+                            })
                             .child(label)
                             .when(enabled, |s| {
-                                s.when(*cursor == Some(index), |s| s.bg(rgb(0xdddddd)))
-                                    .hover(|s| s.bg(rgb(0xdddddd)))
+                                s.cursor_pointer()
+                                    .when(*cursor == Some(index), |s| s.bg(over))
+                                    .hover(move |s| s.bg(over))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.terminal_action(index, window, cx)
                                     }))
