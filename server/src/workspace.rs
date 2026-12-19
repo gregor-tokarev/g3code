@@ -380,7 +380,6 @@ pub(crate) fn git_ignored(root: &Path, files: &[PathBuf], directories: &[PathBuf
             .args(["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"])
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_LITERAL_PATHSPECS", "1")
             .env_remove("G3_TOKEN")
             .env_remove("G3_READ_TOKEN")
             .current_dir(root)

@@ -1491,7 +1491,10 @@ impl Workspace {
         // folder is open. Do not replace either the rows or their actions.
         if matches!(
             event,
-            api::Event::Workspace(_, WorkspaceResult::Paths { .. })
+            api::Event::Workspace(
+                _,
+                WorkspaceResult::Paths { .. } | WorkspaceResult::ExplorerPaths { .. }
+            )
         ) && self.tree_request_serial != reply.serial
         {
             return false;
