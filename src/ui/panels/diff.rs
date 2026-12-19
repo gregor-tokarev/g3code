@@ -115,6 +115,14 @@ pub(super) fn source_wheel(inset: f32) -> impl IntoElement {
     .inset_0()
 }
 
+struct HeaderMenu {
+    path: SharedString,
+    deleted: bool,
+    position: Point<Pixels>,
+    cursor: Option<usize>,
+    _activation: Subscription,
+}
+
 #[derive(Default)]
 pub(super) struct DiffPanelState {
     pub(super) commits: Option<Vec<(String, String, String)>>,
@@ -123,6 +131,11 @@ pub(super) struct DiffPanelState {
     pub(super) resolved_base: Option<String>,
     pub(super) remembered_base: Option<String>,
     pub(super) tree_preference: Option<bool>,
+    word_wrap: Option<bool>,
+    ignore_whitespace: Option<bool>,
+    last_global_word_wrap: Option<bool>,
+    last_global_ignore_whitespace: Option<bool>,
+    header_menu: Option<HeaderMenu>,
     repository_index: usize,
     repository_scroll: ScrollHandle,
     menu: menu::MenuState,
@@ -683,7 +696,7 @@ impl Workspace {
                 self.panel_state.diff.resolved_base = None;
                 self.prepare_diff("", cx);
                 self.diff.clear();
-                self.workspace(
+                self.request_diff_workspace(
                     if matches!(self.diff_source, Some(WorkspaceAction::Uncommitted(_))) {
                         WorkspaceAction::Uncommitted(false)
                     } else {
@@ -822,6 +835,7 @@ impl Workspace {
         let state = &mut self.panel_state.diff;
         state.resolved_search = None;
         state.hovered_line = None;
+        state.header_menu = None;
         if state.owner != scope {
             if let (Some((id, root)), Some(review)) = (&state.owner, state.review.take())
                 && !review.input.read(cx).value().is_empty()
@@ -996,12 +1010,274 @@ impl Workspace {
         cx.notify();
     }
 
+    fn diff_word_wrap(&self) -> bool {
+        self.panel_state
+            .diff
+            .word_wrap
+            .unwrap_or_else(|| self.pref_on("word-wrap", true))
+    }
+
+    fn diff_ignore_whitespace(&self) -> bool {
+        self.panel_state
+            .diff
+            .ignore_whitespace
+            .unwrap_or(self.state.options.ignore_whitespace)
+    }
+
+    fn request_diff_workspace(&mut self, action: WorkspaceAction) {
+        let saved = self.state.options.ignore_whitespace;
+        self.state.options.ignore_whitespace = self.diff_ignore_whitespace();
+        self.workspace(action);
+        self.state.options.ignore_whitespace = saved;
+    }
+
+    fn sync_diff_local_preferences(&mut self) {
+        let global_wrap = self.pref_on("word-wrap", true);
+        let global_space = self.state.options.ignore_whitespace;
+        let diff = &mut self.panel_state.diff;
+        if diff.last_global_word_wrap.replace(global_wrap) == Some(!global_wrap) {
+            diff.word_wrap = None;
+        }
+        if diff.last_global_ignore_whitespace.replace(global_space) == Some(!global_space) {
+            diff.ignore_whitespace = None;
+        }
+        if self.panel_state.popup.is_some() {
+            diff.header_menu = None;
+        }
+        let Some(local_space) = diff.ignore_whitespace else {
+            return;
+        };
+        let Some(source) = self.diff_source.clone() else {
+            return;
+        };
+        let source_space = match &source {
+            WorkspaceAction::Diff(_) => Some(false),
+            WorkspaceAction::DiffIgnoringSpace(_) => Some(true),
+            WorkspaceAction::TurnDiff(_, ignore)
+            | WorkspaceAction::Uncommitted(ignore)
+            | WorkspaceAction::Compare(_, ignore)
+            | WorkspaceAction::Review {
+                ignore_space: ignore,
+                ..
+            } => Some(*ignore),
+            _ => None,
+        };
+        if source_space == Some(!local_space) {
+            self.request_diff_workspace(source);
+        }
+    }
+
+    fn open_header_menu(
+        &mut self,
+        path: SharedString,
+        deleted: bool,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hint = None;
+        self.panel_state.popup = None;
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.panel_state.diff.header_menu.take().is_some() {
+                cx.notify();
+            }
+        });
+        self.panel_state.diff.header_menu = Some(HeaderMenu {
+            path,
+            deleted,
+            position,
+            cursor: None,
+            _activation: activation,
+        });
+        cx.notify();
+    }
+
+    fn run_header_menu_action(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.panel_state.diff.header_menu.take() else {
+            return;
+        };
+        match index {
+            0 if !menu.deleted => {
+                if self.files.is_empty() {
+                    self.workspace(WorkspaceAction::Files(String::new()));
+                }
+                self.choose_file(PathBuf::from(menu.path.as_str()), false, cx);
+            }
+            1 => {
+                self.panel_state.diff.navigation.copy_path(menu.path, cx);
+            }
+            2 => {
+                if let Some(entity) = self.panel_state.diff.state.clone() {
+                    entity.update(cx, |s, cx| {
+                        let was_all_collapsed = s
+                            .files()
+                            .iter()
+                            .all(|f| s.is_file_collapsed(f.path()));
+                        let collapsed = s.is_file_collapsed(&menu.path);
+                        s.set_file_collapsed(&menu.path, !collapsed, cx);
+                        if was_all_collapsed && collapsed {
+                            self.panel_state.diff.navigation.restore_header(s, cx);
+                        }
+                    });
+                    window.on_next_frame(|w, _| w.refresh());
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn diff_header_menu(
+        &self,
+        entity: &Entity<DiffState>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.panel_state.popup.is_some() {
+            return None;
+        }
+        let menu = self.panel_state.diff.header_menu.as_ref()?;
+        let state = entity.read(cx);
+        if !state.files().iter().any(|f| f.path() == &menu.path) {
+            return None;
+        }
+        let collapsed = state.is_file_collapsed(&menu.path);
+        let over = self.over();
+        let items = [
+            (0usize, "file", "Open file", !menu.deleted),
+            (1usize, "copy", "Copy file path", true),
+            (
+                2usize,
+                if collapsed {
+                    "chevrons-up-down"
+                } else {
+                    "chevrons-down-up"
+                },
+                if collapsed { "Expand" } else { "Collapse" },
+                true,
+            ),
+        ];
+        let mut list = col()
+            .id("diff-header-context-menu")
+            .occlude()
+            .w(px(164.))
+            .p(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if self.state.options.light {
+                self.edge()
+            } else {
+                rgb(0x282828)
+            })
+            .bg(self.surface())
+            .text_color(self.fg())
+            .text_size(px(13.))
+            .font_weight(FontWeight::NORMAL)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                if this.panel_state.diff.header_menu.take().is_some() {
+                    if e.button != MouseButton::Right {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                }
+            }));
+        for (index, glyph, label, enabled) in items {
+            let highlighted = menu.cursor == Some(index);
+            list = list.child(
+                row()
+                    .id(("diff-header-menu-item", index))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(4.))
+                    .text_color(if enabled {
+                        self.fg()
+                    } else {
+                        self.dim().opacity(0.55)
+                    })
+                    .child(icon(glyph).size(px(13.)).text_color(if enabled {
+                        self.dim()
+                    } else {
+                        self.dim().opacity(0.55)
+                    }))
+                    .child(label)
+                    .when(enabled, |s| {
+                        s.cursor_pointer()
+                            .when(highlighted, |s| s.bg(over))
+                            .hover(move |s| s.bg(over))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_header_menu_action(index, window, cx);
+                            }))
+                    }),
+            );
+        }
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .attach(
+                        Bounds::new(menu.position, size(px(0.), px(0.))),
+                        Anchor::TopLeft,
+                    )
+                    .snap_to_window_with_margin(px(8.))
+                    .child(list),
+            )
+            .priority(5)
+            .into_any_element(),
+        )
+    }
+
     pub(super) fn diff_shortcut(
         &mut self,
         k: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(menu) = self.panel_state.diff.header_menu.as_mut() {
+            let first = usize::from(menu.deleted);
+            let last = 2usize;
+            match k.key.as_str() {
+                "escape" => {
+                    self.panel_state.diff.header_menu = None;
+                }
+                "down" => {
+                    menu.cursor = Some(
+                        menu.cursor
+                            .filter(|&i| i < last)
+                            .map_or(first, |i| i + 1),
+                    );
+                }
+                "up" => {
+                    menu.cursor = Some(
+                        menu.cursor
+                            .filter(|&i| i > first)
+                            .map_or(last, |i| i - 1),
+                    );
+                }
+                "home" => menu.cursor = Some(first),
+                "end" => menu.cursor = Some(last),
+                "enter" | "space" => {
+                    if let Some(index) = menu.cursor {
+                        self.run_header_menu_action(index, window, cx);
+                        return true;
+                    }
+                    self.panel_state.diff.header_menu = None;
+                }
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
         if !self
             .panel_state
             .diff
@@ -1382,7 +1658,7 @@ impl Workspace {
                         .on_click(cx.listener({
                             let source = source.clone();
                             move |this, _, _, cx| {
-                                this.workspace(source.clone());
+                                this.request_diff_workspace(source.clone());
                                 cx.notify();
                             }
                         })),
@@ -1459,22 +1735,25 @@ impl Workspace {
                     })),
             );
         }
+        let wrap = self.diff_word_wrap();
+        let ignore_whitespace = self.diff_ignore_whitespace();
         bar.when(show_layout, |bar| bar.child(layout))
             .child(
                 self.diff_button(
                     Stop::Wrap,
                     "text-wrap",
-                    if self.pref_on("word-wrap", true) {
+                    if wrap {
                         "Disable line wrapping"
                     } else {
                         "Enable line wrapping"
                     },
-                    self.pref_on("word-wrap", true),
+                    wrap,
                     cx,
                 )
                 .size(btn_size)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_code_wrap();
+                    let next = !this.diff_word_wrap();
+                    this.panel_state.diff.word_wrap = Some(next);
                     cx.notify();
                 })),
             )
@@ -1482,35 +1761,27 @@ impl Workspace {
                 self.diff_button(
                     Stop::Space,
                     "pilcrow",
-                    if self.state.options.ignore_whitespace {
+                    if ignore_whitespace {
                         "Show whitespace changes"
                     } else {
                         "Hide whitespace changes"
                     },
-                    self.state.options.ignore_whitespace,
+                    ignore_whitespace,
                     cx,
                 )
                 .size(btn_size)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_setting(
-                        "space",
-                        if this.state.options.ignore_whitespace {
-                            "false"
-                        } else {
-                            "true"
-                        },
-                        window,
-                        cx,
-                    );
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = !this.diff_ignore_whitespace();
+                    this.panel_state.diff.ignore_whitespace = Some(next);
                     let action = match source.clone() {
                         WorkspaceAction::Review { path, staged, .. } => WorkspaceAction::Review {
                             path,
                             staged,
-                            ignore_space: this.state.options.ignore_whitespace,
+                            ignore_space: next,
                         },
                         other => other,
                     };
-                    this.workspace(action);
+                    this.request_diff_workspace(action);
                     cx.notify();
                 })),
             )
@@ -1852,14 +2123,14 @@ impl Workspace {
         self.shown_turn = Some((turn, active));
         self.pending_patch = None;
         self.last_live_review = None;
-        let source = WorkspaceAction::TurnDiff(turn, self.state.options.ignore_whitespace);
+        let source = WorkspaceAction::TurnDiff(turn, self.diff_ignore_whitespace());
         self.diff_source = Some(source.clone());
         self.panel_state.diff.resolved_base = None;
         self.prepare_diff("", cx);
         self.diff.clear();
         if available {
             self.last_live_review = Some(std::time::Instant::now());
-            self.workspace(source);
+            self.request_diff_workspace(source);
         }
     }
 
@@ -1894,7 +2165,8 @@ impl Workspace {
             return;
         }
         self.last_live_review = Some(std::time::Instant::now());
-        self.workspace(WorkspaceAction::TurnDiff(turn, false));
+        let ignore_space = self.diff_ignore_whitespace();
+        self.request_diff_workspace(WorkspaceAction::TurnDiff(turn, ignore_space));
     }
 
     pub(super) fn diff_view(
@@ -1904,6 +2176,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.sync_diff_local_preferences();
         self.sync_turn_review(cx);
         if !self.current().is_some_and(|t| {
             self.panel_state
@@ -2054,6 +2327,15 @@ impl Workspace {
                 .overflow_y_scroll();
             for (i, file) in files.iter().enumerate() {
                 let key = file.path().clone();
+                let menu_path = key.clone();
+                let menu_deleted = self
+                    .panel_state
+                    .diff
+                    .single_column_files
+                    .get(&key)
+                    .unwrap_or(file)
+                    .status()
+                    == DiffFileStatus::Deleted;
                 let entity = entity.clone();
                 let edge = self.fg().opacity(0.24);
                 rows = rows.child(
@@ -2067,6 +2349,20 @@ impl Workspace {
                         .pr(px(12.))
                         .gap(px(10.))
                         .relative()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.open_header_menu(
+                                    menu_path.clone(),
+                                    menu_deleted,
+                                    e.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             div()
                                 .absolute()
@@ -2261,7 +2557,7 @@ impl Workspace {
             } else {
                 available
             };
-            let wrap = self.pref_on("word-wrap", true);
+            let wrap = self.diff_word_wrap();
             let metrics = gutter::Layout::new(
                 gutter,
                 state,
@@ -2597,6 +2893,13 @@ impl Workspace {
                                     && !leading.contains(&key)
                                     && !collapsed_paths.contains(&key)
                                     && file.status() != DiffFileStatus::Unchanged;
+                                let menu_workspace = weak_title.clone();
+                                let menu_path = key.clone();
+                                let menu_deleted = single_column_files
+                                    .get(&key)
+                                    .unwrap_or(file)
+                                    .status()
+                                    == DiffFileStatus::Deleted;
                                 div()
                                     .relative()
                                     .children(headers.boundary(metrics.separator() + 1.))
@@ -2613,6 +2916,22 @@ impl Workspace {
                                             .pl(px(27.))
                                             .pr(px(12. + scrollbar - right))
                                             .py(px(4.))
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                move |e: &MouseDownEvent, window, cx| {
+                                                    window.prevent_default();
+                                                    cx.stop_propagation();
+                                                    let _ = menu_workspace.update(cx, |this, cx| {
+                                                        this.open_header_menu(
+                                                            menu_path.clone(),
+                                                            menu_deleted,
+                                                            e.position,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
                                             .child(
                                                 div()
                                                     .absolute()
@@ -2771,5 +3090,6 @@ impl Workspace {
                     .when(sheet, |bar| bar.mt(px(6.)).mb(px(6.))),
             )
             .child(content)
+            .children(self.diff_header_menu(&entity, cx))
     }
 }

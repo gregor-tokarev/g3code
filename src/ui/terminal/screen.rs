@@ -1,6 +1,48 @@
 use super::*;
 use input::Pointer;
-use std::{cell::Cell, rc::Rc};
+use regex::Regex;
+use std::{
+    cell::{Cell, RefCell},
+    path::{Component, Path, PathBuf},
+    rc::Rc,
+    sync::LazyLock,
+};
+
+#[derive(Clone, PartialEq, Eq)]
+struct HoveredLink {
+    id: Id,
+    scrollback: usize,
+    cells: Vec<CellPosition>,
+}
+
+thread_local! {
+    static HOVERED_LINK: RefCell<Option<HoveredLink>> = const { RefCell::new(None) };
+}
+
+fn set_hovered_link(next: Option<HoveredLink>) -> bool {
+    HOVERED_LINK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if *slot == next {
+            false
+        } else {
+            *slot = next;
+            true
+        }
+    })
+}
+
+fn hovered_link_cells(id: Id, scrollback: usize, mod_held: bool) -> Vec<CellPosition> {
+    if !mod_held {
+        return Vec::new();
+    }
+    HOVERED_LINK.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|link| link.id == id && link.scrollback == scrollback)
+            .map(|link| link.cells.clone())
+            .unwrap_or_default()
+    })
+}
 
 pub(super) type CellPosition = (u16, u16);
 
@@ -192,6 +234,7 @@ impl Workspace {
                         window.prevent_default();
                         this.focus.focus(window, cx);
                         this.terminal_state.selecting = false;
+                        this.dismiss_terminal_selection_pill();
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -208,14 +251,25 @@ impl Workspace {
                     // handler must not take input back from the terminal.
                     window.prevent_default();
                     this.focus.focus(window, cx);
+                    this.dismiss_terminal_selection_pill();
                     this.terminal_state.selections.remove(&id);
                     this.terminal_state.selecting = true;
                     if let Some(term) = this.consoles.iter().find(|t| t.id == id) {
                         if (event.modifiers.control || event.modifiers.platform)
-                            && let Some(url) = terminal_url(term.parser.screen(), hit, cols)
+                            && let Some((link, _)) = terminal_link(term.parser.screen(), hit, cols)
                         {
                             this.terminal_state.selecting = false;
-                            this.open_content_url(&url, window, cx);
+                            set_hovered_link(None);
+                            match link {
+                                TerminalLink::Url(url) => {
+                                    this.open_content_url(&url, window, cx);
+                                }
+                                TerminalLink::Path { path, line, col } => {
+                                    this.open_terminal_path(&path, line, col, window, cx);
+                                }
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
                             return;
                         }
                         let (a, b) = if event.click_count == 1 {
@@ -245,17 +299,44 @@ impl Workspace {
                     && this.console == Some(id)
                     && let Some(selection) = this.terminal_state.selections.get_mut(&id)
                 {
+                    if set_hovered_link(None) {
+                        cx.notify();
+                    }
                     let (a, b) = this.terminal_state.selection_anchor;
                     selection.start = a.min(absolute(hit));
                     selection.end = b.max(absolute((hit.0, hit.1 + 1)));
                     cx.notify();
                 } else {
+                    let hovered = if (e.modifiers.control || e.modifiers.platform)
+                        && e.pressed_button.is_none()
+                    {
+                        this.consoles.iter().find(|t| t.id == id).and_then(|term| {
+                            let screen = term.parser.screen();
+                            let (_, cells) = terminal_link(screen, hit, cols)?;
+                            Some(HoveredLink {
+                                id,
+                                scrollback: screen.scrollback(),
+                                cells,
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    if set_hovered_link(hovered) {
+                        cx.notify();
+                    }
                     this.terminal_pointer(id, Pointer::Move(e.pressed_button), hit, e.modifiers);
                 }
             }))
-            .capture_any_mouse_up(cx.listener(move |this, e: &MouseUpEvent, _, _| {
+            .capture_any_mouse_up(cx.listener(move |this, e: &MouseUpEvent, window, cx| {
+                let was_selecting = e.button == MouseButton::Left
+                    && this.terminal_state.selecting
+                    && this.console == Some(id);
                 if e.button == MouseButton::Left {
                     this.terminal_state.selecting = false;
+                }
+                if was_selecting {
+                    this.open_terminal_selection_pill(id, e.position, window, cx);
                 }
                 if this.terminal_state.mouse_down == Some((id, e.button)) {
                     this.terminal_state.mouse_down = None;
@@ -267,7 +348,18 @@ impl Workspace {
                     this.terminal_pointer(id, Pointer::Release(e.button), hit, mods);
                 }
             }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseUpEvent, window, cx| {
+                    if this.terminal_state.selecting && this.console == Some(id) {
+                        this.terminal_state.selecting = false;
+                        this.open_terminal_selection_pill(id, e.position, window, cx);
+                    }
+                }),
+            )
             .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                this.dismiss_terminal_selection_pill();
+                set_hovered_link(None);
                 let Some(index) = this.consoles.iter().position(|t| t.id == id) else {
                     return;
                 };
@@ -281,11 +373,23 @@ impl Workspace {
                 let screen = this.consoles[index].parser.screen_mut();
                 screen.set_scrollback(screen.scrollback().saturating_add_signed(lines));
                 cx.notify();
+            }))
+            .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                if !*hovered && set_hovered_link(None) {
+                    cx.notify();
+                }
             }));
         let fg = self.fg();
         let bg = self.bg();
         let selection = self.terminal_state.selections.get(&id);
         let selected = |pos| selection.is_some_and(|s| (s.start..s.end).contains(&absolute(pos)));
+        let mod_held = window.modifiers().control || window.modifiers().platform;
+        let hovered_cells = hovered_link_cells(id, screen.scrollback(), mod_held);
+        let link_hovered = !hovered_cells.is_empty();
+        if link_hovered {
+            area = area.cursor_pointer();
+        }
+        let hovered_cell = |pos: CellPosition| !hovered_cells.is_empty() && hovered_cells.contains(&pos);
         for r in 0..rows {
             let mut line = row().flex_none().h(px(cell_height)).whitespace_nowrap();
             let mut next = 0;
@@ -301,7 +405,7 @@ impl Workspace {
                         c.bold(),
                         c.dim(),
                         c.italic(),
-                        c.underline(),
+                        c.underline() || hovered_cell((r, column)),
                         c.inverse(),
                         selected((r, column)),
                     )
@@ -343,6 +447,7 @@ impl Workspace {
                         break;
                     }
                 }
+                let underlined = cell.underline() || hovered_cell((r, start));
                 line = line.child(
                     div()
                         .flex_none()
@@ -351,7 +456,7 @@ impl Workspace {
                         .bg(b)
                         .when(cell.bold(), |s| s.font_weight(FontWeight::BOLD))
                         .when(cell.italic(), |s| s.italic())
-                        .when(cell.underline(), |s| s.underline())
+                        .when(underlined, |s| s.underline())
                         .child(text),
                 );
             }
@@ -543,32 +648,310 @@ fn selection_bounds(
     (start, end)
 }
 
-fn terminal_url(screen: &vt100::Screen, (row, col): CellPosition, cols: u16) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalLink {
+    Url(String),
+    Path {
+        path: String,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+}
+
+fn trim_closing_delimiters(raw: &str, is_path: bool) -> &str {
+    fn trim_punct(value: &str, is_path: bool) -> &str {
+        if is_path {
+            value.trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        } else {
+            value.trim_end_matches(['.', ',', ';', '!', '?'])
+        }
+    }
+    let mut output = trim_punct(raw, is_path);
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        while output.ends_with(close) {
+            let opens = output.matches(open).count();
+            let closes = output.matches(close).count();
+            if opens >= closes {
+                break;
+            }
+            output = &output[..output.len() - close.len_utf8()];
+        }
+    }
+    trim_punct(output, is_path)
+}
+
+fn split_file_path_position(raw: &str) -> (&str, Option<usize>, Option<usize>) {
+    let parse_pos = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<usize>().ok())
+            .flatten()
+            .filter(|&n| n > 0)
+    };
+    let Some((left, last)) = raw.rsplit_once(':') else {
+        return (raw, None, None);
+    };
+    let Some(first_num) = parse_pos(last) else {
+        return (raw, None, None);
+    };
+    if left.is_empty() {
+        return (raw, None, None);
+    }
+    if let Some((base, mid)) = left.rsplit_once(':')
+        && let Some(line_num) = parse_pos(mid)
+        && !base.is_empty()
+    {
+        return (base, Some(line_num), Some(first_num));
+    }
+    (left, Some(first_num), None)
+}
+
+fn looks_like_file_path(path: &str, line: Option<usize>) -> bool {
+    if path.is_empty()
+        || path.contains("://")
+        || path.bytes().any(|b| b == 0 || b < 0x20)
+        || matches!(path, "/" | "~/" | "./" | "../" | "." | "..")
+    {
+        return false;
+    }
+    let segments: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    if line.is_none()
+        && segments
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_terminal_links(line: &str) -> Vec<(usize, usize, TerminalLink)> {
+    static URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"'`<>]+"#).unwrap());
+    static PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:~/|\.{1,2}/|/|[A-Za-z]:[\\/]|\\\\)[^\s"'`<>]+|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+(?::\d+){0,2}|[A-Za-z0-9._-]+\.[A-Za-z0-9]+(?::\d+){1,2}"#,
+        )
+        .unwrap()
+    });
+    let mut matches: Vec<(usize, usize, TerminalLink)> = Vec::new();
+    for m in URL_RE.find_iter(line) {
+        let trimmed = trim_closing_delimiters(m.as_str(), false);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let start = m.start();
+        let end = start + trimmed.len();
+        if matches.iter().any(|(s, e, _)| *s < end && start < *e) {
+            continue;
+        }
+        matches.push((start, end, TerminalLink::Url(trimmed.to_owned())));
+    }
+    for m in PATH_RE.find_iter(line) {
+        let trimmed = trim_closing_delimiters(m.as_str(), true);
+        if trimmed.is_empty() || URL_RE.is_match(trimmed) {
+            continue;
+        }
+        let start = m.start();
+        let end = start + trimmed.len();
+        if matches.iter().any(|(s, e, _)| *s < end && start < *e) {
+            continue;
+        }
+        let (path, line_num, col_num) = split_file_path_position(trimmed);
+        if !looks_like_file_path(path, line_num) {
+            continue;
+        }
+        matches.push((
+            start,
+            end,
+            TerminalLink::Path {
+                path: path.to_owned(),
+                line: line_num,
+                col: col_num,
+            },
+        ));
+    }
+    matches.sort_by_key(|(start, _, _)| *start);
+    matches
+}
+
+fn terminal_link(
+    screen: &vt100::Screen,
+    (row, col): CellPosition,
+    cols: u16,
+) -> Option<(TerminalLink, Vec<CellPosition>)> {
+    if cols == 0 {
+        return None;
+    }
     let (first, last) = logical_line(screen, row);
+    let target_col = col.min(cols - 1);
     let mut line = String::new();
     let mut at = 0;
+    let mut spans: Vec<(usize, usize, u16, u16, bool)> = Vec::new();
     for r in first..=last {
         for c in 0..cols {
-            if r == row && c == col.min(cols - 1) {
-                at = line.len();
-            }
             let cell = screen.cell(r, c)?;
-            if !cell.is_wide_continuation() {
-                if cell.contents().is_empty() {
-                    line.push(' ');
-                } else {
-                    line.push_str(cell.contents());
+            if cell.is_wide_continuation() {
+                if r == row && c == target_col {
+                    at = spans.last().map_or(0, |span| span.0);
                 }
+                continue;
+            }
+            let byte_start = line.len();
+            if r == row && c == target_col {
+                at = byte_start;
+            }
+            if cell.contents().is_empty() {
+                line.push(' ');
+            } else {
+                line.push_str(cell.contents());
+            }
+            spans.push((byte_start, line.len(), r, c, cell.is_wide()));
+        }
+    }
+    let (start, end, link) = extract_terminal_links(&line)
+        .into_iter()
+        .find(|(start, end, _)| *start <= at && at < *end)?;
+    let mut cells = Vec::new();
+    for (s, e, r, c, wide) in spans {
+        if s < end && start < e {
+            cells.push((r, c));
+            if wide && c + 1 < cols {
+                cells.push((r, c + 1));
             }
         }
     }
-    let url = regex::Regex::new(r#"https?://[^\s<>"']+"#)
-        .ok()?
-        .find_iter(&line)
-        .find(|m| m.start() <= at && at < m.end())?;
-    Some(
-        url.as_str()
-            .trim_end_matches([',', '.', ')', ']', ';'])
-            .to_string(),
-    )
+    Some((link, cells))
+}
+
+fn infer_home(cwd: Option<&Path>) -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    let cwd = cwd?.to_str()?;
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = cwd.strip_prefix(prefix)
+            && let Some(user) = rest.split('/').next().filter(|u| !u.is_empty())
+        {
+            return Some(PathBuf::from(format!("{prefix}{user}")));
+        }
+    }
+    None
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn resolve_terminal_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        infer_home(cwd)?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    let normalized = normalize_path(&expanded);
+    if normalized.as_os_str().is_empty() {
+        return None;
+    }
+    if normalized.is_absolute() {
+        if let Some(cwd) = cwd {
+            if let Ok(rel) = normalized.strip_prefix(cwd)
+                && !rel.as_os_str().is_empty()
+            {
+                return Some(rel.to_path_buf());
+            }
+            if let (Ok(canon_file), Ok(canon_cwd)) = (normalized.canonicalize(), cwd.canonicalize())
+                && let Ok(rel) = canon_file.strip_prefix(&canon_cwd)
+                && !rel.as_os_str().is_empty()
+            {
+                return Some(rel.to_path_buf());
+            }
+        }
+        return Some(normalized);
+    }
+    if normalized
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        let joined = normalize_path(&cwd?.join(&normalized));
+        if let Some(cwd) = cwd
+            && let Ok(rel) = joined.strip_prefix(cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel.to_path_buf());
+        }
+        return Some(joined);
+    }
+    Some(normalized)
+}
+
+impl Workspace {
+    fn open_terminal_path(
+        &mut self,
+        raw: &str,
+        line: Option<usize>,
+        col: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.current().map(|t| t.cwd.clone());
+        let Some(path) = resolve_terminal_path(raw, cwd.as_deref()) else {
+            return;
+        };
+        if self.files.is_empty() {
+            self.workspace(WorkspaceAction::Files(String::new()));
+        }
+        if let Some(line) = line {
+            self.act(Act::Jump(path.clone(), line), window, cx);
+            if let Some(col) = col.filter(|&c| c > 1)
+                && let Some(doc) = self
+                    .selected
+                    .and_then(|id| self.docs.get(&id))
+                    .filter(|doc| doc.path == path)
+            {
+                let text = doc.editor.read(cx).value();
+                let row = line.saturating_sub(1).min(text.matches('\n').count());
+                let line_start: usize = text
+                    .split_inclusive('\n')
+                    .take(row)
+                    .map(str::len)
+                    .sum();
+                let line_str = text[line_start..]
+                    .split(['\n', '\r'])
+                    .next()
+                    .unwrap_or_default();
+                let col_bytes: usize = line_str
+                    .chars()
+                    .take(col.saturating_sub(1))
+                    .map(char::len_utf8)
+                    .sum();
+                let offset = line_start + col_bytes;
+                doc.editor.update(cx, |s, cx| {
+                    s.set_selected_range(offset..offset, cx);
+                });
+            }
+        } else {
+            self.choose_file(path, false, cx);
+        }
+        cx.notify();
+    }
 }

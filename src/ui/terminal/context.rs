@@ -16,6 +16,12 @@ pub(super) enum Popup {
         selection: Option<TerminalExcerpt>,
         cursor: Option<usize>,
     },
+    Selection {
+        id: Id,
+        _activation: Subscription,
+        point: Point<Pixels>,
+        selection: TerminalExcerpt,
+    },
     Excerpt {
         thread: Id,
         anchor: Bounds<Pixels>,
@@ -160,6 +166,108 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn dismiss_terminal_selection_pill(&mut self) {
+        if matches!(self.terminal_state.popup, Some(Popup::Selection { .. })) {
+            self.terminal_state.popup = None;
+        }
+    }
+
+    pub(super) fn open_terminal_selection_pill(
+        &mut self,
+        id: Id,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.console != Some(id) {
+            self.dismiss_terminal_selection_pill();
+            return;
+        }
+        let Some(selection) = self
+            .terminal_selection()
+            .filter(|data| !data.text.trim().is_empty())
+        else {
+            self.dismiss_terminal_selection_pill();
+            cx.notify();
+            return;
+        };
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.dismiss_terminal_selection_pill();
+                cx.notify();
+            }
+        });
+        self.terminal_state.popup = Some(Popup::Selection {
+            id,
+            _activation: activation,
+            point,
+            selection,
+        });
+        cx.notify();
+    }
+
+    fn add_terminal_selection_to_chat(
+        &mut self,
+        id: Id,
+        data: TerminalExcerpt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.queue_input().clone();
+        let state = input.read(cx);
+        if !state.is_editable() || state.is_composing() || state.selections().len() != 1 {
+            return;
+        }
+        let text = state.value();
+        let mut insert = data.marker();
+        if state
+            .tokens()
+            .iter()
+            .any(|span| span.token().text().as_ref() == insert)
+        {
+            return;
+        }
+        // Attach immediately before the selection and leave the
+        // selected words intact. Reuse a space at the insertion point.
+        let start = state.selected_range().start;
+        let end = start + usize::from(text[start..].starts_with(' '));
+        if start > 0 && !text[..start].ends_with(char::is_whitespace) {
+            insert.insert(0, ' ');
+        }
+        insert.push(' ');
+        let token = kit::component::input::InlineToken::new("terminal-insert", insert);
+        input.update(cx, |input, cx| {
+            if input
+                .replace_range_with_token(start..end, token, window, cx)
+                .is_ok()
+            {
+                input.focus(window, cx);
+            }
+        });
+        self.terminal_state.selections.remove(&id);
+    }
+
+    fn terminal_selection_action(
+        &mut self,
+        add_to_chat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Popup::Selection { id, selection, .. }) = self.terminal_state.popup.take() else {
+            return;
+        };
+        if Some(id) != self.console {
+            return;
+        }
+        if add_to_chat {
+            self.add_terminal_selection_to_chat(id, selection, window, cx);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(selection.text));
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn terminal_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Popup::Actions { id, selection, .. }) = self.terminal_state.popup.take() else {
             return;
@@ -171,39 +279,7 @@ impl Workspace {
         match index {
             0 => {
                 if let Some(data) = selection {
-                    let input = self.queue_input().clone();
-                    let state = input.read(cx);
-                    if !state.is_editable() || state.is_composing() || state.selections().len() != 1
-                    {
-                        return;
-                    }
-                    let text = state.value();
-                    let mut insert = data.marker();
-                    if state
-                        .tokens()
-                        .iter()
-                        .any(|span| span.token().text().as_ref() == insert)
-                    {
-                        return;
-                    }
-                    // Attach immediately before the selection and leave the
-                    // selected words intact. Reuse a space at the insertion point.
-                    let start = state.selected_range().start;
-                    let end = start + usize::from(text[start..].starts_with(' '));
-                    if start > 0 && !text[..start].ends_with(char::is_whitespace) {
-                        insert.insert(0, ' ');
-                    }
-                    insert.push(' ');
-                    let token = kit::component::input::InlineToken::new("terminal-insert", insert);
-                    input.update(cx, |input, cx| {
-                        if input
-                            .replace_range_with_token(start..end, token, window, cx)
-                            .is_ok()
-                        {
-                            input.focus(window, cx);
-                        }
-                    });
-                    self.terminal_state.selections.remove(&id);
+                    self.add_terminal_selection_to_chat(id, data, window, cx);
                 }
             }
             1 => {
@@ -261,8 +337,19 @@ impl Workspace {
             ..
         } = popup
         else {
+            let visible = match popup {
+                Popup::Selection { id, .. } => {
+                    self.console == Some(*id)
+                        && self
+                            .terminal_state
+                            .selections
+                            .get(id)
+                            .is_some_and(|s| s.start < s.end)
+                }
+                _ => true,
+            };
             self.terminal_state.popup = None;
-            return k.key == "escape";
+            return visible && k.key == "escape";
         };
         if self.console != Some(*id) {
             self.terminal_state.popup = None;
@@ -387,6 +474,99 @@ impl Workspace {
                     );
                 }
                 Some(menu)
+            }
+            Popup::Selection { id, point, .. }
+                if Some(*id) == self.console
+                    && self
+                        .terminal_state
+                        .selections
+                        .get(id)
+                        .is_some_and(|s| s.start < s.end) =>
+            {
+                let over = self.over();
+                let pill_width = px(188.);
+                let pill_height = px(32.);
+                let x = (point.x - pill_width / 2.)
+                    .clamp(px(8.), (viewport.width - pill_width - px(8.)).max(px(8.)));
+                let y = if point.y + px(10.) + pill_height <= viewport.height - px(8.) {
+                    point.y + px(10.)
+                } else {
+                    (point.y - pill_height - px(10.)).max(px(8.))
+                };
+                let can_add = self.queue_input().read(cx).is_editable();
+                let pill = row()
+                    .h(pill_height)
+                    .px(px(4.))
+                    .gap(px(2.))
+                    .items_center()
+                    .whitespace_nowrap()
+                    .child(
+                        row()
+                            .id("terminal-selection-add")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .text_color(if can_add {
+                                self.fg()
+                            } else {
+                                self.dim().opacity(0.55)
+                            })
+                            .child(icon("quote").size(px(12.)).text_color(if can_add {
+                                self.dim()
+                            } else {
+                                self.dim().opacity(0.55)
+                            }))
+                            .child("Add to chat")
+                            .when(can_add, |s| {
+                                s.cursor_pointer()
+                                    .hover(move |s| s.bg(over))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.terminal_selection_action(true, window, cx);
+                                    }))
+                            }),
+                    )
+                    .child(div().w(px(1.)).h(px(14.)).bg(self.edge()))
+                    .child(
+                        row()
+                            .id("terminal-selection-copy")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_color(self.fg())
+                            .hover(move |s| s.bg(over))
+                            .child(icon("copy").size(px(12.)).text_color(self.dim()))
+                            .child("Copy")
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.terminal_selection_action(false, window, cx);
+                            })),
+                    );
+                Some(
+                    base.left(x)
+                        .top(y)
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if self.state.options.light {
+                            self.edge()
+                        } else {
+                            rgb(0x282828)
+                        })
+                        .bg(self.surface())
+                        .text_color(self.fg())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::NORMAL)
+                        .child(pill),
+                )
             }
             Popup::Excerpt {
                 thread,
