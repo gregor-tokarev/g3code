@@ -331,10 +331,8 @@ impl Workspace {
         }
     }
 
-    pub(in crate::ui) fn thread_undo_notice(&self, cx: &Context<Self>) -> Div {
-        let Some((label, count)) = self.thread_undo.latest_group() else {
-            return spacer();
-        };
+    pub(in crate::ui) fn thread_undo_notice(&self, cx: &Context<Self>) -> Option<Div> {
+        let (label, count) = self.thread_undo.latest_group()?;
         let key = self.binding("thread.undo");
         let action = if key.is_empty() {
             "Undo".to_owned()
@@ -347,38 +345,48 @@ impl Workspace {
             };
             format!("{compact} to undo")
         };
-        let summary = if count == 1 {
-            format!("{label},")
-        } else {
-            format!("{label} {count},")
+        let noun = match (label == "Discarded", count == 1) {
+            (true, true) => "draft",
+            (true, false) => "drafts",
+            (false, true) => "thread",
+            (false, false) => "threads",
         };
-        let slots = ["Issues", "Pull requests", "Usage"]
-            .iter()
-            .filter(|label| self.nav_enabled(label))
-            .count()
-            + 1;
-        let width = self.sidebar_width - 52. - slots as f32 * 32.;
-        let action_width = action.chars().count() as f32 * 6.2;
-        row()
-            .flex_1()
-            .min_w_0()
-            .justify_end()
-            .gap(px(4.))
-            .overflow_hidden()
-            .text_size(px(11.))
-            .when(width > action_width + summary.len() as f32 * 6.2, |row| {
-                row.child(div().text_color(self.dim()).child(summary))
-            })
-            .child(
-                self.button("undo-thread", Act::UndoThread, cx)
-                    .p_0()
-                    .h(px(24.))
-                    .text_size(px(11.))
-                    .when_else(
-                        width >= action_width,
-                        |r| r.child(action),
-                        |r| r.child(icon("undo-2")),
-                    ),
-            )
+        let summary = format!("{label} {count} {noun},");
+        let aria = format!("{summary} {action}");
+        Some(
+            div()
+                .flex_none()
+                .px(px(8.))
+                .pt(px(6.))
+                .child(
+                    row()
+                        .id("thread-undo-notice")
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_x(px(4.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.edge())
+                        .bg(self.sidebar_control_surface())
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .child(div().text_color(self.dim()).child(summary))
+                        .child(
+                            self.button_base("undo-thread", Act::UndoThread, cx)
+                                .aria_label(aria)
+                                .h_auto()
+                                .p_0()
+                                .rounded(px(3.))
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(self.fg())
+                                .hover(|s| s.underline())
+                                .child(action),
+                        ),
+                ),
+        )
     }
 }
