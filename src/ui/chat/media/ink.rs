@@ -101,6 +101,7 @@ pub(super) struct Ink {
     pub marks: Vec<Arc<Mark>>,
     pub saving: bool,
     dragging: bool,
+    erase_recorded: bool,
     history: Vec<Vec<Arc<Mark>>>,
 }
 
@@ -118,6 +119,7 @@ impl Ink {
             self.marks = marks;
         }
         self.dragging = false;
+        self.erase_recorded = false;
     }
     pub fn can_undo(&self) -> bool {
         self.typing.is_some() || !self.history.is_empty()
@@ -150,6 +152,7 @@ impl Ink {
     }
     pub fn finish(&mut self, scale: f32, size: Point<f32>, cx: &App) {
         self.dragging = false;
+        self.erase_recorded = false;
         if let Some(text) = self.label(scale, size, cx) {
             self.remember();
             self.marks.push(Arc::new(text));
@@ -174,11 +177,12 @@ impl Ink {
             self.typing = Some((p, input));
             return;
         }
-        self.remember();
         self.dragging = true;
+        self.erase_recorded = false;
         if self.tool == Tool::Erase {
             self.drag(p);
         } else {
+            self.remember();
             self.marks.push(Arc::new(Mark {
                 tool: self.tool,
                 points: vec![p],
@@ -194,8 +198,14 @@ impl Ink {
         }
         if self.tool == Tool::Erase {
             if let Some(i) = self.marks.iter().rposition(|m| m.hit(p)) {
+                if !self.erase_recorded {
+                    self.remember();
+                    self.erase_recorded = true;
+                }
                 self.marks.remove(i);
+                return true;
             }
+            return false;
         } else if let Some(last) = self.marks.last_mut() {
             let mark = Arc::make_mut(last);
             if mark.tool == Tool::Arrow {
@@ -209,6 +219,7 @@ impl Ink {
     }
     pub fn stop(&mut self) {
         self.dragging = false;
+        self.erase_recorded = false;
     }
     pub fn paint(&self, scale: f32, size: Point<f32>, cx: &App) -> Div {
         let mut layer = div().absolute().inset_0().overflow_hidden();

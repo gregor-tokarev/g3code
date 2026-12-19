@@ -588,6 +588,77 @@ impl Workspace {
                 });
             });
         }
+        let default_base_slot = window.use_keyed_state(
+            "worktree-default-base",
+            cx,
+            |_, _| (None::<(Id, PathBuf)>, None::<(Id, String)>),
+        );
+        if thread.unsent && thread.project.is_some() && !self.status.branch.is_empty() {
+            let linked = self
+                .state
+                .projects
+                .iter()
+                .any(|p| Some(p.id) == thread.project && p.path != thread.cwd);
+            if let Some(plan) = &thread.planned_worktree
+                && plan.start_ref.is_none()
+                && !linked
+            {
+                let (fetched, seeded) = default_base_slot.read(cx);
+                if self.branches.is_empty() {
+                    let key = (thread.id, thread.cwd.clone());
+                    if fetched.as_ref() != Some(&key) {
+                        default_base_slot.update(cx, |slot, _| slot.0 = Some(key));
+                        let thread_id = thread.id;
+                        let weak = cx.weak_entity();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |this, _| {
+                                if this.selected == Some(thread_id) && this.branches.is_empty() {
+                                    this.workspace(WorkspaceAction::Branches);
+                                }
+                            });
+                        });
+                    }
+                } else if let Some(default) = self.default_worktree_base()
+                    && (default.name != self.status.branch || default.remote.is_some())
+                {
+                    let key = (thread.id, default.name.clone());
+                    if seeded.as_ref() != Some(&key) {
+                        default_base_slot.update(cx, |slot, _| slot.1 = Some(key));
+                        let thread_id = thread.id;
+                        let next_plan = WorktreePlan {
+                            start_ref: Some(default.name.clone()),
+                            start_remote: default.remote.clone(),
+                            from_remote: plan.from_remote,
+                        };
+                        let weak = cx.weak_entity();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |this, _| {
+                                if this.current().is_some_and(|t| {
+                                    t.id == thread_id
+                                        && t.unsent
+                                        && t.planned_worktree
+                                            .as_ref()
+                                            .is_some_and(|p| p.start_ref.is_none())
+                                }) {
+                                    this.request(Request::Edit(
+                                        thread_id,
+                                        Edit::PlanWorktree(Some(next_plan)),
+                                    ));
+                                }
+                            });
+                        });
+                    }
+                }
+            } else if thread.planned_worktree.is_none()
+                && default_base_slot
+                    .read(cx)
+                    .1
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == thread.id)
+            {
+                default_base_slot.update(cx, |slot, _| slot.1 = None);
+            }
+        }
         let selection = fallback.as_ref().unwrap_or(base_selection);
         let owner = self.queue_owner(thread.id);
         let size = self
@@ -1614,6 +1685,15 @@ impl Workspace {
             || !matches!(k.key.as_str(), "tab" | "space" | "enter")
         {
             return false;
+        }
+        if k.key == "tab" && self.completion.is_none() {
+            let input = self.queue_input().clone();
+            if input.read(cx).focus_handle(cx).is_focused(window)
+                && composer::rich::list_indent(&input, k.modifiers.shift, window, cx)
+            {
+                cx.notify();
+                return true;
+            }
         }
         let Some(t) = self.current().filter(|t| t.unsent) else {
             return false;

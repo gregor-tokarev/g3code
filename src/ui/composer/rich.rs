@@ -813,6 +813,294 @@ pub(in crate::ui) fn formatting_shortcut(
     toggle_inline_format(input, marker, window, cx)
 }
 
+struct ListMarker {
+    marker_end: usize,
+    next_prefix: String,
+}
+
+fn parse_list_marker(line: &str) -> Option<ListMarker> {
+    let indent_len = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+
+    // Ordered list: `1. `, `12) `, etc.
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len > 0
+        && let Some(&delim @ (b'.' | b')')) = rest.as_bytes().get(digits_len)
+    {
+        let after = &rest[digits_len + 1..];
+        let space_len = after
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if space_len > 0 || after.trim().is_empty() {
+            let number_text = &rest[..digits_len];
+            let next_number = number_text
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .map_or_else(
+                    || number_text.to_owned(),
+                    |n| format!("{n:0width$}", width = digits_len),
+                );
+            return Some(ListMarker {
+                marker_end: indent_len + digits_len + 1 + space_len,
+                next_prefix: format!("{indent}{next_number}{} ", delim as char),
+            });
+        }
+    }
+
+    // GFM task list item: `- [ ] `, `- [x] `, `- [X] ` (also `*` / `+`).
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 5
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && matches!(bytes[1], b' ' | b'\t')
+        && bytes[2] == b'['
+        && matches!(bytes[3], b' ' | b'x' | b'X')
+        && bytes[4] == b']'
+    {
+        let after = &rest[5..];
+        let space_len = after
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if space_len > 0 || after.trim().is_empty() {
+            return Some(ListMarker {
+                marker_end: indent_len + 5 + space_len,
+                next_prefix: format!("{indent}{} [ ] ", bytes[0] as char),
+            });
+        }
+    }
+
+    // Unordered bullet list: `- `, `* `, `+ `.
+    if let Some(&bullet @ (b'-' | b'*' | b'+')) = bytes.first() {
+        let after = &rest[1..];
+        let space_len = after
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if space_len > 0 || after.trim().is_empty() {
+            return Some(ListMarker {
+                marker_end: indent_len + 1 + space_len,
+                next_prefix: format!("{indent}{} ", bullet as char),
+            });
+        }
+    }
+
+    None
+}
+
+fn inside_inline_token(state: &TextareaState, offset: usize) -> bool {
+    state.tokens().iter().any(|span| {
+        let id = span.token().id().as_ref();
+        (!id.starts_with("md:") || id == "md:code")
+            && span.range().start < offset
+            && offset < span.range().end
+    })
+}
+
+fn selection_touches_protected_token(state: &TextareaState, range: &Range<usize>) -> bool {
+    state.tokens().iter().any(|span| {
+        let id = span.token().id().as_ref();
+        let protected = !id.starts_with("md:") || matches!(id, "md:fence" | "md:fence-end");
+        let r = span.range();
+        protected && r.start < range.end && range.start < r.end
+    })
+}
+
+fn line_bounds(text: &str, cursor: usize) -> (usize, usize) {
+    let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+    (start, end)
+}
+
+fn list_enter(
+    field: &Entity<TextareaState>,
+) -> impl Fn(&kit::base::input::Enter, &mut Window, &mut App) + use<> {
+    let field = field.downgrade();
+    move |action, window, cx| {
+        if action.secondary {
+            return;
+        }
+        let Some(input) = field.upgrade() else { return };
+        let (line_start, remove_end, replacement, next_caret) = {
+            let state = input.read(cx);
+            if !state.focus_handle(cx).is_focused(window)
+                || !state.is_editable()
+                || state.is_composing()
+                || state.selections().len() != 1
+            {
+                return;
+            }
+            let range = state.selected_range();
+            if !range.is_empty() {
+                return;
+            }
+            let cursor = range.start;
+            let text = state.value();
+            if inside_code(&text, cursor) || inside_inline_token(state, cursor) {
+                return;
+            }
+            let (line_start, line_end) = line_bounds(&text, cursor);
+            let Some(parsed) = parse_list_marker(&text[line_start..line_end]) else {
+                return;
+            };
+            let marker_end = line_start + parsed.marker_end;
+            if cursor < marker_end {
+                return;
+            }
+            if text[marker_end..line_end].trim().is_empty() {
+                (line_start, Some(cursor.max(marker_end)), String::new(), line_start)
+            } else {
+                let replacement = format!("\n{}", parsed.next_prefix);
+                let next_caret = cursor + replacement.len();
+                (cursor, None, replacement, next_caret)
+            }
+        };
+        input.update(cx, |s, cx| {
+            if let Some(end) = remove_end {
+                s.set_selected_range(line_start..end, cx);
+            }
+            s.replace(replacement, window, cx);
+            s.set_selected_range(next_caret..next_caret, cx);
+        });
+        cx.stop_propagation();
+    }
+}
+
+pub(in crate::ui) fn list_indent(
+    input: &Entity<TextareaState>,
+    outdent: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let edit = {
+        let state = input.read(cx);
+        if !state.focus_handle(cx).is_focused(window)
+            || !state.is_editable()
+            || state.is_composing()
+            || state.selections().len() != 1
+        {
+            return false;
+        }
+        let range = state.selected_range();
+        if !range.is_empty() {
+            return false;
+        }
+        let cursor = range.start;
+        let text = state.value();
+        if inside_code(&text, cursor) || inside_inline_token(state, cursor) {
+            return false;
+        }
+        let (line_start, line_end) = line_bounds(&text, cursor);
+        let line = &text[line_start..line_end];
+        if parse_list_marker(line).is_none() {
+            return false;
+        }
+        if outdent {
+            let remove_len = if line.starts_with("  ") {
+                2
+            } else if line.starts_with('\t') || line.starts_with(' ') {
+                1
+            } else {
+                0
+            };
+            if remove_len == 0 {
+                None
+            } else {
+                let next_cursor = line_start + cursor.saturating_sub(line_start + remove_len);
+                Some((line_start..line_start + remove_len, "", next_cursor))
+            }
+        } else {
+            Some((line_start..line_start, "  ", cursor + 2))
+        }
+    };
+    if let Some((replace_range, replacement, next_cursor)) = edit {
+        input.update(cx, |s, cx| {
+            s.set_selected_range(replace_range, cx);
+            s.replace(replacement, window, cx);
+            s.set_selected_range(next_cursor..next_cursor, cx);
+        });
+    }
+    true
+}
+
+fn list_tab<A>(
+    field: &Entity<TextareaState>,
+    outdent: bool,
+) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
+    let field = field.downgrade();
+    move |_, window, cx| {
+        if let Some(input) = field.upgrade()
+            && list_indent(&input, outdent, window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+}
+
+fn surround_closer(ch: &str) -> Option<&'static str> {
+    match ch {
+        "(" => Some(")"),
+        "[" => Some("]"),
+        "{" => Some("}"),
+        "'" => Some("'"),
+        "\"" => Some("\""),
+        "\u{201c}" => Some("\u{201d}"),
+        "`" => Some("`"),
+        "<" => Some(">"),
+        "«" => Some("»"),
+        "*" => Some("*"),
+        "_" => Some("_"),
+        "~" => Some("~"),
+        _ => None,
+    }
+}
+
+fn surround_selection(
+    input: &Entity<TextareaState>,
+    key: &Keystroke,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let mods = &key.modifiers;
+    if mods.control || mods.platform || mods.function || (!cfg!(target_os = "macos") && mods.alt) {
+        return false;
+    }
+    let Some(open) = key.key_char.as_deref() else {
+        return false;
+    };
+    let Some(close) = surround_closer(open) else {
+        return false;
+    };
+    let (replacement, next_sel, reversed) = {
+        let state = input.read(cx);
+        if !state.focus_handle(cx).is_focused(window)
+            || !state.is_editable()
+            || state.is_composing()
+            || state.selections().len() != 1
+        {
+            return false;
+        }
+        let range = state.selected_range();
+        if range.is_empty() || selection_touches_protected_token(state, &range) {
+            return false;
+        }
+        let text = state.value();
+        let Some(selected) = text.get(range.clone()) else {
+            return false;
+        };
+        let replacement = format!("{open}{selected}{close}");
+        let next_sel = (range.start + open.len())..(range.end + open.len());
+        (replacement, next_sel, state.is_selection_reversed())
+    };
+    input.update(cx, |s, cx| {
+        s.replace(replacement, window, cx);
+        s.set_selected_range_with_direction(next_sel, reversed, cx);
+    });
+    true
+}
+
 // GPUI records the caret at transaction end, before the editor moves it
 // into a pasted code block or the user selects a newly dropped link.
 fn history<A>(
@@ -881,18 +1169,25 @@ pub(in crate::ui) fn fence_background(field: &Entity<TextareaState>) -> impl Int
 pub(in crate::ui) fn editor_actions(field: &Entity<TextareaState>) -> Div {
     use kit::base::{
         actions::{SelectLeft, SelectRight},
-        input::{MoveHome, MoveToStart, SelectToNextWordEnd, SelectToPreviousWordStart},
+        input::{
+            IndentInline, MoveHome, MoveToStart, OutdentInline, SelectToNextWordEnd,
+            SelectToPreviousWordStart,
+        },
     };
     let format_field = field.downgrade();
     div()
         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
             if let Some(input) = format_field.upgrade()
-                && formatting_shortcut(&input, &event.keystroke, window, cx)
+                && (formatting_shortcut(&input, &event.keystroke, window, cx)
+                    || surround_selection(&input, &event.keystroke, window, cx))
             {
                 cx.stop_propagation();
                 window.prevent_default();
             }
         })
+        .capture_action(list_enter(field))
+        .capture_action(list_tab::<IndentInline>(field, false))
+        .capture_action(list_tab::<OutdentInline>(field, true))
         .capture_action(list_home::<MoveHome>(field))
         .capture_action(list_home::<MoveToStart>(field))
         .capture_action(extend::<SelectLeft>(field, true, false))

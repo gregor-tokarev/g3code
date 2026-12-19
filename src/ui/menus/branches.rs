@@ -87,11 +87,27 @@ impl Workspace {
         items
     }
 
+    pub(in crate::ui) fn default_worktree_base(&self) -> Option<&LocalRef> {
+        self.branches.iter().find(|b| b.is_default)
+    }
+
     pub(in crate::ui) fn draft_branch<'a>(&'a self, t: &'a api::Thread) -> &'a str {
-        t.planned_worktree
-            .as_ref()
-            .and_then(|p| p.start_ref.as_deref())
-            .unwrap_or(&self.status.branch)
+        if let Some(plan) = &t.planned_worktree {
+            if let Some(start) = plan.start_ref.as_deref() {
+                return start;
+            }
+            let linked = self
+                .state
+                .projects
+                .iter()
+                .any(|p| Some(p.id) == t.project && p.path != t.cwd);
+            if !linked
+                && let Some(default) = self.default_worktree_base()
+            {
+                return &default.name;
+            }
+        }
+        &self.status.branch
     }
 
     pub(in crate::ui) fn draft_branch_label(&self, t: &api::Thread) -> String {
@@ -102,7 +118,17 @@ impl Workspace {
         let Some(plan) = &t.planned_worktree else {
             return name.into();
         };
-        if plan.from_remote && plan.start_remote.is_none() {
+        let has_remote = plan.start_remote.is_some()
+            || (plan.start_ref.is_none()
+                && !self
+                    .state
+                    .projects
+                    .iter()
+                    .any(|p| Some(p.id) == t.project && p.path != t.cwd)
+                && self
+                    .default_worktree_base()
+                    .is_some_and(|b| b.remote.is_some()));
+        if plan.from_remote && !has_remote {
             format!("From {name} (remote)")
         } else {
             format!("From {name}")
@@ -153,10 +179,28 @@ impl Workspace {
                             .rounded_full(),
                     ),
             )
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.area_focus.navigation["start-ref-toggle"].focus(window, cx);
                 this.toggle_start_from_remote();
+                if this
+                    .hint
+                    .as_ref()
+                    .is_some_and(|h| h.trigger == "start-ref-toggle")
+                {
+                    this.hint = None;
+                }
+                if this.area_focus.keyboard_hint == Some("start-ref-toggle") {
+                    this.area_focus.keyboard_hint = None;
+                    this.area_focus.dismissed_hint = Some("start-ref-toggle");
+                }
+                if this.menu == Some(Menu::Branches) {
+                    this.query.update(cx, |q, cx| q.focus(window, cx));
+                } else if this.area_focus.navigation["start-ref-toggle"].is_focused(window) {
+                    window.focus_prev(cx);
+                }
                 cx.notify();
             }));
         self.with_hint(toggle, "start-ref-toggle",

@@ -702,7 +702,13 @@ impl Workspace {
             Menu::FindHere if self.panel == Some(Panel::Diff) => "Find in diff…",
             Menu::FindHere => "Find in thread",
             Menu::Field(field) => match field {
-                Field::AttachFolder => "Folder path on server",
+                Field::AttachFolder => {
+                    if self.client.remote {
+                        "Folder path on server"
+                    } else {
+                        "Folder path"
+                    }
+                }
                 Field::Import => {
                     "Full path to a Codex, Claude or Pi JSONL transcript on the server"
                 }
@@ -746,7 +752,13 @@ impl Workspace {
                     text = self.start_worktree(cx);
                     "New branch name"
                 }
-                Field::Attach => "File path on server",
+                Field::Attach => {
+                    if self.client.remote {
+                        "File path on server"
+                    } else {
+                        "File path"
+                    }
+                }
                 Field::Pr => "Pull request title",
                 Field::LinkPull(_) => "Pull request URL or #42",
             },
@@ -790,7 +802,7 @@ impl Workspace {
             Menu::ConfirmScript(_) => "Run this command in your workspace?",
             _ => "Search…",
         };
-        if menu == Menu::DraftWorkspace && self.previous_worktree().is_some() {
+        if menu == Menu::DraftWorkspace {
             self.workspace(WorkspaceAction::Branches);
         }
         if matches!(
@@ -1010,7 +1022,52 @@ impl Workspace {
                 };
                 Act::Work(action)
             }
-            Field::Attach | Field::AttachFolder => Act::AddFile(PathBuf::from(value)),
+            Field::Attach | Field::AttachFolder => {
+                let raw = if !self.client.remote
+                    && let Some(rel) = value.strip_prefix("~/")
+                    && let Some(home) = std::env::var_os("HOME")
+                {
+                    PathBuf::from(home).join(rel)
+                } else {
+                    PathBuf::from(&value)
+                };
+                if !self.client.remote {
+                    let target = self.model_picker.side.or(self.selected);
+                    let thread = target
+                        .map(|id| self.queue.thread(id).unwrap_or(id))
+                        .and_then(|id| self.state.threads.iter().find(|t| t.id == id));
+                    let resolved = thread.map_or_else(|| raw.clone(), |t| t.cwd.join(&raw));
+                    match std::fs::metadata(&resolved) {
+                        Ok(meta) if field == Field::AttachFolder && !meta.is_dir() => {
+                            self.toast = Some(format!("Not a folder: {}", resolved.display()));
+                            cx.notify();
+                            return;
+                        }
+                        Ok(meta) if meta.is_file() => {
+                            if let Err(err) = std::fs::File::open(&resolved) {
+                                self.toast =
+                                    Some(format!("Cannot read {}: {err}", resolved.display()));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            self.toast =
+                                Some(format!("Path does not exist: {}", resolved.display()));
+                            cx.notify();
+                            return;
+                        }
+                        Err(err) => {
+                            self.toast =
+                                Some(format!("Cannot access {}: {err}", resolved.display()));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                Act::AddFile(raw)
+            }
             Field::LinkPull(id) => {
                 if self.selected != Some(id)
                     || self.linking.is_some()
@@ -2442,8 +2499,13 @@ impl Workspace {
                             Edit::PlanWorktree(Some(t.planned_worktree.clone().unwrap_or_else(
                                 || {
                                     let mut plan = self.default_worktree();
-                                    if linked && !self.status.branch.is_empty() {
-                                        plan.start_ref = Some(self.status.branch.clone());
+                                    if linked {
+                                        if !self.status.branch.is_empty() {
+                                            plan.start_ref = Some(self.status.branch.clone());
+                                        }
+                                    } else if let Some(default) = self.default_worktree_base() {
+                                        plan.start_ref = Some(default.name.clone());
+                                        plan.start_remote = default.remote.clone();
                                     }
                                     plan
                                 },
