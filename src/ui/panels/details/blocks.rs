@@ -352,9 +352,8 @@ impl Workspace {
                 } else {
                     "git-fork"
                 };
-                let title = if item.side_chat && item.unsent {
-                    self.draft_preview(item)
-                        .unwrap_or_else(|| "Side chat".into())
+                let title = if side || item.side_chat {
+                    self.side_title(id)
                 } else {
                     item.title.clone()
                 };

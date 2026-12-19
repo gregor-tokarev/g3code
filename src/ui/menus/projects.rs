@@ -220,7 +220,7 @@ impl Workspace {
         } else {
             self.sidebar_space(window)
         };
-        let under_pointer = Bounds::new(point(px(width - 65.), px(62.)), size(px(28.), px(28.)))
+        let under_pointer = Bounds::new(point(px(width - 93.), px(62.)), size(px(28.), px(28.)))
             .contains(&window.mouse_position());
         let hot = under_pointer && (self.menu == Some(Menu::FilterProjects) || self.menu.is_none());
         let fill = self.scheme_color(
@@ -302,7 +302,32 @@ impl Workspace {
         self.with_hint(button, "scope-folder", label, false, cx)
     }
 
+    pub(in crate::ui) fn save_project_filter(&mut self) {
+        const KEY: &str = "sidebar.project-filter";
+        if self.project_filter.is_empty() {
+            if self.state.options.preferences.remove(KEY).is_some() {
+                self.save_settings();
+            }
+        } else if let Ok(json) = serde_json::to_string(&self.project_filter)
+            && self.state.options.preferences.get(KEY).map(String::as_str) != Some(json.as_str())
+        {
+            self.state.options.preferences.insert(KEY.into(), json);
+            self.save_settings();
+        }
+    }
+
     pub(in crate::ui) fn reconcile_project_scope(&mut self) {
+        if !self.loaded
+            && self.project_filter.is_empty()
+            && let Some(raw) = self
+                .state
+                .options
+                .preferences
+                .get("sidebar.project-filter")
+            && let Ok(saved) = serde_json::from_str::<Vec<Id>>(raw)
+        {
+            self.project_filter = saved;
+        }
         self.normalize_project_filters();
         if self.project_filter.is_empty() {
             return;
@@ -392,6 +417,7 @@ impl Workspace {
         } else {
             self.project_filter.push(id);
         }
+        self.save_project_filter();
         self.query.update(cx, |q, cx| q.focus(window, cx));
         cx.notify();
     }

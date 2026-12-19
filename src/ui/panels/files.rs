@@ -1806,6 +1806,8 @@ impl Workspace {
                     .tooltip(|window, cx| Tooltip::new("Save file").build(window, cx)),
             );
         }
+        let preferred_editor = self.preferred_editor();
+        let open_editor_label = format!("Open in {}", preferred_editor.label);
         bar = bar.child(
             row()
                 .id("file-editor-group")
@@ -1836,17 +1838,21 @@ impl Workspace {
                             .id("open-file-in-editor")
                             .track_focus(&self.area_focus.navigation["file-open"])
                             .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
-                            .aria_label("Open file in preferred editor")
+                            .aria_label(open_editor_label.clone())
                             .size(editor_button)
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(over))
-                            .child(icon("folder-closed").size(px(14.)).text_color(self.dim()))
+                            .child(
+                                icon(preferred_editor.icon)
+                                    .size(px(14.))
+                                    .text_color(self.dim()),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_in_files(window, cx)),
                             ),
                         "file-open",
-                        "Open file in preferred editor".into(),
+                        open_editor_label,
                         sheet,
                         cx,
                     ),

@@ -83,7 +83,12 @@ fn composer_on_edge(input: &TextareaState, top: bool) -> bool {
 
 #[cfg(target_os = "linux")]
 fn pick_linux_x11_files(start: &std::path::Path) -> anyhow::Result<Option<Vec<PathBuf>>> {
-    let mut cmd = std::process::Command::new("/usr/bin/zenity");
+    let program = if std::path::Path::new("/usr/bin/zenity").is_file() {
+        "/usr/bin/zenity"
+    } else {
+        "zenity"
+    };
+    let mut cmd = std::process::Command::new(program);
     cmd.args([
         "--file-selection",
         "--multiple",
@@ -751,6 +756,7 @@ impl Workspace {
             }
             A::Filter(filter) => {
                 self.project_filter = filter.into_iter().collect();
+                self.save_project_filter();
                 if self.sidebar_drawer {
                     self.focus.focus(window, cx);
                 }
@@ -797,8 +803,9 @@ impl Workspace {
             A::PinProject(id) => self.toggle_project_pin(id),
             A::FocusArea(forward) => self.focus_area(forward, window, cx),
             A::Settle(id, true) => {
-                if self.guard_document(id, window, cx) {
-                    self.organize_thread(id, Section::Settled, None, true);
+                let leave = !matches!(previous, Some(Menu::Title(_) | Menu::Header(_)));
+                if !leave || self.guard_document(id, window, cx) {
+                    self.organize_thread(id, Section::Settled, None, leave);
                 }
             }
             A::Request(Request::Edit(id, Edit::Organize(Section::Snoozed, wake)))
@@ -815,7 +822,10 @@ impl Workspace {
                 self.submit_organization(id, Edit::Unpin, false)
             }
             A::Request(Request::Edit(id, Edit::Organize(section, wake))) => {
-                let leave = section == Section::Snoozed && self.selected == Some(id);
+                let from_header = matches!(previous, Some(Menu::Title(_) | Menu::Header(_)));
+                let leave = self.selected == Some(id)
+                    && (section == Section::Archived
+                        || (section == Section::Snoozed && !from_header));
                 if !leave || self.guard_document(id, window, cx) {
                     self.organize_thread(id, section, wake, leave);
                 }
@@ -1268,7 +1278,8 @@ impl Workspace {
                             }
                             Ok(Ok(None)) => {}
                             _ if project
-                                || (side.is_none() && selected == this.selected)
+                                || (side.is_none()
+                                    && selected == this.selected.map(|id| this.queue_owner(id)))
                                 || side.is_some_and(|id| this.panel == Some(Panel::Side(id))) =>
                             {
                                 let field = if project {
@@ -1378,13 +1389,7 @@ impl Workspace {
             A::OpenFolder if self.client.remote => {
                 self.toast = Some("Remote workspace. Use the server’s file panel.".into())
             }
-            A::OpenFolder => {
-                if let Some(t) = self.current()
-                    && let Err(e) = open::that_detached(&t.cwd)
-                {
-                    self.toast = Some(e.to_string());
-                }
-            }
+            A::OpenFolder => self.open_in_preferred_editor(window, cx),
             A::Submit => {}
         }
         if let Some((before, query)) = pick
@@ -1794,6 +1799,7 @@ impl Workspace {
             || self.recall != 0
             || self.resources.popup_open()
             || self.terminal_state.popup_open()
+            || self.panel_popup_open()
             || self.github_prompt.visible()
             || self.preferences.dialog_visible()
             || self.settings_action_open()

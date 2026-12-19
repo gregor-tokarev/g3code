@@ -631,9 +631,11 @@ impl Workspace {
                     } else {
                         self.sidebar_space(window)
                     };
-                    left = rail_width - 65.;
+                    left = 8.;
                     top = 94.;
-                    (w - 8.).clamp(0., 288.)
+                    (rail_width - 16.)
+                        .clamp(220., 288.)
+                        .min((w - 16.).max(0.))
                 } else {
                     let bounds = self.branch_bounds.get();
                     if bounds.size.width > px(0.) {

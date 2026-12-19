@@ -37,7 +37,7 @@ enum Choice {
     Close(TabClose),
     Disabled,
     Empty,
-    Files,
+    Editor(&'static str, &'static str),
     Parent(PathBuf),
     Folder(PathBuf),
     File(PathBuf),
@@ -207,6 +207,15 @@ impl Workspace {
     }
 
     pub(super) fn open_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.preferred_editor();
+        if editor.id == "file-manager" {
+            self.open_in_files_manager(window, cx);
+        } else {
+            self.open_in_editor(editor.id, window, cx);
+        }
+    }
+
+    fn open_in_files_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.current() else { return };
         if self.client.remote {
             self.act(Act::OpenFolder, window, cx);
@@ -217,6 +226,8 @@ impl Workspace {
             }
         } else if let Some(path) = file_path(self) {
             cx.reveal_path(&thread.cwd.join(path));
+        } else if let Err(err) = open::that_detached(&thread.cwd) {
+            self.toast = Some(err.to_string());
         }
         cx.notify();
     }
@@ -718,15 +729,11 @@ impl Workspace {
                     ("Close all".into(), Close(TabClose::All)),
                 ]);
             }
-            Location::Open => rows.push((
-                if cfg!(target_os = "macos") {
-                    "Finder"
-                } else {
-                    "Files"
+            Location::Open => {
+                for editor in self.available_editors() {
+                    rows.push((editor.label.into(), Editor(editor.id, editor.icon)));
                 }
-                .into(),
-                Files,
-            )),
+            }
             Location::Contents { root, folder, .. } => {
                 if folder != root
                     && let Some(parent) = folder.parent()
@@ -784,6 +791,8 @@ impl Workspace {
                     rows.push((
                         if cfg!(target_os = "macos") {
                             "Reveal in Finder"
+                        } else if cfg!(target_os = "windows") {
+                            "Reveal in File Explorer"
                         } else {
                             "Reveal in Files"
                         }
@@ -864,7 +873,20 @@ impl Workspace {
                 self.remember_tree_entry(&p, false);
                 self.choose_file(p, false, cx);
             }
-            Choice::Files => self.open_in_files(window, cx),
+            Choice::Editor(editor_id, _) => {
+                if editor_id == "file-manager" {
+                    if self.preference("preferred-editor", "") != editor_id {
+                        self.state
+                            .options
+                            .preferences
+                            .insert("preferred-editor".into(), editor_id.to_owned());
+                        self.save_settings();
+                    }
+                    self.open_in_files_manager(window, cx);
+                } else {
+                    self.open_in_editor(editor_id, window, cx);
+                }
+            }
             _ => {
                 let Location::Entry(path, folder) = &state.menu.target else {
                     return;
@@ -1104,7 +1126,19 @@ impl Workspace {
                     .fold(160., f32::max)
                     .min((unscale_px(window.viewport_size().width) - 32.).max(1.))
             }
-            _ => 160.,
+            Location::Open => {
+                let shortcut = shortcuts::label(self.binding("editor.favorite"));
+                let extra = if shortcut.is_empty() {
+                    44.
+                } else {
+                    44. + shortcut.chars().count() as f32 * 7.5 + 12.
+                };
+                self.file_actions()
+                    .iter()
+                    .map(|(name, _)| (name.chars().count() as f32 * 7.5 + extra).ceil())
+                    .fold(160., f32::max)
+                    .min(260.)
+            }
         }
     }
     pub(in crate::ui::panels) fn file_choices(
@@ -1189,6 +1223,11 @@ impl Workspace {
             .track_scroll(&menu.scroll);
         let current = file_path(self);
         let dark = !self.state.options.light;
+        let preferred_editor_id = matches!(menu.target, Location::Open)
+            .then(|| self.preferred_editor().id);
+        let favorite_shortcut = preferred_editor_id
+            .map(|_| shortcuts::label(self.binding("editor.favorite")))
+            .unwrap_or_default();
         if actions.is_empty() {
             list = list.child(muted_label("This folder is empty."));
         }
@@ -1227,7 +1266,7 @@ impl Workspace {
                 );
             item = match &action {
                 Choice::Folder(_) => item.child(icon("folder").text_color(self.dim())),
-                Choice::Files => item.child(icon("folder-closed").text_color(self.dim())),
+                Choice::Editor(_, glyph) => item.child(icon(glyph).text_color(self.dim())),
                 Choice::Parent(_) => item.child(icon("arrow-left").text_color(self.dim())),
                 Choice::File(path) => item.child(file_icon(path, 16., dark)),
                 _ => item,
@@ -1285,14 +1324,17 @@ impl Workspace {
             if matches!(action, Choice::Folder(_)) {
                 item = item.child(icon("chevron-right").size(px(16.)).text_color(self.dim()));
             }
-            if matches!(action, Choice::Files) {
+            if let Choice::Editor(editor_id, _) = action
+                && preferred_editor_id == Some(editor_id)
+                && !favorite_shortcut.is_empty()
+            {
                 item = item.child(
                     div()
                         .text_size(px(12.))
                         .font_weight(weight())
                         .mr(px(2.))
                         .text_color(self.dim())
-                        .child(shortcuts::label(self.binding("editor.favorite"))),
+                        .child(favorite_shortcut.clone()),
                 );
             }
             let back = matches!(action, Choice::Parent(_));

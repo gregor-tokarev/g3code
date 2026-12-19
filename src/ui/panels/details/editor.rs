@@ -79,6 +79,7 @@ impl ProjectAction {
 
 pub(super) struct ActionEditor {
     source: String,
+    inherited_from: Option<String>,
     settings: bool,
     original: Option<ProjectAction>,
     name: Entity<InputState>,
@@ -235,7 +236,9 @@ impl Workspace {
         };
         let mut actions = self.actions_for(&key);
         if self.current().is_some_and(|t| t.project.is_some()) {
-            actions.extend(self.actions_for("project-scripts.all"));
+            if actions.is_empty() {
+                actions = self.actions_for("project-scripts.all");
+            }
         } else {
             actions.extend(self.actions_for("scratch-scripts.group"));
         }
@@ -352,7 +355,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let original = index.and_then(|i| self.actions_for(&source).get(i).cloned());
-        self.open_action(source, original, true, window, cx);
+        self.open_action(source, None, original, true, window, cx);
     }
 
     pub(super) fn start_action(
@@ -362,19 +365,27 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let original = index.and_then(|i| self.project_actions().get(i).cloned());
-        let Some(source) = original
-            .as_ref()
-            .map(|a| a.source.clone())
-            .or_else(|| self.actions_key())
-        else {
+        let Some(target) = self.actions_key() else {
             return;
         };
-        self.open_action(source, original, false, window, cx);
+        let (source, inherited_from) = match original.as_ref() {
+            Some(action)
+                if action.source == "project-scripts.all"
+                    && target.starts_with("project-scripts.")
+                    && target != "project-scripts.all" =>
+            {
+                (target, Some(action.source.clone()))
+            }
+            Some(action) => (action.source.clone(), None),
+            None => (target, None),
+        };
+        self.open_action(source, inherited_from, original, false, window, cx);
     }
 
     fn open_action(
         &mut self,
         source: String,
+        inherited_from: Option<String>,
         original: Option<ProjectAction>,
         settings: bool,
         window: &mut Window,
@@ -404,6 +415,7 @@ impl Workspace {
         self.panel_state.details.menu = None;
         self.panel_state.details.editor = Some(ActionEditor {
             source,
+            inherited_from,
             settings,
             original,
             name,
@@ -506,6 +518,7 @@ impl Workspace {
             return Err("Reconnect before changing project actions.".into());
         }
         let key = editor.source.clone();
+        let inherited_from = editor.inherited_from.clone();
         if let Some(project) = key
             .strip_prefix("project-scripts.")
             .and_then(|s| s.split('.').next())
@@ -515,7 +528,14 @@ impl Workspace {
             return Err("Project not found.".into());
         }
         let count = self.project_actions().len();
-        let mut actions = self.actions_for(&key);
+        let own = self.actions_for(&key);
+        let forked = inherited_from.is_some() && own.is_empty();
+        let mut actions = if let Some(base_key) = inherited_from.as_deref().filter(|_| own.is_empty())
+        {
+            self.actions_for(base_key)
+        } else {
+            own
+        };
         let mut index = actions.len();
         let mut deleted_name = None;
         if let Some(original) = &editor.original {
@@ -525,18 +545,24 @@ impl Workspace {
                 .ok_or("Action changed or removed. Reopen the editor.")?;
             let removed = actions.remove(index);
             if editor.deleting {
-                self.state.options.keybindings.remove(&removed.binding());
+                if !forked {
+                    self.state.options.keybindings.remove(&removed.binding());
+                }
                 deleted_name = Some(removed.name);
             }
         }
         if !editor.deleting {
             let script = ProjectAction {
                 source: key.clone(),
-                id: editor
-                    .original
-                    .as_ref()
-                    .filter(|s| !s.id.is_nil())
-                    .map_or_else(Id::new_v4, |s| s.id),
+                id: if forked {
+                    Id::new_v4()
+                } else {
+                    editor
+                        .original
+                        .as_ref()
+                        .filter(|s| !s.id.is_nil())
+                        .map_or_else(Id::new_v4, |s| s.id)
+                },
                 name: editor.name.read(cx).value().trim().to_owned(),
                 command: editor.command.read(cx).value().trim().to_owned(),
                 preview: editor.preview.read(cx).value().trim().to_owned(),
@@ -574,8 +600,22 @@ impl Workspace {
             {
                 return Err("This shortcut is already in use.".into());
             }
+            if forked {
+                for other in &mut actions {
+                    other.source = key.clone();
+                    other.id = Id::new_v4();
+                    if !other.chord.is_empty() {
+                        self.state
+                            .options
+                            .keybindings
+                            .insert(other.binding(), other.chord.clone());
+                    }
+                }
+            }
             if script.chord.is_empty() {
-                self.state.options.keybindings.remove(&script.binding());
+                if !forked {
+                    self.state.options.keybindings.remove(&script.binding());
+                }
             } else {
                 self.state
                     .options
@@ -594,6 +634,17 @@ impl Workspace {
                 }
             }
             actions.insert(index, script);
+        } else if forked {
+            for other in &mut actions {
+                other.source = key.clone();
+                other.id = Id::new_v4();
+                if !other.chord.is_empty() {
+                    self.state
+                        .options
+                        .keybindings
+                        .insert(other.binding(), other.chord.clone());
+                }
+            }
         }
         let json = serde_json::to_string(&actions).map_err(|e| e.to_string())?;
         self.client

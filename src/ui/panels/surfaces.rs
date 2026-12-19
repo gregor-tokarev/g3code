@@ -547,9 +547,17 @@ impl Workspace {
             self.save_file_tree_width();
         }
         self.panel_state.files.resizing = false;
+        let resized_terminal = self.terminal_state.resizing;
         self.terminal_state.resizing = false;
+        if resized_terminal {
+            self.sync_terminal_layout();
+        }
         self.terminal_state.scroll_drag = None;
         self.terminal_state.selecting = false;
+    }
+
+    pub(in crate::ui) fn panel_popup_open(&self) -> bool {
+        self.panel_state.popup.is_some()
     }
     // Shrinking a docked panel can mount a sheet after a search dialog.
     // Opening the dialog in an existing sheet, or clicking its input,
@@ -2212,7 +2220,13 @@ impl Workspace {
                         .when(self.details_open(), |s| s.bg(pressed)),
                 )
             })
-            .child(self.tool("panel-bottom", Act::Terminal, cx).size(tool_size))
+            .child(
+                self.tool("panel-bottom", Act::Terminal, cx)
+                    .size(tool_size)
+                    .when(self.console.is_some() && !self.terminal_in_panel(), |s| {
+                        s.bg(pressed)
+                    }),
+            )
             .child(
                 self.tool("panel-right", Act::HidePanel, cx)
                     .size(tool_size)

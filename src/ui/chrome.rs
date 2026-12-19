@@ -745,7 +745,8 @@ impl Workspace {
             (Act::Sidebar, _) => ("Toggle main sidebar", "sidebar.toggle", false),
             (Act::Back, _) => ("Go back", "navigation.back", false),
             (Act::Forward, _) => ("Go forward", "navigation.forward", false),
-            (Act::Menu(Menu::FilterProjects), _) => ("Projects", "", false),
+            (Act::Menu(Menu::FilterProjects), _) => ("Filter threads by project", "", false),
+            (Act::Menu(Menu::AddProject), _) => ("New project", "", false),
             (Act::NewDefault, _) => ("New thread", "chat.newAlternate", false),
             (Act::Settings("General"), _) => ("Settings", "", true),
             (Act::Settings("Usage"), _) => ("Usage", "", true),
@@ -1375,8 +1376,15 @@ impl Workspace {
                             s.child(
                                 self.scope_trigger(window, cx)
                                     .track_focus(&self.area_focus.project_filter)
-                                    .focus(|s| s.border_2().border_color(rgb(0x3265f5))),
+                                    .focus_visible(|s| s.shadow(self.inset_focus_ring(1.))),
                             )
+                            .child(self.navigation_tool(
+                                "folder-plus",
+                                Act::Menu(Menu::AddProject),
+                                icon("folder-plus"),
+                                false,
+                                cx,
+                            ))
                         },
                     )
                     .child(self.navigation_tool(
