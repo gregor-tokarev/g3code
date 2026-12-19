@@ -205,13 +205,56 @@ pub fn start(
     bail!("Install Google Chrome or Chromium to open a browser tab.")
 }
 
+pub const LOCAL_HTML_FORM_MARKER: &str = "<!--g3:local-html-forms-->";
+
+const LOCAL_HTML_IFRAME_NEEDLE: &str = concat!(
+    r#"<iframe onload="window.frameLoaded()" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc=""#,
+    "&lt;!--g3:local-html-forms--&gt;"
+);
+const LOCAL_HTML_IFRAME_REPLACEMENT: &str = r#"<iframe onload="window.frameLoaded()" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" srcdoc=""#;
+
+fn rewrite_local_html_forms(html: &str) -> Option<String> {
+    let (shell, rest) = html.split_once(LOCAL_HTML_IFRAME_NEEDLE)?;
+    let shell = shell.replace("; form-action 'none'", "");
+    Some(format!("{shell}{LOCAL_HTML_IFRAME_REPLACEMENT}{rest}"))
+}
+
+pub fn device_metrics_params(v: Viewport, device_scale_factor: f64) -> Value {
+    let scale = if device_scale_factor.is_finite() {
+        device_scale_factor.clamp(1.0, 5.0)
+    } else {
+        1.0
+    };
+    json!({
+        "width": v.width,
+        "height": v.height,
+        "deviceScaleFactor": scale,
+        "mobile": false
+    })
+}
+
+pub fn emulated_media_params(dark: Option<bool>) -> Value {
+    let features = dark
+        .map(|dark| {
+            json!([{"name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" }}])
+        })
+        .unwrap_or_else(|| json!([]));
+    json!({"features": features})
+}
+
 pub struct Pipe {
     pub out: Writer,
     pub id: u64,
     pub session: Option<String>,
 }
 impl Pipe {
-    pub async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+    pub async fn send(&mut self, method: &str, mut params: Value) -> Result<u64> {
+        if method == "Page.setDocumentContent"
+            && let Some(html) = params.get("html").and_then(Value::as_str)
+            && let Some(rewritten) = rewrite_local_html_forms(html)
+        {
+            params["html"] = Value::String(rewritten);
+        }
         self.id += 1;
         let mut packet = json!({"id":self.id,"method":method,"params":params});
         if let Some(s) = &self.session {
@@ -223,13 +266,15 @@ impl Pipe {
         Ok(self.id)
     }
     pub async fn viewport(&mut self, v: Viewport) -> Result<()> {
+        self.viewport_scaled(v, 1.0).await
+    }
+    pub async fn viewport_scaled(&mut self, v: Viewport, device_scale_factor: f64) -> Result<()> {
         self.send(
             "Emulation.setDeviceMetricsOverride",
-            json!({"width":v.width,"height":v.height,"deviceScaleFactor":1,"mobile":false}),
+            device_metrics_params(v, device_scale_factor),
         )
         .await?;
-        let features=v.dark.map(|dark|json!([{"name":"prefers-color-scheme","value":if dark{"dark"}else{"light"}}])).unwrap_or_else(||json!([]));
-        self.send("Emulation.setEmulatedMedia", json!({"features":features}))
+        self.send("Emulation.setEmulatedMedia", emulated_media_params(v.dark))
             .await?;
         Ok(())
     }
