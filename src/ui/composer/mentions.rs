@@ -73,6 +73,25 @@ impl Workspace {
 
     pub(super) fn mention_choices(&self, current: &Thread, needle: &str) -> Vec<Row> {
         let mut rows = Vec::new();
+        // Prioritize workspace files and folders ahead of secondary mention
+        // categories so queries like @rea or @src never get hijacked by fuzzy
+        // thread or substring project matches.
+        for (path, folder) in reference::matching_paths(&self.mention_paths, needle)
+            .into_iter()
+            .take(60)
+        {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .nfc()
+                .collect();
+            let parent = path
+                .parent()
+                .map(|p| p.to_string_lossy().nfc().collect())
+                .unwrap_or_default();
+            rows.push((name, parent, Choice::Path(path.clone(), *folder)));
+        }
         let query = thread_search::fold(needle);
         if !query.is_empty() {
             let filter = menus::PaletteQuery::thread_filter(&query);
@@ -127,22 +146,6 @@ impl Workspace {
                     Choice::Project(p.path.clone()),
                 ));
             }
-        }
-        for (path, folder) in reference::matching_paths(&self.mention_paths, needle)
-            .into_iter()
-            .take(60)
-        {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .nfc()
-                .collect();
-            let parent = path
-                .parent()
-                .map(|p| p.to_string_lossy().nfc().collect())
-                .unwrap_or_default();
-            rows.push((name, parent, Choice::Path(path.clone(), *folder)));
         }
         rows
     }

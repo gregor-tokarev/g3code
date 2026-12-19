@@ -24,6 +24,11 @@ pub(super) fn at(text: &str, cursor: usize) -> Option<(char, usize, &str)> {
     let first = word.chars().next()?;
     match first {
         '/' => {
+            // Only trigger slash commands at column 0 of a line, never
+            // mid-line in normal prose like "hello /".
+            if start > 0 && text.as_bytes()[start - 1] != b'\n' {
+                return None;
+            }
             // Moving the caret within an absolute path must not open commands.
             let rest = text[start + 1..]
                 .split(char::is_whitespace)

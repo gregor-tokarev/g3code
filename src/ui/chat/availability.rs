@@ -59,6 +59,69 @@ impl Workspace {
         })
     }
 
+    // When an unsent draft's active provider is disabled or unavailable while
+    // another provider is enabled and selectable, resolve cleanly to that
+    // provider instead of trapping the draft on "Open provider settings".
+    pub(in crate::ui) fn fallback_provider_selection(
+        &self,
+        thread: &api::Thread,
+        selection: &Selection,
+    ) -> Option<Selection> {
+        if !thread.unsent || thread.side_chat || self.has_composer_model(thread, selection) {
+            return None;
+        }
+        if self.provider_enabled(&selection.provider)
+            && self.retained_unavailable_choice(thread, selection)
+        {
+            return None;
+        }
+        let providers = self.picker_providers();
+        if providers.is_empty() {
+            return None;
+        }
+        let preferred = &self.state.options.selection;
+        let agent = providers
+            .iter()
+            .copied()
+            .find(|p| p.name == preferred.provider && p.ready)
+            .or_else(|| providers.iter().copied().find(|p| p.ready))
+            .or_else(|| {
+                providers
+                    .iter()
+                    .copied()
+                    .find(|p| p.name == preferred.provider)
+            })
+            .or_else(|| providers.first().copied())?;
+        let saved = self
+            .model_history
+            .last_for(&agent.name)
+            .filter(|s| agent.models.contains(&s.model) || self.has_catalog_model(agent, &s.model))
+            .unwrap_or(preferred);
+        let model_id = if saved.provider == agent.name {
+            saved.model.as_str()
+        } else {
+            ""
+        };
+        let mut next = Selection {
+            permission: selection.permission.clone(),
+            plan: selection.plan,
+            ..agent.selection_for(model_id, saved)
+        };
+        next.resolve_model(&self.state.providers);
+        Some(next)
+    }
+
+    pub(in crate::ui) fn resolve_unsent_provider(&mut self) -> bool {
+        let Some(thread) = self.current() else {
+            return false;
+        };
+        let Some(next) = self.fallback_provider_selection(thread, &self.selection) else {
+            return false;
+        };
+        self.selection = next;
+        true
+    }
+
     pub(in crate::ui) fn unavailable_model(&self, selection: &Selection) -> bool {
         !matches!(selection.model.as_str(), "" | "default")
             && self.state.providers.iter().any(|p| {

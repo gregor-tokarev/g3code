@@ -184,21 +184,41 @@ pub(in crate::ui) fn observe(
 ) {
     // Changing the preference must also update a draft that is already open.
     // Side chat inputs are replaced on navigation, so tie this subscription to the input.
+    let field = input.entity_id();
+    cx.default_global::<RichEnabled>().0.insert(field);
+    let ws_init = cx.weak_entity();
+    cx.defer(move |cx| {
+        if let Some(ws_entity) = ws_init.upgrade() {
+            let rich_pref = ws_entity.read(cx).pref_on("rich-text", true);
+            let set = &mut cx.default_global::<RichEnabled>().0;
+            if rich_pref {
+                set.insert(field);
+            } else {
+                set.remove(&field);
+            }
+        }
+    });
     let weak = input.downgrade();
     let mut enabled = true;
     let subscription = cx.observe_self(move |this, cx| {
         let next = this.pref_on("rich-text", true);
         if next != enabled {
             enabled = next;
+            let set = &mut cx.default_global::<RichEnabled>().0;
+            if next {
+                set.insert(field);
+            } else {
+                set.remove(&field);
+            }
             if let Some(input) = weak.upgrade() {
                 input.update(cx, |_, cx| cx.notify());
             }
         }
     });
-    let field = input.entity_id();
     input.update(cx, |_, cx| {
         cx.on_release(move |_, cx| {
             cx.default_global::<RedoSelections>().0.remove(&field);
+            cx.default_global::<RichEnabled>().0.remove(&field);
             drop(subscription);
         })
         .detach();
@@ -211,7 +231,17 @@ pub(in crate::ui) fn observe(
             let Some(ws_entity) = ws.upgrade() else {
                 return;
             };
-            let (owner, text, selection, rich, needs_suggest, has_links, needs_format) = {
+            let (
+                owner,
+                text,
+                selection,
+                rich,
+                rich_pref,
+                close_stash,
+                needs_suggest,
+                has_links,
+                needs_format,
+            ) = {
                 let state = input.read(cx);
                 let text = state.value();
                 let selection = state.selected_range();
@@ -231,7 +261,8 @@ pub(in crate::ui) fn observe(
                         None
                     }
                 });
-                let rich = this.pref_on("rich-text", true)
+                let rich_pref = this.pref_on("rich-text", true);
+                let rich = rich_pref
                     && text.len() <= 16384
                     && (text.contains(['*', '_', '~', '`'])
                         || text.contains("- ")
@@ -243,6 +274,15 @@ pub(in crate::ui) fn observe(
                 }) {
                     return;
                 }
+                let text_changed = last
+                    .as_ref()
+                    .is_some_and(|(id, t, _, _)| id == &owner && t != &text);
+                let close_stash = text_changed
+                    && owner.is_some_and(|id| {
+                        this.stash_drawer
+                            .open
+                            .is_some_and(|open| open == id || this.queue_owner(open) == id)
+                    });
                 let needs_suggest = owner.filter(|&id| {
                     (this.completing(id) || this.completion_dismissed.is_some_and(|t| t.0 == id))
                         && last
@@ -270,11 +310,28 @@ pub(in crate::ui) fn observe(
                     text,
                     selection,
                     rich,
+                    rich_pref,
+                    close_stash,
                     needs_suggest,
                     has_links,
                     needs_format,
                 )
             };
+            {
+                let set = &mut cx.default_global::<RichEnabled>().0;
+                if rich_pref {
+                    set.insert(input.entity_id());
+                } else {
+                    set.remove(&input.entity_id());
+                }
+            }
+            if close_stash {
+                ws_entity.update(cx, |this, cx| {
+                    if this.stash_drawer.open.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
             if let Some(id) = needs_suggest {
                 ws_entity.update(cx, |this, cx| {
                     this.suggest_for(id, false, cx);
@@ -313,7 +370,8 @@ pub(in crate::ui) fn observe(
                     Some(owner) => references.update(this, owner, state, base, cx),
                     None => base,
                 };
-                let base = skill::tokens(base, this.skills_for(owner), false);
+                let skills = this.formatted_skills(owner);
+                let base = skill::tokens(base, &skills, false);
                 if rich {
                     let anchor =
                         (!selection.is_empty() && !window.last_input_was_keyboard()).then(|| {
@@ -637,6 +695,124 @@ struct SavedSelection {
 struct RedoSelections(HashMap<EntityId, SavedSelection>);
 impl Global for RedoSelections {}
 
+#[derive(Default)]
+struct RichEnabled(HashSet<EntityId>);
+impl Global for RichEnabled {}
+
+fn marker_matches_pair(marker: &str, left_run: usize, right_run: usize) -> bool {
+    match marker {
+        "*" => (left_run == 1 || left_run >= 3) && (right_run == 1 || right_run >= 3),
+        "**" => left_run >= 2 && right_run >= 2,
+        _ => left_run >= marker.len() && right_run >= marker.len(),
+    }
+}
+
+pub(in crate::ui) fn toggle_inline_format(
+    input: &Entity<TextareaState>,
+    marker: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if !cx
+        .try_global::<RichEnabled>()
+        .is_some_and(|set| set.0.contains(&input.entity_id()))
+    {
+        return false;
+    }
+    let state = input.read(cx);
+    if !state.focus_handle(cx).is_focused(window)
+        || !state.is_editable()
+        || state.is_composing()
+        || state.selections().len() != 1
+    {
+        return false;
+    }
+    let text = state.value();
+    let range = state.selected_range();
+    let reversed = state.is_selection_reversed();
+    if inside_code(&text, range.start) {
+        return false;
+    }
+    let m = marker.len();
+    let marker_byte = marker.as_bytes()[0];
+    let outer_left = text[..range.start]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == marker_byte)
+        .count();
+    let outer_right = text[range.end..]
+        .bytes()
+        .take_while(|&b| b == marker_byte)
+        .count();
+    let selected = &text[range.clone()];
+
+    if text[..range.start].ends_with(marker)
+        && text[range.end..].starts_with(marker)
+        && marker_matches_pair(marker, outer_left, outer_right)
+    {
+        let replace_range = (range.start - m)..(range.end + m);
+        let replacement = selected.to_owned();
+        let next_sel = (range.start - m)..(range.end - m);
+        input.update(cx, |s, cx| {
+            s.set_selected_range(replace_range, cx);
+            s.replace(replacement, window, cx);
+            s.set_selected_range_with_direction(next_sel, reversed, cx);
+        });
+        return true;
+    }
+
+    if selected.len() > 2 * m && selected.starts_with(marker) && selected.ends_with(marker) {
+        let inner_left = selected.bytes().take_while(|&b| b == marker_byte).count();
+        let inner_right = selected
+            .bytes()
+            .rev()
+            .take_while(|&b| b == marker_byte)
+            .count();
+        if marker_matches_pair(marker, inner_left, inner_right) {
+            let replacement = selected[m..selected.len() - m].to_owned();
+            let next_sel = range.start..(range.end - 2 * m);
+            input.update(cx, |s, cx| {
+                s.replace(replacement, window, cx);
+                s.set_selected_range_with_direction(next_sel, reversed, cx);
+            });
+            return true;
+        }
+    }
+
+    let replacement = format!("{marker}{selected}{marker}");
+    let next_sel = (range.start + m)..(range.end + m);
+    input.update(cx, |s, cx| {
+        s.replace(replacement, window, cx);
+        s.set_selected_range_with_direction(next_sel, reversed, cx);
+    });
+    true
+}
+
+pub(in crate::ui) fn formatting_shortcut(
+    input: &Entity<TextareaState>,
+    key: &Keystroke,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let mods = &key.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        mods.platform && !mods.control
+    } else {
+        mods.control && !mods.platform
+    };
+    if !primary || mods.alt {
+        return false;
+    }
+    let marker = match (key.key.as_str(), mods.shift) {
+        ("b", false) => "**",
+        ("i", false) => "*",
+        ("e", false) => "`",
+        ("s", true) => "~~",
+        _ => return false,
+    };
+    toggle_inline_format(input, marker, window, cx)
+}
+
 // GPUI records the caret at transaction end, before the editor moves it
 // into a pasted code block or the user selects a newly dropped link.
 fn history<A>(
@@ -707,7 +883,16 @@ pub(in crate::ui) fn editor_actions(field: &Entity<TextareaState>) -> Div {
         actions::{SelectLeft, SelectRight},
         input::{MoveHome, MoveToStart, SelectToNextWordEnd, SelectToPreviousWordStart},
     };
+    let format_field = field.downgrade();
     div()
+        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+            if let Some(input) = format_field.upgrade()
+                && formatting_shortcut(&input, &event.keystroke, window, cx)
+            {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+        })
         .capture_action(list_home::<MoveHome>(field))
         .capture_action(list_home::<MoveToStart>(field))
         .capture_action(extend::<SelectLeft>(field, true, false))

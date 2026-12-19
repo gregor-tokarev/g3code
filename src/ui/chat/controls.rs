@@ -465,21 +465,99 @@ impl Workspace {
                             ),
                     )
             } else {
-                remove
+                let is_dir = !self.client.remote && path.is_dir();
+                let open_path = self
+                    .current()
+                    .and_then(|t| {
+                        path.strip_prefix(&t.cwd)
+                            .ok()
+                            .filter(|p| !p.as_os_str().is_empty())
+                    })
+                    .map(std::path::Path::to_owned)
+                    .unwrap_or_else(|| path.clone());
+                let hint_path = path.display().to_string();
+                let stat_path = (!self.client.remote && !is_dir).then(|| path.clone());
+                let file_glyph = if is_dir {
+                    icon("folder")
+                        .size(px(14.))
+                        .text_color(self.dim())
+                        .into_any_element()
+                } else {
+                    panels::file_icon(path, 14., !self.state.options.light).into_any_element()
+                };
+                let open_tip = format!(
+                    "{} {}",
+                    if is_dir { "Open folder" } else { "Preview" },
+                    path.display()
+                );
+                let open_button = row()
+                    .id(format!("open-file-{id}-{i}"))
+                    .aria_label(open_tip)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(5.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .rounded_l(px(7.))
                     .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                    .hover(|s| s.underline())
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if is_dir {
+                            this.browse_reference_folder(open_path.clone());
+                            cx.notify();
+                        } else if let Some(thread) = this.selected
+                            && this.guard_document(thread, window, cx)
+                        {
+                            this.choose_file(open_path.clone(), false, cx);
+                        }
+                    }))
+                    .child(file_glyph)
+                    .child(div().min_w_0().truncate().child(name));
+                let open_button = deferred_hint(open_button, move || {
+                    if let Some(meta) = stat_path.as_ref().and_then(|p| p.metadata().ok()) {
+                        let bytes = meta.len();
+                        let size = if bytes < 1024 {
+                            format!("{bytes} B")
+                        } else if bytes < 1024 * 1024 {
+                            format!("{} KB", bytes.div_ceil(1024))
+                        } else {
+                            format!("{:.1} MB", bytes as f64 / 1048576.)
+                        };
+                        format!("{hint_path} · {size}").into()
+                    } else {
+                        hint_path.clone().into()
+                    }
+                });
+                let detach_hover = self.fg().opacity(0.08);
+                let detach_fg = self.fg();
+                let detach = remove
+                    .h_full()
+                    .w(px(24.))
+                    .p_0()
+                    .rounded_l_none()
+                    .rounded_r(px(7.))
+                    .text_color(self.dim())
+                    .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                    .hover(move |s| s.bg(detach_hover).text_color(detach_fg))
+                    .child(icon("x").size(px(12.)));
+                row()
+                    .id(format!("file-chip-{id}-{i}"))
+                    .flex_none()
+                    .h(px(28.))
+                    .max_w(px(220.))
+                    .rounded(px(7.))
                     .bg(self.over())
                     .text_size(px(12.))
-                    .max_w(px(202.))
-                    .child(
-                        icon(if !self.client.remote && path.is_dir() {
-                            "folder"
-                        } else {
-                            "file"
-                        })
-                        .size(px(14.)),
-                    )
-                    .child(div().min_w_0().truncate().child(name))
-                    .child(icon("x").size(px(12.)))
+                    .font_weight(weight())
+                    .whitespace_nowrap()
+                    .child(open_button)
+                    .child(detach)
             };
             attachments = attachments.child(chip);
         }
@@ -495,8 +573,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let phone = window.viewport_size().width < px(640.);
-        let selection = self.composer_selection();
         let editing = self.queue.editing(thread.id).is_some();
+        let base_selection = self.composer_selection();
+        let fallback = (!editing)
+            .then(|| self.fallback_provider_selection(thread, base_selection))
+            .flatten();
+        if fallback.is_some() {
+            let weak = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.resolve_unsent_provider() {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        let selection = fallback.as_ref().unwrap_or(base_selection);
         let owner = self.queue_owner(thread.id);
         let size = self
             .preference("prompt-size", "14")
@@ -875,11 +967,13 @@ impl Workspace {
                     model_button = model_button.child(self.unavailable_badge(phone));
                 } else if !effort.is_empty() {
                     model_button = if self.preference("effort-display", "Word") == "Bars" {
-                        let selected = match selection.effort.as_str() {
-                            "low" => 1,
+                        let selected = match selection.effort.to_ascii_lowercase().as_str() {
+                            "none" | "off" => 0,
+                            "minimal" | "low" => 1,
                             "medium" => 2,
                             "high" => 3,
-                            _ => 4,
+                            "xhigh" | "max" | "ultra" => 4,
+                            _ => 2,
                         };
                         let mut bars = row().items_end().gap(px(2.));
                         for i in 1..=4 {
@@ -1198,12 +1292,16 @@ impl Workspace {
         }
         let no_files = self.attachments.get(&thread.id).is_none_or(Vec::is_empty)
             && !self.composer_text_state.has_inline_refs;
-        let command = (no_files && self.composer_text_state.starts_slash)
-            .then(|| {
-                let text = self.composer_text_state.slash_text.as_deref().unwrap_or("");
-                ProviderCommand::for_driver(self.driver_for(&self.selection.provider), text, &[])
-            })
-            .flatten();
+        let normalized_slash = (no_files && self.composer_text_state.starts_slash).then(|| {
+            let text = self.composer_text_state.slash_text.as_deref().unwrap_or("");
+            match text.split_once(char::is_whitespace) {
+                Some((cmd, rest)) => format!("{} {rest}", cmd.to_ascii_lowercase()),
+                None => text.to_ascii_lowercase(),
+            }
+        });
+        let command = normalized_slash.as_deref().and_then(|text| {
+            ProviderCommand::for_driver(self.driver_for(&self.selection.provider), text, &[])
+        });
         let can_steer = thread.running
             && no_files
             && command.is_none_or(ProviderCommand::during_turn)
@@ -1255,14 +1353,10 @@ impl Workspace {
         };
         let artwork = (!stop).then(|| self.stage_art(true)).flatten();
         if !enabled {
-            let fill = if self.state.options.light {
-                rgb(0xe7e7e7)
-            } else {
-                rgb(0x2a2a2a)
-            };
             let illustrated = artwork.is_some();
             // T3 uses the same disabled Send tooltip when no provider is
-            // available as it does when the environment is offline.
+            // available as it does when the environment is offline, and shows
+            // no active hover tooltip when disabled due to an empty composer.
             let hint = if submit {
                 tip
             } else {
@@ -1276,14 +1370,15 @@ impl Workspace {
                 .size(send_size)
                 .flex_none()
                 .rounded_full()
-                .when(!illustrated, |s| s.bg(fill))
-                .when(illustrated, |s| s.opacity(0.64))
+                .when(!illustrated, |s| {
+                    s.bg(self.scheme_color("accent", rgb(0x346bf1)))
+                })
+                .opacity(0.64)
                 .children(artwork)
-                .child(send_arrow().text_color(if illustrated {
-                    rgb(0xffffff)
-                } else {
-                    self.dim()
-                }));
+                .child(send_arrow().text_color(rgb(0xffffff)));
+            if submit {
+                return button.into_any_element();
+            }
             return action_hint(button, self.tr(hint)).into_any_element();
         }
         let mut button = self
@@ -1575,6 +1670,11 @@ impl Workspace {
         {
             return false;
         }
+        self.resolve_unsent_provider();
+        let Some(t) = self.current().filter(|t| t.unsent) else {
+            return false;
+        };
+        let nav = &self.area_focus.navigation;
         let mut controls = Vec::with_capacity(9);
         let selection = self.composer_selection();
         let ready = self.has_composer_model(t, selection);
