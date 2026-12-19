@@ -1200,6 +1200,14 @@ impl RenderOnce for ChatText {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if let Some(mut find) = self.find {
             let weak = self.weak.clone();
+            let (mapped, math_inserted) = self.math.mapped_source(find.source.clone().into());
+            find.shift(&math_inserted);
+            let links = links::Links::new(&mapped, self.math.enabled());
+            let link_inserted = links.offsets(Vec::new());
+            find.shift(&link_inserted);
+            let source = links.source.clone();
+            let lists = Rc::new(ListLayout::parse(&source));
+            let starts_h2 = source.trim_start().starts_with("## ");
             // Remember per-block choices on the message, outside both versions
             // of the Markdown view. A query can switch between them every key.
             let mut examples = self.examples;
@@ -1225,25 +1233,103 @@ impl RenderOnce for ChatText {
                     HashMap::new()
                 })
             });
-            let source_len = self.source.trim_end().len();
             quote_offsets(&mut examples, &find.inserted);
             let quote = examples.quote.clone();
-            let inserted: Arc<[usize]> = std::mem::take(&mut find.inserted).into();
-            let examples = wraps.map(|wraps| {
-                examples.chat = Some(ChatSelection {
-                    workspace: weak,
-                    inserted: inserted.clone(),
-                    selected: false,
-                    flash: None,
-                    prose_offset,
-                    source_len,
-                    matches: std::mem::take(&mut find.code).into(),
-                    wraps: Some(wraps),
-                });
-                examples
-            });
             let flash = quote.as_ref().and_then(|s| s.flash.clone());
-            let (view, mut body) = find.render(examples, flash, window, cx);
+            let inserted: Arc<[usize]> = std::mem::take(&mut find.inserted).into();
+            let chat = ChatSelection {
+                workspace: weak.clone(),
+                inserted: inserted.clone(),
+                selected: false,
+                flash: None,
+                prose_offset,
+                source_len: source.trim_end().len(),
+                matches: std::mem::take(&mut find.code).into(),
+                wraps,
+            };
+            examples.chat = Some(chat.clone());
+            let (view, marks) = find.sync_view(&source, window, cx);
+            let theme = Theme::global(cx);
+            let span = view.read(cx).selected_source_range();
+            let prompt = self.background.is_none();
+            let selected_links = links.selected(span.as_ref());
+            let globes = links.plugin(
+                weak.clone(),
+                view.downgrade(),
+                self.background.map(Into::into),
+                span,
+            );
+            let body_color = window.text_style().color;
+            let font = self.font;
+            let heading = self.foreground;
+            let selection_color = if cfg!(target_os = "linux") && theme.is_dark() && prompt {
+                rgba(0x0041c6cc).into()
+            } else {
+                theme.selection
+            };
+            let show_markers = !lists.markers.is_empty() && quote.is_some();
+            let marker_pb = (!lists.nested.is_empty()).then(|| {
+                let gap =
+                    (lists.nested.len() as f32 * 1.5 / lists.prefixes.max(1) as f32).min(0.375);
+                font * gap
+            });
+            let style = cached_text_view_style(
+                theme,
+                body_color,
+                heading,
+                selection_color,
+                font,
+                window.rem_size(),
+                starts_h2,
+                marker_pb,
+            );
+            let decoration = globes.clone();
+            let scroll = find.timeline;
+            let link_owner = weak;
+            let text = TextView::new(&view)
+                .style(style)
+                .selection_format(SelectionFormat::SourceAcrossStyles)
+                .table_actions(table::actions)
+                .markdown_extensions(
+                    self.math.extensions(
+                        kit::component::text::MarkdownExtensions::default()
+                            .plugin(globes.clone())
+                            .plugin(examples),
+                    ),
+                )
+                .markdown_block_parser(|node, context| {
+                    matches!(node, markdown::mdast::Node::ThematicBreak(_)).then(|| {
+                        kit::component::text::MarkdownNode::new("chat-rule", ())
+                            .markdown(context.node_source(node).unwrap_or("---").to_owned())
+                    })
+                })
+                .markdown_block_renderer("chat-rule", move |_, _, _| {
+                    div().h(px(1.)).w_full().bg(body_color.opacity(0.75))
+                })
+                .link(move |link, _| (!selected_links.contains(&link.url)).then(|| link.clone()))
+                .link_tooltip(move |url, window, cx| globes.hint(url, window, cx))
+                .on_link_click(move |url, event, window, cx| {
+                    if matches!(event, ClickEvent::Mouse(click) if click.up.button == MouseButton::Right)
+                    {
+                        return;
+                    }
+                    let _ = link_owner.update(cx, |this, cx| this.open_content_url(url, window, cx));
+                })
+                .on_reveal(move |line, window, _| find::reveal_match(&scroll, line, window))
+                .selectable(true);
+            let mut body = div().relative().top(prose_offset).min_w_0().child(text);
+            if !marks.is_empty() && marks.len() <= 256 {
+                body = body.child(find::find_mark_overlay(
+                    &view,
+                    marks,
+                    find.background,
+                    px(font),
+                    flash,
+                    Some(find::selected_mark_color()),
+                ));
+            }
+            let body = chat.menu(body, &view, None, window, cx);
+            let mut body = decoration.decorate(body);
             if let Some(quote) = quote {
                 // Observe the search view once. Its inserted mark tags move
                 // between queries, while citations refer to the original text.
@@ -1256,7 +1342,35 @@ impl RenderOnce for ChatText {
                 *offsets.read(cx).0.borrow_mut() = inserted.clone();
                 body = quote.word_actions(body, &view, inserted);
             }
-            return body.top(prose_offset).into_any_element();
+            if !show_markers {
+                return body.into_any_element();
+            }
+            let selection = view.clone();
+            let copy = lists.clone();
+            let list_bg = self.background;
+            return body
+                .capture_action(move |_: &kit::base::input::Copy, window, cx| {
+                    let view = selection.read(cx);
+                    if view.focus_handle().is_focused(window)
+                        && let Some(text) = copy.selected_sublist(view)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, cx| {
+                            if let Some(bg) = list_bg {
+                                lists.paint(view.read(cx), body_color, bg, font, window);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .into_any_element();
         }
         let owner = self.examples.owner.clone();
         let mut incoming = Some(self);
