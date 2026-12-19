@@ -303,7 +303,12 @@ pub(super) fn desktop_files(request: &crate::Request) -> Result<R> {
                 files.push(path);
             }
             if directories.len() + files.len() == 10_000 {
-                return Ok(R::Paths { files, directories });
+                let ignored = git_ignored(root, &files, &directories);
+                return Ok(R::ExplorerPaths {
+                    files,
+                    directories,
+                    ignored,
+                });
             }
         }
         // A directory with a single child directory renders as one
@@ -316,7 +321,134 @@ pub(super) fn desktop_files(request: &crate::Request) -> Result<R> {
             queue.push_back(directories[start_dirs].clone());
         }
     }
-    Ok(R::Paths { files, directories })
+    let ignored = git_ignored(root, &files, &directories);
+    Ok(R::ExplorerPaths {
+        files,
+        directories,
+        ignored,
+    })
+}
+
+/// Classify gitignored paths via `git check-ignore -z --stdin` in chunks so
+/// large workspaces never exceed command-line limits. Non-git workspaces and
+/// missing git installations return an empty list without failing the listing.
+pub(crate) fn git_ignored(root: &Path, files: &[PathBuf], directories: &[PathBuf]) -> Vec<PathBuf> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const CHUNK_SIZE: usize = 1000;
+    const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+
+    let all: Vec<&PathBuf> = files.iter().chain(directories).collect();
+    if all.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ignored = Vec::new();
+    let handle = tokio::runtime::Handle::current();
+
+    for chunk in all.chunks(CHUNK_SIZE) {
+        let mut stdin_bytes = Vec::new();
+        let mut lookup: HashMap<String, PathBuf> = HashMap::with_capacity(chunk.len());
+        for &entry in chunk {
+            let rel = entry.strip_prefix(root).unwrap_or(entry.as_path());
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let Some(text) = rel.to_str() else {
+                continue;
+            };
+            let normalized = if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.to_owned()
+            };
+            if normalized.contains('\0') {
+                continue;
+            }
+            stdin_bytes.extend_from_slice(normalized.as_bytes());
+            stdin_bytes.push(0);
+            lookup.insert(normalized, entry.clone());
+        }
+        if stdin_bytes.is_empty() {
+            continue;
+        }
+
+        let mut command = tokio::process::Command::new("git");
+        #[cfg(unix)]
+        command.process_group(0);
+        let Ok(mut child) = command
+            .args(["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env_remove("G3_TOKEN")
+            .env_remove("G3_READ_TOKEN")
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            break;
+        };
+        #[cfg(unix)]
+        let group = child.id();
+
+        let result = handle.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut child_stdin = child.stdin.take();
+                let child_stdout = child.stdout.take();
+                let write_fut = async move {
+                    if let Some(mut stdin) = child_stdin.take() {
+                        let _ = stdin.write_all(&stdin_bytes).await;
+                        let _ = stdin.shutdown().await;
+                    }
+                };
+                let read_fut = async move {
+                    let mut buf = Vec::new();
+                    if let Some(stdout) = child_stdout {
+                        let _ = stdout.take(MAX_OUTPUT).read_to_end(&mut buf).await;
+                    }
+                    buf
+                };
+                let (_, stdout, status) = tokio::join!(write_fut, read_fut, child.wait());
+                (stdout, status)
+            })
+            .await
+        });
+
+        let Ok((stdout, Ok(status))) = result else {
+            #[cfg(unix)]
+            if let Some(id) = group {
+                use nix::{
+                    sys::signal::{Signal, killpg},
+                    unistd::Pid,
+                };
+                let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
+            }
+            break;
+        };
+
+        match status.code() {
+            Some(0) => {
+                for raw in stdout.split(|&b| b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if let Ok(path_str) = std::str::from_utf8(raw)
+                        && let Some(original) = lookup.remove(path_str)
+                    {
+                        ignored.push(original);
+                    }
+                }
+            }
+            Some(1) => {}
+            _ => break,
+        }
+    }
+
+    ignored
 }
 
 fn revision(path: &Path, text: &str) -> String {

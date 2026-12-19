@@ -73,7 +73,7 @@ impl<'a> ProviderCommand<'a> {
         if cmd.eq_ignore_ascii_case("/compact") && arg.is_empty() {
             return Some(Self::Compact);
         }
-        (cmd == "/goal").then(|| match arg.to_ascii_lowercase().as_str() {
+        cmd.eq_ignore_ascii_case("/goal").then(|| match arg.to_ascii_lowercase().as_str() {
             "" | "edit" => Self::Show,
             "clear" => Self::Clear,
             "pause" => Self::Pause,

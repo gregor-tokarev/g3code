@@ -615,7 +615,31 @@ impl Server {
                 return repositories::track(&inner, project, &path, add);
             }
             if let Request::ProjectFile(id, project, action) = req {
-                return repositories::project_file(&inner, id, project, action, expected.as_deref());
+                let event =
+                    repositories::project_file(&inner, id, project, action, expected.as_deref())?;
+                if let Event::Workspace(id, WorkspaceResult::Paths { files, directories }) = event {
+                    let root = inner
+                        .lock()
+                        .unwrap()
+                        .state
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project)
+                        .map(|p| p.path.clone());
+                    let ignored = root
+                        .as_deref()
+                        .map(|root| workspace::git_ignored(root, &files, &directories))
+                        .unwrap_or_default();
+                    return Ok(Event::Workspace(
+                        id,
+                        WorkspaceResult::ExplorerPaths {
+                            files,
+                            directories,
+                            ignored,
+                        },
+                    ));
+                }
+                return Ok(event);
             }
             if let Request::DesktopTree(id, ..) | Request::DesktopRead(id, ..) = &req {
                 let check = || -> Result<()> {
@@ -810,6 +834,17 @@ impl Server {
                 let value = match (&mut progress,action){
                     (Some(progress),WorkspaceAction::Worktree(request))=>workspace::create_worktree(&cwd,&root,request,Some(progress)),
                     (_,action)=>workspace::execute(&cwd,&root,action),
+                };
+                let value = match value {
+                    Ok(WorkspaceResult::Paths { files, directories }) => {
+                        let ignored = workspace::git_ignored(&cwd, &files, &directories);
+                        Ok(WorkspaceResult::ExplorerPaths {
+                            files,
+                            directories,
+                            ignored,
+                        })
+                    }
+                    other => other,
                 };
                 if let (Some(job), Some(branch), Ok(WorkspaceResult::Worktree(path))) =
                     (progress.as_mut(), new_branch.as_mut(), &value)
@@ -1097,6 +1132,7 @@ impl Engine {
                 key.strip_suffix(&suffix).is_none_or(|field| {
                     !field.starts_with("project.")
                         && !field.starts_with("cleanup-")
+                        && !field.starts_with("source.")
                         && !matches!(
                             field,
                             "project-scripts"
@@ -1958,11 +1994,12 @@ impl Engine {
                 if value("auto-settle") != Some("true") || t.limit_resume.is_some() {
                     return false;
                 }
+                const SETTLE_DAYS: i64 = 7;
                 let days = value("settle-days")
                     .and_then(|n| n.parse::<i64>().ok())
-                    .unwrap_or(14)
-                    .clamp(1, 365);
-                let keep_pr = value("keep-pr") != Some("false");
+                    .unwrap_or(SETTLE_DAYS)
+                    .clamp(1, 90);
+                let keep_pr = value("keep-pr") == Some("true");
                 let cutoff = time - 86400 * days;
                 t.section == Section::Active
                     && !t.running

@@ -75,6 +75,7 @@ pub(super) struct PanelState {
     devices: device::Devices,
     capture: Option<frame::Capture>,
     files: files::FileState,
+    reveal_decorations: HashMap<Id, kit::component::input::LineDecorationCollection>,
     markdown_preference: Option<bool>,
     render_table: bool,
     render_html: bool,
@@ -769,6 +770,26 @@ impl Workspace {
                 self.panel_state.files.ignored.clear();
                 self.panel_state.files.refresh();
             }
+            R::ExplorerPaths {
+                files,
+                directories,
+                ignored,
+            } => {
+                if let Some(thread) = self.current() {
+                    self.panel_state.set_owner((id, thread.cwd.clone()));
+                }
+                let expected_root = self.panel_state.files.project_root.as_deref();
+                let matches_root = files.iter().chain(&directories).all(|path| {
+                    expected_root.map_or_else(|| !path.is_absolute(), |root| path.starts_with(root))
+                });
+                if !matches_root {
+                    return;
+                }
+                self.files = files;
+                self.panel_state.files.directories = directories;
+                self.panel_state.files.ignored = ignored.into_iter().collect();
+                self.panel_state.files.refresh();
+            }
             // The composer consumes matching lookups by serial. A late
             // response after a checkout change must not replace its catalog.
             R::RecentFiles(_) | R::MentionPaths(_) | R::Skills(_) | R::SkillCatalog(_) => {}
@@ -854,26 +875,10 @@ impl Workspace {
                 if let Some(doc) = self.docs.get(&id)
                     && doc.path == path
                     && self.jump.as_ref() == Some(&path)
-                    && (doc.dirty(cx) || doc.reviewing(cx))
+                    && (doc.dirty(cx) || doc.reviewing(cx) || doc.hash == hash)
                 {
-                    self.jump = None;
-                    self.panel_state.files.preview = false;
-                    self.panel = Some(Panel::Document);
-                    let current_text = doc.editor.read(cx).value();
-                    let row = self
-                        .jump_line
-                        .saturating_sub(1)
-                        .min(current_text.matches('\n').count());
-                    self.panel_state.files.revealed_row = Some(row);
-                    let offset: usize = current_text
-                        .split_inclusive('\n')
-                        .take(row)
-                        .map(str::len)
-                        .sum();
-                    doc.editor.update(cx, |s, cx| {
-                        s.set_selected_range(offset..offset, cx);
-                        s.focus(window, cx);
-                    });
+                    let line = self.jump_line;
+                    self.jump_in_open_document(id, &path, line, window, cx);
                     return;
                 }
                 if self.docs.get(&id).is_some_and(|d| d.reviewing(cx)) {
@@ -1019,13 +1024,16 @@ impl Workspace {
                 let syntax = editor.update(cx, |state, cx| {
                     state.create_decorations_collection(initial_marks, cx)
                 });
-                let mut reveal = if self.jump.take().as_ref() == Some(&path) {
+                if let Some(old) = self.panel_state.reveal_decorations.remove(&id) {
+                    old.dispose(cx);
+                }
+                if self.jump.take().as_ref() == Some(&path) {
                     let row = self
                         .jump_line
                         .saturating_sub(1)
                         .min(text.matches('\n').count());
                     self.panel_state.files.revealed_row = Some(row);
-                    Some(editor.update(cx, |s, cx| {
+                    let reveal = editor.update(cx, |s, cx| {
                         let offset = text.split_inclusive('\n').take(row).map(str::len).sum();
                         s.set_selected_range(offset..offset, cx);
                         s.focus(window, cx);
@@ -1033,15 +1041,14 @@ impl Workspace {
                             std::rc::Rc::new(files::RevealedLine(row)),
                             cx,
                         )
-                    }))
-                } else {
-                    None
-                };
+                    });
+                    self.panel_state.reveal_decorations.insert(id, reveal);
+                }
                 cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change)
                         && let Some(doc) = this.docs.get(&id).filter(|d| d.editor == editor)
                     {
-                        if let Some(reveal) = reveal.take() {
+                        if let Some(reveal) = this.panel_state.reveal_decorations.remove(&id) {
                             reveal.dispose(cx);
                         }
                         doc.refresh_syntax(cx);
@@ -1134,6 +1141,53 @@ impl Workspace {
             R::Scripts(scripts) => self.load_project_actions(scripts),
         }
     }
+    pub(super) fn jump_in_open_document(
+        &mut self,
+        id: Id,
+        path: &std::path::Path,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self
+            .docs
+            .get(&id)
+            .filter(|doc| doc.path == path)
+            .map(|doc| doc.editor.clone())
+        else {
+            return false;
+        };
+        self.jump = None;
+        if let Some(old) = self.panel_state.reveal_decorations.remove(&id) {
+            old.dispose(cx);
+        }
+        self.finish_crumb(path);
+        self.panel_state.remove_root_explorer();
+        self.panel_state.reveal_file(path, true, false);
+        self.panel_state.files.show_search = false;
+        self.panel = Some(Panel::Document);
+        let current_text = editor.read(cx).value();
+        let row = line
+            .saturating_sub(1)
+            .min(current_text.matches('\n').count());
+        self.panel_state.files.revealed_row = Some(row);
+        let offset: usize = current_text
+            .split_inclusive('\n')
+            .take(row)
+            .map(str::len)
+            .sum();
+        let reveal = editor.update(cx, |s, cx| {
+            s.set_selected_range(offset..offset, cx);
+            s.focus(window, cx);
+            s.create_line_decorations_collection(std::rc::Rc::new(files::RevealedLine(row)), cx)
+        });
+        self.panel_state.reveal_decorations.insert(id, reveal);
+        if self.selected == Some(id) {
+            self.remember_panels();
+        }
+        true
+    }
+
     fn display_patch(&mut self, diff: String, base: Option<String>, cx: &mut Context<Self>) {
         self.panel_state.navigation.loaded(Panel::Diff);
         self.panel_state.diff.resolved_base = base;

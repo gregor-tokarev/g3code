@@ -1551,6 +1551,12 @@ pub enum WorkspaceResult {
         files: Vec<PathBuf>,
         directories: Vec<PathBuf>,
     },
+    ExplorerPaths {
+        files: Vec<PathBuf>,
+        directories: Vec<PathBuf>,
+        #[serde(default)]
+        ignored: Vec<PathBuf>,
+    },
     CommitList(Vec<(String, String, String)>),
     ComparisonRefs {
         head: String,
