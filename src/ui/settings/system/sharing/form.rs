@@ -1,6 +1,14 @@
 use super::*;
 use Scope::*;
 
+struct ActiveLink {
+    label: String,
+    url: String,
+    scopes: Vec<Scope>,
+    expires: std::time::Instant,
+    network: bool,
+}
+
 #[derive(Default)]
 pub(in crate::ui::settings) struct PairingForm {
     cancelled: Option<(String, Vec<Scope>)>,
@@ -10,6 +18,20 @@ pub(in crate::ui::settings) struct PairingForm {
     cursor: Option<Control>,
     focus: Option<FocusHandle>,
     reveal: std::rc::Rc<std::cell::Cell<bool>>,
+    active_link: Option<ActiveLink>,
+    mcp_copied: Option<String>,
+}
+
+impl PairingForm {
+    pub(in crate::ui::settings) fn clear_draft(&mut self) {
+        self.cancelled = None;
+        self.label = None;
+        self.selected.clear();
+        self.scroll = ScrollHandle::new();
+        self.cursor = None;
+        self.focus = None;
+        self.reveal = Default::default();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +132,8 @@ const PERMISSIONS: [(Option<Scope>, &str, &str); 17] = [
 
 impl Workspace {
     pub(super) fn open_pairing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let active_link = self.preferences.pairing.active_link.take();
+        let mcp_copied = self.preferences.pairing.mcp_copied.take();
         let (label, selected) = self
             .preferences
             .pairing
@@ -126,6 +150,8 @@ impl Workspace {
             label: Some(input),
             selected,
             focus: Some(cx.focus_handle()),
+            active_link,
+            mcp_copied,
             ..Default::default()
         };
         self.preferences.dialog = Some(Dialog::Pairing);
@@ -139,7 +165,7 @@ impl Workspace {
         let pairing = self.preferences.dialog == Some(Dialog::Pairing);
         self.preferences.dialog = None;
         if pairing {
-            self.preferences.pairing = Default::default();
+            self.preferences.pairing.clear_draft();
         }
         let trigger = if pairing { "create-link" } else { "mcp-config" };
         let trigger = self.preferences.discovery.control(&trigger.into(), cx);
@@ -163,8 +189,10 @@ impl Workspace {
 
     fn copy_mcp_config(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(access) = &self.client.sharing {
-            cx.write_to_clipboard(ClipboardItem::new_string(access.mcp_config()));
-            self.preferences.expanded.insert("mcp-copied");
+            let config = access.mcp_config();
+            cx.write_to_clipboard(ClipboardItem::new_string(config.clone()));
+            self.preferences.expanded.remove("mcp-copied");
+            self.preferences.pairing.mcp_copied = Some(config);
             self.close_access(w, cx);
         }
     }
@@ -224,9 +252,30 @@ impl Workspace {
                 .font_weight(weight())
                 .child(text)
         };
-        if self.client.sharing.is_none() {
+        let Some(access) = &self.client.sharing else {
             return panel.child(label("G3 Connect is not available in this build."));
-        }
+        };
+        let preview = self
+            .preferences
+            .pairing
+            .mcp_copied
+            .as_deref()
+            .filter(|_| access.can_revoke())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|val| serde_json::to_string_pretty(&val).ok())
+            .unwrap_or_else(|| {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "g3code": {
+                            "url": format!("{}mcp", access.url()),
+                            "headers": {
+                                "Authorization": "Bearer <generated on copy>"
+                            }
+                        }
+                    }
+                }))
+                .unwrap_or_default()
+            });
         let copy = self.preferences.discovery.control(&"mcp-copy".into(), cx);
         panel.child(
             col().flex_none().items_start().gap(px(12.))
@@ -235,6 +284,21 @@ impl Workspace {
                     .whitespace_normal().gap(px(4.)).text_color(self.dim())
                     .child("Copy a read-only configuration for an app running on this machine. Cloud access through G3 Connect is unavailable.")
                     .child("Revoke others invalidates the credential for every app using this configuration."))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.edge())
+                        .bg(self.surface())
+                        .font_family(self.code_font().to_owned())
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(self.dim())
+                        .overflow_hidden()
+                        .child(preview),
+                )
                 .child(self.settings_control("confirm-access", cx, Self::copy_mcp_config)
                     .track_focus(&copy)
                     .when(copy.is_focused(window) && (window.last_input_was_keyboard() || self.preferences.nav_focus.as_ref() == Some(&copy)), |s| self.accent_button_focus(s))
@@ -276,14 +340,46 @@ impl Workspace {
             }
             Control::Create => {
                 if let Some(access) = &self.client.sharing {
-                    let label = form
+                    let label: String = form
                         .label
                         .as_ref()
                         .map(|input| input.read(cx).value().trim().chars().take(80).collect())
                         .unwrap_or_default();
-                    let value = access.create_link(label, selected.clone());
-                    cx.write_to_clipboard(ClipboardItem::new_string(value));
-                    self.preferences.expanded.insert("invitation-copied");
+                    let scopes = selected.clone();
+                    let value = access.create_link(label.clone(), scopes.clone());
+                    let network = access.network_url().is_some();
+                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                    self.preferences.expanded.remove("invitation-copied");
+                    self.preferences.pairing.active_link = Some(ActiveLink {
+                        label,
+                        url: value,
+                        scopes,
+                        expires: std::time::Instant::now() + std::time::Duration::from_secs(300),
+                        network,
+                    });
+                    cx.spawn(async move |weak, cx| {
+                        for _ in 0..10 {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(30))
+                                .await;
+                            let keep = weak
+                                .update(cx, |this, cx| {
+                                    let active = this
+                                        .preferences
+                                        .pairing
+                                        .active_link
+                                        .as_ref()
+                                        .is_some_and(|l| l.expires > std::time::Instant::now());
+                                    cx.notify();
+                                    active
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                 }
                 return self.close_access(w, cx);
             }
@@ -407,15 +503,14 @@ impl Workspace {
             .items_start()
             .child(toggle);
         if open && self.disconnected {
-            return group.child(
+            group = group.child(
                 small()
                     .line_height(px(16.))
                     .py(px(12.))
                     .text_color(self.dim())
                     .child("Connect to this environment to view this session’s permissions."),
             );
-        }
-        if open {
+        } else if open {
             let mut list = col()
                 .w_full()
                 .gap(px(8.))
@@ -468,6 +563,270 @@ impl Workspace {
                 list = list.child(line);
             }
             group = group.child(list);
+        }
+        if let Some(access) = &self.client.sharing {
+            let phone = self.preferences.phone;
+            let button_h = px(if phone { 28. } else { 24. });
+            let button_text = px(if phone { 14. } else { 12. });
+            if let Some(link) = self.preferences.pairing.active_link.as_ref().filter(|l| {
+                access.has_invitation()
+                    && access.network_url().is_some() == l.network
+                    && l.expires > std::time::Instant::now()
+            }) {
+                let remaining = link
+                    .expires
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs();
+                let expiry = if remaining >= 60 {
+                    format!("Expires in {}m", remaining.div_ceil(60))
+                } else {
+                    format!("Expires in {}s", remaining.max(1))
+                };
+                let title_text = if link.label.is_empty() {
+                    "Active pairing link".to_owned()
+                } else {
+                    link.label.clone()
+                };
+                let scope_count = link.scopes.len();
+                let scope_text = format!(
+                    "{scope_count} scope{}",
+                    if scope_count == 1 { "" } else { "s" }
+                );
+                let url = link.url.clone();
+                let code = url.split_once("#token=").map(|(_, token)| token.to_owned());
+                let code_font = self.code_font().to_owned();
+                let copy_url = url.clone();
+                let mut actions = row().w_full().flex_wrap().gap(px(8.)).child(
+                    self.settings_control("copy-active-link", cx, move |this, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        this.toast = Some("Pairing link copied".into());
+                    })
+                    .h(button_h)
+                    .px(px(8.))
+                    .text_size(button_text)
+                    .bg(self.settings_accent())
+                    .text_color(rgb(0xffffff))
+                    .hover(|s| s.opacity(0.88))
+                    .child(icon("copy").size(px(12.)).text_color(rgb(0xffffff)))
+                    .child("Copy link"),
+                );
+                if let Some(code_value) = code.clone() {
+                    actions = actions.child(
+                        self.settings_button("copy-active-code", cx, move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(code_value.clone()));
+                            this.toast = Some("Pairing code copied".into());
+                        })
+                        .h(button_h)
+                        .px(px(8.))
+                        .text_size(button_text)
+                        .child("Copy code"),
+                    );
+                }
+                actions = actions
+                    .child(spacer())
+                    .child(
+                        self.settings_button("dismiss-active-link", cx, |this, _, _| {
+                            this.preferences.pairing.active_link = None;
+                        })
+                        .h(button_h)
+                        .px(px(8.))
+                        .text_size(button_text)
+                        .child("Dismiss"),
+                    )
+                    .child(
+                        self.settings_button("revoke-active-link", cx, |this, _, _| {
+                            if let Some(access) = &this.client.sharing {
+                                access.revoke();
+                            }
+                            this.preferences.pairing.active_link = None;
+                            this.preferences.pairing.mcp_copied = None;
+                            this.preferences.expanded.remove("invitation-copied");
+                            this.preferences.expanded.remove("mcp-copied");
+                        })
+                        .aria_label("Revoke pairing link")
+                        .h(button_h)
+                        .px(px(8.))
+                        .text_size(button_text)
+                        .text_color(rgb(0xf85454))
+                        .child("Revoke"),
+                    );
+                let mut code_box = col()
+                    .w_full()
+                    .gap(px(4.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(self.settings_line())
+                    .bg(self.bg())
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(small().flex_none().text_color(self.dim()).child("Link"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(code_font.clone())
+                                    .text_size(px(12.))
+                                    .child(url),
+                            ),
+                    );
+                if let Some(code_text) = code {
+                    code_box = code_box.child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(small().flex_none().text_color(self.dim()).child("Code"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(code_font)
+                                    .text_size(px(12.))
+                                    .text_color(self.dim())
+                                    .child(code_text),
+                            ),
+                    );
+                }
+                group = group.child(
+                    col()
+                        .id("active-pairing-link-card")
+                        .w_full()
+                        .mb(px(12.))
+                        .p(px(12.))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.edge())
+                        .bg(self.surface())
+                        .child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    icon("link")
+                                        .size(px(14.))
+                                        .text_color(self.settings_accent()),
+                                )
+                                .child(div().font_weight(weight()).child(title_text))
+                                .when(!link.label.is_empty(), |s| {
+                                    s.child(
+                                        small()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(self.over())
+                                            .text_color(self.dim())
+                                            .child("Pairing link"),
+                                    )
+                                })
+                                .child(small().text_color(self.dim()).child(scope_text))
+                                .child(spacer())
+                                .child(
+                                    row()
+                                        .gap(px(4.))
+                                        .text_size(px(12.))
+                                        .text_color(self.dim())
+                                        .child(icon("clock").size(px(12.)))
+                                        .child(expiry),
+                                ),
+                        )
+                        .child(
+                            small()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_color(self.dim())
+                                .child(if link.network {
+                                    "Valid once. Paste this link in Add environment on a device on your private network."
+                                } else {
+                                    "Valid once. Paste this link in Add environment on this machine or through a private tunnel."
+                                }),
+                        )
+                        .child(code_box)
+                        .child(actions),
+                );
+            }
+            if let Some(config) = self
+                .preferences
+                .pairing
+                .mcp_copied
+                .as_ref()
+                .filter(|_| access.can_revoke())
+            {
+                let copy_config = config.clone();
+                group = group.child(
+                    row()
+                        .id("mcp-copied-row")
+                        .w_full()
+                        .flex_wrap()
+                        .mb(px(12.))
+                        .p(px(12.))
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(self.edge())
+                        .bg(self.surface())
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .font_weight(weight())
+                                        .child(icon("plug").size(px(14.)).text_color(self.dim()))
+                                        .child("Configuration copied"),
+                                )
+                                .child(
+                                    small()
+                                        .whitespace_normal()
+                                        .text_color(self.dim())
+                                        .child(
+                                            "Paste the read-only configuration into your MCP client.",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .ml_auto()
+                                .gap(px(8.))
+                                .child(
+                                    self.settings_button(
+                                        "copy-mcp-again",
+                                        cx,
+                                        move |this, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_config.clone(),
+                                            ));
+                                            this.toast = Some("MCP configuration copied".into());
+                                        },
+                                    )
+                                    .h(button_h)
+                                    .px(px(8.))
+                                    .text_size(button_text)
+                                    .child("Copy again"),
+                                )
+                                .child(
+                                    self.settings_button("dismiss-mcp-copied", cx, |this, _, _| {
+                                        this.preferences.pairing.mcp_copied = None;
+                                    })
+                                    .aria_label("Dismiss configuration copied notice")
+                                    .h(button_h)
+                                    .px(px(8.))
+                                    .text_size(button_text)
+                                    .child("Dismiss"),
+                                ),
+                        ),
+                );
+            }
         }
         group
     }

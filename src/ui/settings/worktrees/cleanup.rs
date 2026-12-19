@@ -314,7 +314,7 @@ impl Workspace {
             let keep = self.cleanup_value(KEEP, "Uncommitted changes");
             let detail = match keep {
                 "Any local files" => "Includes ignored files.",
-                "Edited tracked files" => "Keeps tracked edits. Git may also keep untracked files.",
+                "Edited tracked files" => "Deletes untracked and ignored files, including .env.",
                 _ => "Keeps edits and untracked files. Deletes ignored files, including .env.",
             };
             rows.push(self.settings_row(

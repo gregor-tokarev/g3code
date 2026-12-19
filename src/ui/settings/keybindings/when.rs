@@ -120,9 +120,15 @@ impl Workspace {
                     && editor.input == *input
                 {
                     editor.picker = None;
-                    if let Ok(tree) = Condition::parse(&input.read(cx).value()) {
-                        ed.expressions
-                            .insert(id, tree.map(|v| v.to_string()).unwrap_or_default());
+                    match Condition::parse(&input.read(cx).value()) {
+                        Ok(tree) => {
+                            ed.invalid_when.remove(&id);
+                            ed.expressions
+                                .insert(id, tree.map(|v| v.to_string()).unwrap_or_default());
+                        }
+                        Err(()) => {
+                            ed.invalid_when.insert(id);
+                        }
                     }
                     cx.notify();
                 }
@@ -191,6 +197,7 @@ impl Workspace {
         if Condition::parse(&value).is_err() {
             return;
         }
+        ed.invalid_when.remove(&editor.id);
         ed.expressions.insert(editor.id, value.clone());
         editor
             .input
@@ -367,7 +374,15 @@ impl Workspace {
             .when(!group && part == "empty", |s| {
                 s.bg(self.settings_accent()).text_color(rgb(0xffffff))
             })
-            .child(icon("plus").size(px(14.)).text_color(self.dim()))
+            .child(
+                icon("plus")
+                    .size(px(14.))
+                    .text_color(if !group && part == "empty" {
+                        rgb(0xffffff)
+                    } else {
+                        self.dim()
+                    }),
+            )
             .child(if group { "Group" } else { "Condition" })
         }))
     }
@@ -450,11 +465,21 @@ impl Workspace {
                             .flex_1(),
                     )
                     .when(unknown, |s| {
-                        s.child(
-                            icon("triangle-alert")
-                                .size(px(14.))
-                                .text_color(rgb(0xe9b048)),
-                        )
+                        let tip = "G3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.";
+                        s.child(self.with_hint(
+                            row()
+                                .id("when-unknown-input")
+                                .aria_label("Unknown condition")
+                                .child(
+                                    icon("triangle-alert")
+                                        .size(px(14.))
+                                        .text_color(rgb(0xe9b048)),
+                                ),
+                            "when-unknown-input",
+                            tip.into(),
+                            true,
+                            cx,
+                        ))
                     }),
             );
         if invalid {
@@ -696,7 +721,22 @@ impl Workspace {
             .when(entries.len() > 2, |s| s.flex_1())
             .child(div().flex_1().min_w_0().truncate().child(value.to_owned()))
             .when(!entries.contains(&value), |s| {
-                s.child(icon("triangle-alert").size(px(14.)).text_color(self.dim()))
+                let tip = "G3 Code does not recognize this condition yet. It can still be saved, but it may not match unless the runtime provides it.";
+                let hint_id = format!("when-unknown-choice-{path:?}");
+                s.child(self.with_hint(
+                    row()
+                        .id(hint_id.clone())
+                        .aria_label(format!("Unknown condition: {value}"))
+                        .child(
+                            icon("triangle-alert")
+                                .size(px(14.))
+                                .text_color(rgb(0xe9b048)),
+                        ),
+                    hint_id,
+                    tip.into(),
+                    true,
+                    cx,
+                ))
             })
             .child(icon("chevron-down").size(px(12.)).text_color(self.dim()));
         if let Some(choice) = editor.picker.as_ref().filter(|picker| picker.path == path) {

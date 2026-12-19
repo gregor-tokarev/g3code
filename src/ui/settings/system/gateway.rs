@@ -295,7 +295,7 @@ impl Workspace {
             );
         }
         if found.is_empty() {
-            found.push(self.settings_row("No MCP servers found","None of Claude, Codex, Grok Build, Kiro, Antigravity or fx names one in its config.",div()).gap_0());
+            found.push(self.settings_row("No MCP servers found","None of Claude, Codex, Cursor, Kiro, Antigravity or fx names one in its config.",div()).gap_0());
         }
         vec![self.scope_row(true,cx),col().flex_none().gap(px(10.)).child(header).child(self.group(rows)),
             col().flex_none().gap(px(8.)).child(self.settings_heading("Found in your agents"))

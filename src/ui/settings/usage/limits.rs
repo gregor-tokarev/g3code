@@ -81,6 +81,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> (Div, bool) {
         let u = &self.preferences.usage;
+        let show_used = self.pref_on("usage-limits-show-used", false);
         let time = u.limits_now;
         let stacked = window.viewport_size().width < px(768.);
         let inner = (width - if u.phone { 40. } else { 50. }).min(976.) - 34.;
@@ -93,11 +94,7 @@ impl Workspace {
         let mut any = false;
         for group in pool::collect(&self.state.quota_sources, time) {
             let name = provider(group.driver);
-            if u.hidden.contains(if group.driver == QuotaProvider::Grok {
-                USAGE_PROVIDERS[2]
-            } else {
-                name
-            }) {
+            if u.hidden.contains(name) {
                 continue;
             }
             any = true;
@@ -126,7 +123,7 @@ impl Workspace {
                     .flex_none()
                     .when(!stacked, |s| s.w(px(176.)))
                     .child(div().font_weight(weight()).child(pool.label.to_owned()))
-                    .child(self.pool_headline(pool, group.driver, cx));
+                    .child(self.pool_headline(pool, group.driver, show_used, cx));
                 if pool.columns.len() > 1
                     && let Some((at, part)) = pool.next
                 {
@@ -153,10 +150,15 @@ impl Workspace {
                     };
                     let number = slot + 1;
                     let shared = pool.columns.len() > 1;
-                    let bar = self.limit_bar(member, number, color, compact, shared);
+                    let bar = self.limit_bar(member, number, color, compact, shared, show_used);
                     bars =
                         bars.child(self.limit_trigger(bar, member, pool.label, false, window, cx));
                     if compact {
+                        let pct = if show_used {
+                            100 - member.left
+                        } else {
+                            member.left
+                        };
                         let label = row()
                             .h(px(28.))
                             .w_full()
@@ -180,7 +182,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{}%", member.left)),
+                                    .child(format!("{pct}%")),
                             )
                             .child(spacer())
                             .children(self.limit_countdown(member, true));
@@ -245,10 +247,15 @@ impl Workspace {
                 } else {
                     line = line.child(reading.account.clone());
                 }
+                let used = reading.used.clamp(0., 100.);
                 group = group.child(
                     line.child(reading.label.clone())
                         .child(spacer())
-                        .child(format!("{}% left", (100. - reading.used).round()))
+                        .child(if show_used {
+                            format!("{}% used", used.round())
+                        } else {
+                            format!("{}% left", (100. - used).round())
+                        })
                         .when_some(pool::reset_time(reading), |s, t| {
                             s.child(small().text_color(self.dim()).child(if t > time {
                                 format!("resets in {}", duration(t - time))
@@ -263,7 +270,18 @@ impl Workspace {
         (list, any)
     }
 
-    fn pool_headline(&self, pool: &Pool, driver: QuotaProvider, cx: &Context<Self>) -> Div {
+    fn pool_headline(
+        &self,
+        pool: &Pool,
+        driver: QuotaProvider,
+        show_used: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let pct = if show_used {
+            100 - pool.left
+        } else {
+            pool.left
+        };
         row()
             .gap(px(8.))
             .h(px(36.))
@@ -272,14 +290,14 @@ impl Workspace {
                     .text_size(px(30.))
                     .line_height(px(36.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{}%", pool.left)),
+                    .child(format!("{pct}%")),
             )
             .child(
                 row()
                     .pt(px(12.))
                     .gap(px(8.))
                     .text_color(self.dim())
-                    .child("left")
+                    .child(if show_used { "used" } else { "left" })
                     .when_some(pool.pace, |s, pace| {
                         let id = format!("limit-pace-{driver:?}-{}", pool.label);
                         let hint = match pace {
@@ -337,6 +355,7 @@ impl Workspace {
         color: Rgba,
         compact: bool,
         shared: bool,
+        show_used: bool,
     ) -> Div {
         let muted = self.scheme_color(
             "muted",
@@ -346,7 +365,13 @@ impl Workspace {
                 0x181818
             }),
         );
-        let hatch = m.refill.min(f64::from(100 - m.left));
+        let pct = if show_used { 100 - m.left } else { m.left };
+        let hatch = if show_used {
+            0.
+        } else {
+            m.refill.min(f64::from(100 - m.left))
+        };
+        let even = m.even.map(|p| if show_used { 100 - p } else { p });
         let bar = row()
             .relative()
             .flex_1()
@@ -366,13 +391,13 @@ impl Workspace {
                             .left_0()
                             .h_full()
                             .rounded(px(6.))
-                            .w(relative(f32::from(m.left) / 100.))
+                            .w(relative(f32::from(pct) / 100.))
                             .bg(color.opacity(0.35)),
                     )
                     .when(hatch > 0. && m.reset.is_some(), |s| {
                         s.child(stripes(color, hatch))
                     })
-                    .when_some(m.even, |s, p| {
+                    .when_some(even, |s, p| {
                         s.child(
                             div().absolute().inset_0().child(
                                 div().relative().h_full().child(
@@ -422,7 +447,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{}%", m.left)),
+                            .child(format!("{pct}%")),
                     )
                 })
                 .child(spacer())

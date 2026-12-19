@@ -1842,6 +1842,7 @@ impl Workspace {
         self.preferences.inputs.remove("settle-days");
         self.preferences.inputs.remove("worktree-prefix");
         self.preferences.branch_instructions = None;
+        self.preferences.writing_areas.clear();
         self.preferences.cleanup = Default::default();
         self.preferences.default_source = None;
         self.preferences.title_instructions = None;
@@ -1997,6 +1998,12 @@ impl Workspace {
             | "branch-naming"
             | "branch-name-instructions"
             | "worktree-prefix"
+            | "source.style"
+            | "source.instructions"
+            | "source.templates"
+            | "source.guide-instructions"
+            | "source.merge-method"
+            | "source.remove-credits"
                 if self.preferences.scope.is_some() =>
             {
                 saved_key = self.thread_setting_key(key);

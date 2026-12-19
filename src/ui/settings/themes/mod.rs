@@ -191,11 +191,7 @@ impl Workspace {
         let id = self.theme_for_mode(light).strip_prefix("user:")?;
         let saved = self.saved_themes();
         let theme = saved.iter().find(|t| t.id == id)?;
-        theme
-            .colors(theme.single().unwrap_or(light))?
-            .get(role)
-            .copied()
-            .map(rgb)
+        theme.colors(light)?.get(role).copied().map(rgb)
     }
 
     fn write_theme_library(&mut self, items: &[Saved]) {
@@ -565,7 +561,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        if self.preferences.themes.draft.is_none() {
+        let notice = self
+            .preferences
+            .themes
+            .notice
+            .as_ref()
+            .is_some_and(|(_, _, start)| start.elapsed().as_secs() < 5);
+        if self.preferences.themes.draft.is_none() && !notice {
             return vec![];
         }
         let mut layers: Vec<_> = self.theme_marker("screen").into_iter().collect();
@@ -579,6 +581,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hint = None;
         self.preferences.themes.trigger = w.focused(cx);
         self.preferences.themes.notice = None;
         self.preferences.themes.removing.clear();

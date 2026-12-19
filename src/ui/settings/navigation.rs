@@ -818,6 +818,26 @@ impl Workspace {
             cx.notify();
             return true;
         }
+        if self.welcome
+            && self.settings.is_none()
+            && self.preferences.dialog.is_none()
+            && self.preferences.codex_login.is_none()
+            && self.preferences.discovery.importing.is_none()
+            && self.preferences.discovery.from_settings
+            && !primary
+            && !stroke.modifiers.alt
+            && key == "escape"
+        {
+            if self.preferences.install.is_some() || !self.preferences.discovery.installs.is_empty()
+            {
+                self.preferences.install = None;
+                self.preferences.discovery.installs.clear();
+            } else {
+                self.cancel_welcome_to_settings(window, cx);
+            }
+            cx.notify();
+            return true;
+        }
         if self.preferences.dialog == Some(Dialog::Provider) && !primary {
             if key == "tab" {
                 self.preferences.picker = None;
@@ -1268,6 +1288,25 @@ impl Workspace {
                 && !self.preferences.models.menu_open()
                 && !self.preferences.fonts.size_menu_open()
                 && self.preferences.task_menu.is_none();
+            if (!text_input || primary || mods.alt)
+                && self.recording.is_none()
+                && !self.theme_editor_open()
+                && !self.preferences.themes.modal()
+                && !self.preferences.keys.open()
+                && self.preferences.thread_traits.is_none()
+                && self.preferences.default_source.is_none()
+                && !self.preferences.models.menu_open()
+                && !self.preferences.fonts.size_menu_open()
+                && self.preferences.task_menu.is_none()
+                && self.bound_command(&shortcuts::chord(stroke), window, cx) == Some("usage.open")
+            {
+                self.flush_scoped_inputs(window, cx);
+                self.preferences.compact_search = false;
+                self.clear_search(window, cx);
+                self.act(Act::Settings("Usage"), window, cx);
+                cx.notify();
+                return true;
+            }
             // Result navigation keeps focus on Search even when it scrolls off
             // screen. Reveal the caret before the input handles its own keys.
             if focused && matches!(key, "left" | "right" | "home" | "end") {
@@ -2153,6 +2192,18 @@ impl Workspace {
                 self.apply_setting("worktree-prefix", trimmed, win, cx);
             }
         }
+        for (key, field) in std::mem::take(&mut self.preferences.writing_areas) {
+            let value = field.read(cx).value();
+            let trimmed = value.trim();
+            if self.thread_preference(key, "") != trimmed {
+                if self.preferences.scope.is_none() && trimmed.is_empty() {
+                    self.state.options.preferences.remove(key);
+                    self.save_settings();
+                } else {
+                    self.apply_setting(key, trimmed, win, cx);
+                }
+            }
+        }
     }
 
     pub(super) fn dismiss_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
@@ -2165,7 +2216,7 @@ impl Workspace {
             self.refresh_selected_draft(Some(&previous), cx);
         }
         self.preferences.themes.leave_settings();
-        self.preferences.pairing = Default::default();
+        self.preferences.pairing.clear_draft();
         self.preferences.scope = None;
         self.preferences.this_machine = false;
         self.preferences.provider_setup_targeted = false;

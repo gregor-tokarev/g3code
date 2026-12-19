@@ -525,6 +525,21 @@ impl Workspace {
                                 this.reset_default_provider(name);
                             } else if dialog == Dialog::RemoveProvider {
                                 if let Some(name) = this.preferences.runtime.removing.take() {
+                                    let prefs = &mut this.state.options.preferences;
+                                    for prefix in [
+                                        "provider-label",
+                                        "provider-color",
+                                        "provider-modified",
+                                        "agent",
+                                        "usage.show",
+                                        "idle-compaction",
+                                        "models",
+                                    ] {
+                                        prefs.remove(&format!("{prefix}.{name}"));
+                                    }
+                                    let fav_prefix = format!("favorite.{name}.");
+                                    prefs.retain(|key, _| !key.starts_with(&fav_prefix));
+                                    this.save_settings();
                                     this.request(Request::RemoveAgent(name));
                                 }
                                 this.focus.focus(w, cx);
