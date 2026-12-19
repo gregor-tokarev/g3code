@@ -192,7 +192,8 @@ impl Workspace {
             .providers
             .iter()
             .find(|p| p.name == name && p.installed);
-        let enabled = agent.is_some_and(|p| self.ready_to_use(p)) && self.provider_enabled(name);
+        let is_enabled = self.provider_enabled(name);
+        let ready = agent.is_some_and(|p| self.ready_to_use(p)) && is_enabled;
         if name == "Codex"
             && let Some(login) = &self.preferences.codex_login
         {
@@ -201,6 +202,7 @@ impl Workspace {
         let n = name.to_string();
         let status = || {
             row()
+                .flex_none()
                 .gap(px(5.))
                 .text_size(px(12.))
                 .line_height(px(16.))
@@ -212,7 +214,7 @@ impl Workspace {
             .when(compact, |s| s.flex_1())
             .when(!compact, |s| s.flex_none())
             .min_w_0()
-            .h(px(if compact { 36. } else { 48.0 }))
+            .h(px(if compact { 36. } else { 44.0 }))
             .gap(px(12.))
             .child(
                 row()
@@ -231,23 +233,47 @@ impl Workspace {
                             .when(!compact, |s| s.font_weight(weight()))
                             .child(n.clone()),
                     )
-                    .when(!compact && !enabled, |s| {
+                    .when(!compact && !ready, |s| {
                         s.child(
                             small()
                                 .line_height(px(16.))
                                 .text_color(self.dim())
                                 .child("Not set up"),
                         )
-                    })
-                    .when(!compact && enabled, |s| s.child(status())),
+                    }),
             );
-        if enabled {
-            widget.when(compact, |s| s.child(status()))
+        if ready {
+            widget.child(status())
+        } else if compact && !is_enabled {
+            widget.child(
+                self.first_use_button(
+                    format!("setup-{name}"),
+                    "Turn on",
+                    false,
+                    cx,
+                    move |this, _, _| this.configure_agent(&n, true),
+                )
+                .when(narrow, |b| b.h(px(28.)).text_size(px(14.))),
+            )
+        } else if compact {
+            widget.child(
+                self.first_use_button(
+                    format!("setup-{name}"),
+                    "Set up",
+                    false,
+                    cx,
+                    move |this, w, cx| {
+                        this.preferences.select_setup_provider(n.clone());
+                        this.act(Act::Settings("Providers"), w, cx);
+                    },
+                )
+                .when(narrow, |b| b.h(px(28.)).text_size(px(14.))),
+            )
         } else {
             widget.child(
                 self.first_use_button(
                     format!("setup-{name}"),
-                    if compact { "Turn on" } else { "Set up" },
+                    "Set up",
                     primary && self.preferences.codex_login.is_none(),
                     cx,
                     move |this, _, cx| this.setup_agent(&n, cx),
@@ -314,16 +340,23 @@ impl Workspace {
 
     pub(super) fn focus_welcome_setup(&self, window: &mut Window, cx: &mut Context<Self>) {
         let page = &self.preferences.discovery;
-        // The first enabled setup control is absent if all agents are ready.
-        if PRIMARY.iter().any(|name| {
-            !self.provider_enabled(name)
-                || !self
-                    .state
-                    .providers
-                    .iter()
-                    .any(|p| p.name == **name && self.ready_to_use(p))
-        }) {
+        let pending: Vec<&str> = PRIMARY
+            .iter()
+            .copied()
+            .filter(|name| {
+                !self.provider_enabled(name)
+                    || !self
+                        .state
+                        .providers
+                        .iter()
+                        .any(|p| p.name == *name && self.ready_to_use(p))
+            })
+            .collect();
+        if pending.len() > 1 {
             page.control(&"all".into(), cx).focus(window, cx);
+        } else if let Some(first) = pending.first() {
+            page.control(&format!("setup-{first}").into(), cx)
+                .focus(window, cx);
         } else {
             page.control(&"more-agents".into(), cx).focus(window, cx);
         }
@@ -339,17 +372,20 @@ impl Workspace {
         let more = self.preferences.more;
         let narrow = window.viewport_size().width < px(640.);
         let mut agents = col().flex_1().min_w_0();
-        let first = PRIMARY
+        let pending_primary: Vec<&str> = PRIMARY
             .iter()
-            .find(|n| {
+            .copied()
+            .filter(|n| {
                 !self.provider_enabled(n)
                     || !self
                         .state
                         .providers
                         .iter()
-                        .any(|p| p.name == **n && self.ready_to_use(p))
+                        .any(|p| p.name == *n && self.ready_to_use(p))
             })
-            .copied();
+            .collect();
+        let first = pending_primary.first().copied();
+        let show_setup_all = pending_primary.len() > 1;
         for name in PRIMARY {
             agents =
                 agents.child(self.welcome_agent(name, Some(*name) == first, false, narrow, cx));
@@ -523,7 +559,7 @@ impl Workspace {
                     .line_height(px(32.))
                     .child(intro),
             )
-            .when(first.is_some(), |s| {
+            .when(show_setup_all, |s| {
                 s.child(
                     self.settings_button("all", cx, |this, _, cx| {
                         for name in PRIMARY {
@@ -549,17 +585,17 @@ impl Workspace {
                 24.
             }))
             .pt(px(if window.viewport_size().width < px(640.) {
-                48.
+                36.
             } else {
-                80.
+                56.
             }))
-            .pb(px(32.))
+            .pb(px(24.))
             .child(header)
             .child(
                 row()
                     .when(narrow, |s| s.flex_col())
                     .flex_none()
-                    .mt(px(40.))
+                    .mt(px(32.))
                     .py(px(16.))
                     .border_y_1()
                     .border_color(if self.state.options.light {
@@ -644,7 +680,7 @@ impl Workspace {
             }))
             .child(footer_actions);
         let notice = row()
-            .mt(px(48.))
+            .mt(px(32.))
             .flex_none()
             .flex_wrap()
             .gap_x(px(3.))

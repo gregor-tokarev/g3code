@@ -1631,7 +1631,7 @@ impl Workspace {
             .when(sub, |r| r.child(shortcut("Backspace", "Back")))
             .child(shortcut(
                 "Esc",
-                if matches!(menu, Menu::Files | Menu::Contents) {
+                if sub || matches!(menu, Menu::Files | Menu::Contents) {
                     "Back"
                 } else {
                     "Close"

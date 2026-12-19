@@ -7,7 +7,8 @@ pub(super) fn matching_paths<'a>(
     query: &str,
 ) -> Vec<&'a (PathBuf, bool)> {
     use neo_frizbee::{Config, Matcher, Scoring};
-    let query = query.strip_prefix("./").unwrap_or(query);
+    let query = query.strip_prefix("./").unwrap_or(query).to_lowercase();
+    let query = query.as_str();
     if query.is_empty() {
         let mut files = paths.iter().collect::<Vec<_>>();
         files.sort_by_cached_key(|(path, folder)| {
@@ -20,11 +21,14 @@ pub(super) fn matching_paths<'a>(
         });
         return files;
     }
-    // Use the same typo tolerance as project search. A short directory
-    // prefix is useful for finding its files. Prefer an exact name when
-    // the user has typed a more specific query.
+    // Keep short queries strict so a 1-3 character prefix doesn't match unrelated files.
+    let char_count = query.chars().count();
     let cfg = Config {
-        max_typos: Some((query.len() / 4).clamp(2, 6) as u16),
+        max_typos: Some(if char_count <= 3 {
+            0
+        } else {
+            (char_count / 4).clamp(1, 4) as u16
+        }),
         scoring: Scoring {
             capitalization_bonus: 0,
             matching_case_bonus: 0,

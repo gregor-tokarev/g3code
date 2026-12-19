@@ -222,6 +222,42 @@ impl Workspace {
     }
 
     fn edit_task(&mut self, old: Option<(Id, Id)>, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit_task_with(old, None, w, cx);
+    }
+
+    fn edit_task_template(
+        &mut self,
+        title: &'static str,
+        prompt_text: &'static str,
+        timing: Timing,
+        time_hhmm: &'static str,
+        days: [bool; 7],
+        interval_minutes: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_task_with(
+            None,
+            Some((title, prompt_text, timing, time_hhmm, days, interval_minutes)),
+            w,
+            cx,
+        );
+    }
+
+    fn edit_task_with(
+        &mut self,
+        old: Option<(Id, Id)>,
+        template: Option<(
+            &'static str,
+            &'static str,
+            Timing,
+            &'static str,
+            [bool; 7],
+            &'static str,
+        )>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing = old.and_then(|(owner, key)| {
             let t = self.state.threads.iter().find(|t| t.id == owner)?;
             let task = t.tasks.iter().find(|x| x.id == key)?;
@@ -242,12 +278,18 @@ impl Workspace {
         let selection = self.scheduled_model(project);
         let mut selection = task.map_or(selection, |task| task.prompt.selection.clone());
         selection.resolve_model(&self.state.providers);
-        let mut time = "09:00".to_owned();
-        let mut minutes = "15".to_owned();
+        let mut time = template
+            .map(|t| t.3.to_owned())
+            .unwrap_or_else(|| "09:00".to_owned());
+        let mut minutes = template
+            .map(|t| t.5.to_owned())
+            .unwrap_or_else(|| "15".to_owned());
         // Only a new task starts on weekdays. An existing schedule with
         // no weekday filter carries all seven days into fixed-time mode.
         let mut days = if task.is_some() {
             [true; 7]
+        } else if let Some(t) = template {
+            t.4
         } else {
             [false, true, true, true, true, true, false]
         };
@@ -275,7 +317,7 @@ impl Workspace {
                     std::array::from_fn(|i| weekdays.is_empty() || weekdays.contains(&(i as u32)));
                 Timing::Fixed
             }
-            None => Timing::Fixed,
+            None => template.map_or(Timing::Fixed, |t| t.2),
         };
         let twenty_four = self.preference("time-format", "System default") == "24-hour";
         if !twenty_four && let Ok(v) = NaiveTime::parse_from_str(&time, "%H:%M") {
@@ -307,7 +349,9 @@ impl Workspace {
         };
         let name = input(
             "e.g. Check for Sentry issues",
-            task.map(ScheduledTask::label).unwrap_or_default(),
+            task.map(ScheduledTask::label)
+                .or_else(|| template.map(|t| t.0.to_owned()))
+                .unwrap_or_default(),
         );
         let branch_search = input("Search refs...", String::new());
         let checkout = input("/path/to/checkout", checkout);
@@ -357,6 +401,7 @@ impl Workspace {
                 .placeholder("What should the agent do each time this runs?")
                 .default_value(
                     task.map(|t| api::readable_reviews(&t.prompt.text))
+                        .or_else(|| template.map(|t| t.1.to_owned()))
                         .unwrap_or_default(),
                 )
         });

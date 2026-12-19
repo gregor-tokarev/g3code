@@ -526,7 +526,14 @@ impl Workspace {
         let disabled_menu = menu == DetailMenu::Commit && !self.git_menu_available();
         let hints = match menu {
             DetailMenu::Scripts => Some(("Run project script", "Project scripts")),
-            DetailMenu::Files => Some(("Open in Files", "Choose editor")),
+            DetailMenu::Files => Some((
+                if cfg!(target_os = "macos") {
+                    "Open in Finder"
+                } else {
+                    "Open in Files"
+                },
+                "Choose editor",
+            )),
             DetailMenu::Commit => Some((
                 blocked.unwrap_or_else(|| self.quick_git().label()),
                 "Git action options",
@@ -772,7 +779,17 @@ impl Workspace {
             }
             DetailMenu::Files => {
                 body = body.child(
-                    self.detail_item(0, "folder-closed", "Files", Some(Act::OpenFolder), cx)
+                    self.detail_item(
+                        0,
+                        "folder-closed",
+                        if cfg!(target_os = "macos") {
+                            "Finder"
+                        } else {
+                            "Files"
+                        },
+                        Some(Act::OpenFolder),
+                        cx,
+                    )
                         .child(spacer())
                         .child(
                             small()
@@ -1179,7 +1196,12 @@ impl Workspace {
                 col().child(self.details_control(
                     DetailMenu::Files,
                     "folder-closed",
-                    "Open in Files".into(),
+                    if cfg!(target_os = "macos") {
+                        "Open in Finder"
+                    } else {
+                        "Open in Files"
+                    }
+                    .into(),
                     Some(Act::OpenFolder),
                     cx,
                 )),
@@ -1302,20 +1324,24 @@ impl Workspace {
             ));
         }
         if show_git && self.detail_enabled("changes") {
-            let comparison = if thread.unsent {
-                ""
-            } else if thread.running {
-                "Current turn"
+            let (comparison, added, removed, has_counts) = if let Some(s) = summary {
+                let label = match s.base.as_deref() {
+                    Some(base) if !base.is_empty() && s.ahead_of_default == Some(true) => {
+                        format!("vs {base}")
+                    }
+                    _ => "Uncommitted".to_owned(),
+                };
+                (label, s.added, s.removed, true)
+            } else if self.status.added > 0 || self.status.removed > 0 || self.status_loaded {
+                (
+                    "Uncommitted".to_owned(),
+                    self.status.added,
+                    self.status.removed,
+                    true,
+                )
             } else {
-                "Latest turn"
+                (String::new(), 0, 0, false)
             };
-            let counts = thread
-                .checkpoints
-                .last()
-                .filter(|c| Some(c.turn) == thread.review_turn())
-                .and_then(|c| c.changes)
-                .map(|c| (c.added, c.removed));
-            let (added, removed) = counts.unwrap_or_default();
             blocks.push((
                 "changes",
                 col().child(
@@ -1346,7 +1372,7 @@ impl Workspace {
                         .child(
                             row()
                                 .flex_none()
-                                .when(counts.is_none(), |s| s.hidden())
+                                .when(!has_counts, |s| s.hidden())
                                 .font_family("monospace")
                                 .text_size(px(12.))
                                 .gap(px(8.))

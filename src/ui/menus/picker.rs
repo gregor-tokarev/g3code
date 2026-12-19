@@ -725,13 +725,11 @@ impl Workspace {
         } else {
             self.picker_edge()
         };
-        let mut rail = col()
+        let mut rail_list = col()
             .id("picker-rail")
-            .w(px(45.))
-            .flex_none()
-            .border_r_1()
-            .border_color(divider)
-            .bg(self.surface().opacity(0.3))
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .items_center()
             .gap(px(4.))
             .py(px(4.))
@@ -766,7 +764,7 @@ impl Workspace {
             let compact_width =
                 (thread_picker && compact).then(|| px((18. + measure(&tip, 12.)).min(320.)));
             let picked = self.model_picker.filter == name;
-            rail = rail.child(
+            rail_list = rail_list.child(
                 row()
                     .id(("models-for", i))
                     .relative()
@@ -857,9 +855,41 @@ impl Workspace {
                     ),
             );
             if i == 0 {
-                rail = rail.child(div().h(px(1.)).flex_none().w(px(36.)).bg(divider));
+                rail_list = rail_list.child(div().h(px(1.)).flex_none().w(px(36.)).bg(divider));
             }
         }
+        let rail = col()
+            .w(px(45.))
+            .flex_none()
+            .border_r_1()
+            .border_color(divider)
+            .bg(self.surface().opacity(0.3))
+            .items_center()
+            .child(rail_list)
+            .when(setting.is_none(), |col| {
+                let hover = self.picker_highlight();
+                let fg = self.fg();
+                let dim = self.dim();
+                col.child(
+                    row()
+                        .id("picker-add-provider")
+                        .aria_label("Add provider")
+                        .size(px(36.))
+                        .mb(px(4.))
+                        .flex_none()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_color(dim)
+                        .hover(move |s| s.bg(hover).text_color(fg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.act(Act::Settings("Providers"), window, cx);
+                            this.show_provider_dialog(false, window, cx);
+                        }))
+                        .child(icon("plus").size(px(16.))),
+                )
+            });
         // Threads puts the bounded catalog (including search and provider
         // rail) inside a second scrollport if the trigger lacks headroom.
         let clipped = thread_picker && catalog_height > height;

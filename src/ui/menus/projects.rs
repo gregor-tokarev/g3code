@@ -183,7 +183,7 @@ impl Workspace {
                 .hover(|s| s.bg(fill))
                 .group("folder")
                 .child(
-                    icon("folder")
+                    icon("list-filter")
                         .text_color(if hot { self.fg() } else { self.dim() })
                         .group_hover("folder", |s| s.text_color(self.fg())),
                 );

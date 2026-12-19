@@ -259,19 +259,7 @@ impl Workspace {
                 );
             }
         }
-        if rows.is_empty() {
-            rows.push(
-                row()
-                    .px(self.settings_inset())
-                    .py(px(12.))
-                    .gap(px(24.))
-                    .child(self.settings_label(
-                        "No scheduled tasks",
-                        "No tasks match this environment and project selection.",
-                    ))
-                    .child(div()),
-            );
-        }
+        let any_tasks = self.state.threads.iter().any(|t| !t.tasks.is_empty());
         let head = self
             .settings_heading("Scheduled tasks")
             .child(spacer())
@@ -292,6 +280,217 @@ impl Workspace {
                     .child(icon("plus").size(px(12.)))
                     .child("New task"),
             );
+        if rows.is_empty() && !any_tasks && self.preferences.scope.is_none() {
+            let templates: [(
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                Timing,
+                &'static str,
+                [bool; 7],
+                &'static str,
+            ); 3] = [
+                (
+                    "tpl-deps",
+                    "package",
+                    "Daily at 02:00",
+                    "Nightly dependency check",
+                    "Update outdated dependencies and open a PR if tests pass.",
+                    Timing::Fixed,
+                    "02:00",
+                    [true; 7],
+                    "15",
+                ),
+                (
+                    "tpl-triage",
+                    "inbox",
+                    "Weekdays at 09:30",
+                    "Triage new issues",
+                    "Label and summarize issues opened since yesterday.",
+                    Timing::Fixed,
+                    "09:30",
+                    [false, true, true, true, true, true, false],
+                    "15",
+                ),
+                (
+                    "tpl-flaky",
+                    "flask-conical",
+                    "Every 6 hours",
+                    "Watch flaky tests",
+                    "Rerun the flaky suite and report tests that failed twice.",
+                    Timing::Interval,
+                    "09:00",
+                    [true; 7],
+                    "360",
+                ),
+            ];
+            let hero = col()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .px(px(24.))
+                .py(px(40.))
+                .gap(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(self.settings_line())
+                .bg(self.surface())
+                .child(
+                    row()
+                        .size(px(44.))
+                        .justify_center()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(self.settings_line())
+                        .bg(self.bg())
+                        .child(icon("calendar-clock").size(px(20.)).text_color(self.fg())),
+                )
+                .child(
+                    col()
+                        .items_center()
+                        .max_w(px(420.))
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("No scheduled tasks yet"),
+                        )
+                        .child(
+                            div()
+                                .text_color(self.dim())
+                                .text_center()
+                                .line_height(px(20.))
+                                .child("A task runs a prompt on a schedule, in a project checkout or a new worktree, and shows up in the sidebar as a thread when it runs."),
+                        ),
+                );
+            let mut template_row = row().w_full().flex_wrap().items_stretch().gap(px(12.));
+            for (id, icon_name, cadence, title, detail, timing, time_hhmm, days, mins) in templates
+            {
+                let bg = self.over();
+                let card = self
+                    .settings_control(id, cx, move |this, w, cx| {
+                        this.edit_task_template(title, detail, timing, time_hhmm, days, mins, w, cx);
+                    })
+                    .hover(move |s| s.bg(bg))
+                    .flex_col()
+                    .items_start()
+                    .justify_between()
+                    .flex_1()
+                    .min_w(px(210.))
+                    .h_auto()
+                    .p(px(14.))
+                    .gap(px(14.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(self.settings_line())
+                    .bg(self.surface())
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .child(icon(icon_name).size(px(14.)).text_color(self.dim()))
+                                    .child(small().font_weight(weight()).text_color(self.fg()).child(cadence)),
+                            )
+                            .child(div().w_full().whitespace_normal().font_weight(weight()).child(title))
+                            .child(
+                                small()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .line_height(px(18.))
+                                    .text_color(self.dim())
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .text_size(px(12.))
+                            .font_weight(weight())
+                            .child("Use template")
+                            .child(icon("arrow-right").size(px(12.)).text_color(self.dim())),
+                    );
+                template_row = template_row.child(card);
+            }
+            let info_card = |icon_name: &'static str, title: &'static str, detail: &'static str| {
+                col()
+                    .flex_1()
+                    .min_w(px(210.))
+                    .p(px(14.))
+                    .gap(px(4.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(self.settings_line())
+                    .bg(self.surface())
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .font_weight(weight())
+                            .child(icon(icon_name).size(px(14.)).text_color(self.dim()))
+                            .child(title),
+                    )
+                    .child(
+                        small()
+                            .line_height(px(18.))
+                            .text_color(self.dim())
+                            .child(detail),
+                    )
+            };
+            let how_row = row()
+                .w_full()
+                .flex_wrap()
+                .items_stretch()
+                .gap(px(12.))
+                .child(info_card(
+                    "clock",
+                    "On schedule",
+                    "The task starts at its time as long as the environment is running.",
+                ))
+                .child(info_card(
+                    "git-branch",
+                    "In its workspace",
+                    "A project checkout or a fresh worktree, with the model you chose.",
+                ))
+                .child(info_card(
+                    "message-square",
+                    "As a thread",
+                    "It lands in the sidebar as a thread, like any other run.",
+                ));
+            return vec![
+                self.scope_row(false, cx),
+                col().flex_none().gap(px(10.)).child(head).child(hero),
+                col()
+                    .flex_none()
+                    .gap(px(10.))
+                    .child(div().text_color(self.dim()).child("Start from an example"))
+                    .child(template_row),
+                col()
+                    .flex_none()
+                    .gap(px(10.))
+                    .child(div().text_color(self.dim()).child("How a run works"))
+                    .child(how_row),
+            ];
+        }
+        if rows.is_empty() {
+            rows.push(
+                row()
+                    .px(self.settings_inset())
+                    .py(px(12.))
+                    .gap(px(24.))
+                    .child(self.settings_label(
+                        "No scheduled tasks",
+                        "No tasks match this environment and project selection.",
+                    ))
+                    .child(div()),
+            );
+        }
         vec![
             self.scope_row(false, cx),
             col()

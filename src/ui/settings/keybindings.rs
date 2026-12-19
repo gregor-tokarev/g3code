@@ -90,7 +90,8 @@ impl Workspace {
         let phone = self.preferences.phone;
         let size = px(if phone { 36. } else { 32. });
         let file = self
-            .settings_button("open-bindings", cx, |this, _, cx| this.open_keybindings(cx))
+            .flat_settings_button("open-bindings", cx, |this, _, cx| this.open_keybindings(cx))
+            .when(self.state.options.light, |s| s.bg(self.outline_fill()))
             .aria_label("Open keybindings.json")
             .when(can_open, |s| {
                 s.track_focus(&self.area_focus.navigation["open-bindings"])

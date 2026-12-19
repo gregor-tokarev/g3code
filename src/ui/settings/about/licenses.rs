@@ -416,13 +416,10 @@ impl Workspace {
             .gap_y(px(4.))
             .child(self.settings_title(title).flex_none().line_height(px(28.)))
             .child(action);
-        vec![
-            self.scope_row(false, cx),
-            col()
-                .flex_none()
-                .gap(px(10.))
-                .child(self.settings_destination(header, title))
-                .child(card),
-        ]
+        vec![col()
+            .flex_none()
+            .gap(px(10.))
+            .child(self.settings_destination(header, title))
+            .child(card)]
     }
 }

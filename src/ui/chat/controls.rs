@@ -741,7 +741,6 @@ impl Workspace {
                     false,
                     cx,
                 )
-                .hover(|s| s.bg(self.over()))
                 .when(phone, |s| s.size(px(32.)))
                 .when(self.area_focus.keyboard_hint == Some("paperclip"), |s| {
                     s.shadow(self.inset_focus_ring(2.))
@@ -821,8 +820,10 @@ impl Workspace {
             } else {
                 (width >= 369., width < 369.)
             };
+            let model_over = self.over();
+            let model_fg = self.fg();
             let mut model_button = self
-                .button("model", Act::Menu(Menu::Models), cx)
+                .button_base("model", Act::Menu(Menu::Models), cx)
                 .relative()
                 .min_w_0()
                 .flex_shrink(1.)
@@ -859,7 +860,13 @@ impl Workspace {
                 ))
                 .child(self.provider_badge(&selection.provider, provider_icon(&selection.provider)))
                 .when(resting, |s| s.text_color(self.dim()))
-                .when(!resting, |s| s.hover(|s| s.text_color(self.fg())))
+                .hover(move |s| {
+                    if resting {
+                        s.bg(model_over)
+                    } else {
+                        s.bg(model_over).text_color(model_fg)
+                    }
+                })
                 .aria_label("Choose model and reasoning effort");
             if width >= 235. && (!selection.plan || width >= 270.) {
                 model_button =
@@ -913,8 +920,10 @@ impl Workspace {
                 ));
             }
         } else {
+            let over = self.over();
+            let fg = self.fg();
             controls = controls.child(
-                self.button("provider-settings", Act::Settings("Providers"), cx)
+                self.button_base("provider-settings", Act::Settings("Providers"), cx)
                     .track_focus(&self.area_focus.rest_model.clone().tab_stop(!thread.unsent))
                     .when(
                         self.area_focus.keyboard_hint == Some("composer-model"),
@@ -934,7 +943,7 @@ impl Workspace {
                     } else {
                         rgb(0xc4c4c4)
                     })
-                    .hover(|s| s.text_color(self.fg()))
+                    .hover(move |s| s.bg(over).text_color(fg))
                     .child(icon("circle-alert"))
                     .when(width >= 234., |s| {
                         s.child(
@@ -1278,7 +1287,7 @@ impl Workspace {
             return action_hint(button, self.tr(hint)).into_any_element();
         }
         let mut button = self
-            .button("send", action, cx)
+            .button_base("send", action, cx)
             .p_0()
             .size(send_size)
             .rounded_full()

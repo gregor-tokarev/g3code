@@ -1154,7 +1154,7 @@ impl Workspace {
                 cx,
                 toggle_picker,
             )
-            .when(!general_menu(key) && !appearance_menu(key), |s| {
+            .when(!general_menu(key) && !appearance_menu(key) && !is_scope, |s| {
                 s.hover(|s| s.bg(self.over()))
             })
             .w(px(width))
@@ -1550,8 +1550,8 @@ impl Workspace {
                         }
                         this.apply_setting(key, &name, win, cx)
                     })
-                    .when(!follow_pointer, |s| s.hover(move |s| s.bg(bg)))
                     .when(searchable, |s| s.hover(move |s| s.bg(selected_bg)))
+                    .when(!searchable && !follow_pointer, |s| s.hover(move |s| s.bg(bg)))
                     .when(follow_pointer, |s| {
                         s.on_hover(cx.listener(move |this, over: &bool, window, cx| {
                             let Some(picker) =

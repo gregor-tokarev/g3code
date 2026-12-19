@@ -388,7 +388,7 @@ impl<'a> PaletteQuery<'a> {
 impl ThreadSubmenu {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Copy => "Copy",
+            Self::Copy => "Copy other",
             Self::Snooze => "Snooze",
             Self::AutoSettle => "Auto-settle behavior",
         }

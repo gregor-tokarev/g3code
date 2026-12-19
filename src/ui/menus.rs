@@ -325,7 +325,7 @@ impl Workspace {
             return self.thread_menu_key(&key.key, window, cx);
         }
         let empty = self.query.read(cx).value().is_empty();
-        if key.key == "backspace" && empty && !self.back_menu.is_empty() {
+        if (key.key == "escape" || key.key == "backspace" && empty) && !self.back_menu.is_empty() {
             self.pop_palette(menu, true, window, cx);
             return true;
         }
@@ -2020,7 +2020,10 @@ impl Workspace {
                             Act::Menu(M::AutoSettle(id)),
                         );
                     }
-                    add("copy", "Copy", "›", Act::Menu(M::CopyThread(id)));
+                    if !t.unsent {
+                        add("link", "Copy link", "", Act::Copy(composer::thread::url(id)));
+                    }
+                    add("copy", "Copy other", "›", Act::Menu(M::CopyThread(id)));
                     add(
                         "settings",
                         "Project settings",
@@ -2056,22 +2059,16 @@ impl Workspace {
             M::PaletteThread(id, submenu) => return self.palette_submenu(id, submenu, &query, cx),
             M::CopyThread(id) => {
                 if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
-                    add("folder", "Path", "", Act::Copy(t.cwd.display().to_string()));
+                    if !t.unsent {
+                        add("hash", "Thread ID", "", Act::Copy(id.to_string()));
+                    }
                     if t.has_checkout_selection()
                         && let Some(branch) =
                             self.checkout_branches.get(&t.cwd).filter(|b| !b.is_empty())
                     {
                         add("git-branch", "Branch", "", Act::Copy(branch.clone()));
                     }
-                    if !t.unsent {
-                        add(
-                            "message-square",
-                            "Thread",
-                            "",
-                            Act::Copy(composer::thread::url(id)),
-                        );
-                        add("hash", "Thread ID", "", Act::Copy(id.to_string()));
-                    }
+                    add("folder", "Path", "", Act::Copy(t.cwd.display().to_string()));
                 }
             }
             M::AutoSettle(id) => {

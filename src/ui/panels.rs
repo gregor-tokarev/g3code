@@ -603,7 +603,24 @@ impl Workspace {
         match panel {
             Panel::Files => self.workspace(WorkspaceAction::Files(String::new())),
             Panel::Changes => self.workspace(WorkspaceAction::Status),
-            Panel::Diff => self.open_turn_review(),
+            Panel::Diff => {
+                if self.current().is_some_and(api::Thread::has_checkout_selection) {
+                    self.cancel_restored_diff();
+                    self.review_repository = None;
+                    self.follow_turn = false;
+                    let action = self
+                        .panel_state
+                        .diff
+                        .remembered_base
+                        .clone()
+                        .map_or(WorkspaceAction::Diff(None), |branch| {
+                            WorkspaceAction::Compare(branch, false)
+                        });
+                    self.workspace(action);
+                } else {
+                    self.open_turn_review();
+                }
+            }
             _ => {}
         }
     }

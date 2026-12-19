@@ -452,7 +452,9 @@ impl Workspace {
             .when(busy, |r| r.opacity(0.6).cursor_default())
             .child("Cancel");
         let submit = self
-            .primary("confirm-move", Act::Submit, cx)
+            .button_base("confirm-move", Act::Submit, cx)
+            .bg(accent)
+            .text_color(rgb(0xffffff))
             .rounded(px(8.))
             .h(px(if narrow { 36. } else { 32. }))
             .when(narrow, |r| r.w_full().text_size(px(16.)))
@@ -470,6 +472,7 @@ impl Workspace {
             .when(disabled, |r| {
                 r.opacity(0.6).cursor_default().hover(move |s| s.bg(accent))
             })
+            .when(!disabled, |r| r.hover(|s| s.bg(rgb(0x4779ff))))
             .child(if busy { "Saving…" } else { "Move thread" });
         let footer = row()
             .flex_none()

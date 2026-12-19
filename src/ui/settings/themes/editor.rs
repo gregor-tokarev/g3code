@@ -231,7 +231,7 @@ impl Workspace {
             .id("theme-editor")
             .when(self.settings.is_none(), |s| {
                 s.capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                    if s.theme_key(&e.keystroke.key, w, cx) {
+                    if s.theme_key(&e.keystroke, w, cx) {
                         cx.stop_propagation();
                         w.prevent_default();
                     }
@@ -553,7 +553,7 @@ impl Draft {
     }
 }
 impl Workspace {
-    pub(in crate::ui::settings) fn new_theme(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn new_theme(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let key = self.theme_for_mode(self.state.options.light).to_owned();
         self.open_theme(&key, false, false, w, cx);
     }

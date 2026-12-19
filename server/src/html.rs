@@ -4,19 +4,19 @@
 mod diagram;
 pub use diagram::DiagramRenderer;
 
-use crate::browser::{Pipe, Surface, Viewport, start};
+use crate::browser::{Pipe, Reader, Surface, Viewport, start};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::{net::unix::OwnedReadHalf, process::Child};
+use tokio::process::Child;
 use tokio_util::codec::{AnyDelimiterCodec, FramedRead};
 
 pub struct Page {
     child: Child,
     _profile: tempfile::TempDir,
     pipe: Pipe,
-    input: FramedRead<OwnedReadHalf, AnyDelimiterCodec>,
+    input: FramedRead<Reader, AnyDelimiterCodec>,
     height: u32,
     console: Vec<Value>,
 }
@@ -27,7 +27,7 @@ pub struct FileTab {
     pub process: Child,
     pub profile: tempfile::TempDir,
     pub pipe: Pipe,
-    pub input: FramedRead<OwnedReadHalf, AnyDelimiterCodec>,
+    pub input: FramedRead<Reader, AnyDelimiterCodec>,
     pub target: String,
 }
 
@@ -148,8 +148,7 @@ impl Page {
     async fn isolated(html: &str, view: Viewport, file: bool, surface: Surface) -> Result<Self> {
         ensure!(surface != Surface::Browser, "Expected an offline surface");
         let profile = tempfile::tempdir()?;
-        let (child, stream) = start(profile.path(), view.dark == Some(true), true, surface)?;
-        let (reader, out) = stream.into_split();
+        let (child, reader, out) = start(profile.path(), view.dark == Some(true), true, surface)?;
         let mut page = Self {
             child,
             _profile: profile,

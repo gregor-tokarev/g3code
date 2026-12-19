@@ -221,7 +221,7 @@ impl Workspace {
 
     pub(super) fn open_git_preview(&mut self, cx: &mut Context<Self>) {
         self.panel_state.details = Default::default();
-        self.open_turn_review();
+        self.open_panel(Panel::Diff);
         cx.notify();
     }
 

@@ -1562,7 +1562,7 @@ impl Workspace {
                         .child(icon("circle-alert").size(px(14.)).text_color(rgb(FAILED)))
                         .child(title(heading).min_w_0().flex_1().truncate())
                         .child(
-                            self.workflow_button("wf-resume", cx, move |this, _, _| {
+                            self.workflow_button_base("wf-resume", cx, move |this, _, _| {
                                 this.workflow_send(Command::Resume(id));
                             })
                             .bg(self.scheme_color("accent", rgb(0x346bf1)))

@@ -157,7 +157,7 @@ fn catalog(cwd: &Path) -> Vec<SkillInfo> {
     let mut result = skills.into_values().collect::<Vec<_>>();
     result.sort_by_key(|s| match s.source.as_str() {
         "Repo" => 0,
-        "App" => 1,
+        "Personal" | "App" => 1,
         "System" => 2,
         _ => 3,
     });

@@ -339,7 +339,13 @@ impl Workspace {
         let action = if key.is_empty() {
             "Undo".to_owned()
         } else {
-            format!("{} to undo", shortcuts::label(key))
+            let label = shortcuts::label(key);
+            let compact = if cfg!(target_os = "macos") {
+                label.replace("Cmd+", "⌘")
+            } else {
+                label
+            };
+            format!("{compact} to undo")
         };
         let summary = if count == 1 {
             format!("{label},")
@@ -349,9 +355,10 @@ impl Workspace {
         let slots = ["Issues", "Pull requests", "Usage"]
             .iter()
             .filter(|label| self.nav_enabled(label))
-            .count();
-        let width = self.sidebar_width - 80. - slots as f32 * 32.;
-        let action_width = action.chars().count() as f32 * 5.9;
+            .count()
+            + 1;
+        let width = self.sidebar_width - 52. - slots as f32 * 32.;
+        let action_width = action.chars().count() as f32 * 6.2;
         row()
             .flex_1()
             .min_w_0()

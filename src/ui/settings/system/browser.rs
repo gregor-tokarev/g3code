@@ -568,7 +568,7 @@ impl Workspace {
         let engine = self.preference("engine", "DuckDuckGo");
         let mut browsing = vec![list,
             self.settings_row_with_reset("Open links in","Where links in the chat and terminal open. Hold ⌘ or Ctrl while clicking a link to open it in your default browser either way.",
-                self.choice("link-target",target,&["Your default browser","G3 Code"],160.,cx),
+                self.choice("link-target",target,&["Your default browser","G3 Code"],190.,cx),
                 self.reset_general("link-target",target!="Your default browser","link target",cx)),
             self.general_switch("auto-show-preview","Auto-show floating preview","Show the floating preview when an agent opens a browser or device unless the agent says otherwise, and when you close the right panel.",true,cx),
             self.settings_row_with_reset("Search engine","What the address bar searches when you type something that isn't a URL.",

@@ -1016,7 +1016,7 @@ impl Workspace {
             .when(phone, |s| s.h(px(32.)).w_full().text_size(px(16.)))
             .child("Cancel");
         let save = self
-            .settings_button("save-schedule", cx, |this, _, cx| this.save_schedule(cx))
+            .flat_settings_button("save-schedule", cx, |this, _, cx| this.save_schedule(cx))
             .track_focus(&f.focus.submit)
             .focus_visible(|s| s.border_color(rgb(0xffffff)))
             .when(phone, |s| s.h(px(32.)).w_full().text_size(px(16.)))

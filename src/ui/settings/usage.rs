@@ -325,28 +325,25 @@ impl Workspace {
 
     pub(super) fn usage_key(
         &mut self,
-        key: &str,
+        stroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let press = Keystroke {
-            key: key.to_owned(),
-            modifiers: window.modifiers(),
-            ..Default::default()
-        };
+        let key = stroke.key.as_str();
+        let mods = stroke.modifiers;
         if let Some(filter) = self.preferences.usage.menu {
-            return self.usage_filter_key(filter, &press, window, cx);
+            return self.usage_filter_key(filter, stroke, window, cx);
         }
         if self.preferences.usage.prices.is_some() {
             return self.price_key(key, window, cx);
         }
         if key == "tab"
-            && !window.modifiers().platform
-            && !window.modifiers().control
+            && !mods.platform
+            && !mods.control
             && let Some((scope, end)) = &self.preferences.usage.scope
         {
             let first = &self.preferences.usage.triggers[&Filter::Environment];
-            if window.modifiers().shift {
+            if mods.shift {
                 if !scope.contains_focused(window, cx) || first.is_focused(window) {
                     end.focus(window, cx);
                 }
@@ -400,9 +397,9 @@ impl Workspace {
             cx.notify();
             return true;
         }
-        let command = self.bound_command(&shortcuts::chord(&press), window, cx);
+        let command = self.bound_command(&shortcuts::chord(stroke), window, cx);
         if command.is_some_and(|name| name.starts_with("thread.jump."))
-            && let Some(action @ Act::Open(_)) = self.shortcut(&press, window, cx)
+            && let Some(action @ Act::Open(_)) = self.shortcut(stroke, window, cx)
         {
             self.dismiss_settings(window, cx);
             self.act(action, window, cx);

@@ -1857,11 +1857,10 @@ impl Workspace {
                     .text_size(px(12.))
                     .line_height(px(20.))
                     .text_color(color)
-                    .when(!active && !selected, |s| {
-                        s.hover(move |s| s.text_color(hovered_text))
-                    })
                     .when(active, |s| s.bg(pressed))
-                    .when(!active && !selected, |s| s.hover(move |s| s.bg(pressed)))
+                    .when(!active && !selected, |s| {
+                        s.hover(move |s| s.text_color(hovered_text).bg(pressed))
+                    })
                     .when(selected, |s| {
                         let accent = self.scheme_color(
                             "accent",

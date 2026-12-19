@@ -668,12 +668,21 @@ impl Workspace {
             cx.notify();
             return true;
         }
-        if self.theme_key(key, window, cx) {
+        if self.theme_key(stroke, window, cx) {
+            return true;
+        }
+        if !self.theme_editor_open()
+            && self.preferences.dialog.is_none()
+            && self.preferences.picker.is_none()
+            && self.recording.is_none()
+            && self.bound_command(&shortcuts::chord(stroke), window, cx) == Some("theme.editor")
+        {
+            self.new_theme(window, cx);
             return true;
         }
         if self.settings == Some("About")
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.about_popup_key(key, shift, window, cx)
         {
             return true;
@@ -821,7 +830,7 @@ impl Workspace {
             return true;
         }
         if self.settings == Some("Usage") {
-            return self.usage_key(key, window, cx);
+            return self.usage_key(stroke, window, cx);
         }
         if self.settings == Some("Appearance")
             && !primary
@@ -874,7 +883,7 @@ impl Workspace {
         if key == "tab"
             && !primary
             && !shift
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.settings == Some("Providers")
             && self.preferences.dialog.is_none()
             && self
@@ -898,7 +907,7 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.preferences.compact_search
             && window.viewport_size().width < px(768.)
             && self.settings_search.read(cx).value().is_empty()
@@ -922,7 +931,7 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.preferences.dialog.is_none()
             && self.preferences.picker.is_none()
             && shift
@@ -943,7 +952,7 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && (self.row_settings()
                 || self.focus.is_focused(window)
                 || self
@@ -1206,7 +1215,7 @@ impl Workspace {
                 }
             } else if matches!(key, "up" | "down" | "home" | "end")
                 && !primary
-                && !window.modifiers().alt
+                && !stroke.modifiers.alt
                 && !focused
                 && search.is_empty()
             {
@@ -1823,9 +1832,6 @@ impl Workspace {
                             .h_full()
                             .when(expanded, |s| s.ml(px(split)))
                             .child(header)
-                            .when(page == "Projects" && !self.needs_overview_scope(), |s| {
-                                s.child(self.project_import(padding, cx))
-                            })
                             .child(
                                 div()
                                     .relative()

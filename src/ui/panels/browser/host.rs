@@ -302,13 +302,12 @@ pub(super) async fn run(
         let temporary = incognito.then(tempfile::tempdir).transpose()?;
         let profile = temporary.as_ref().map_or(profile.as_path(), |d| d.path());
         initialize_profile(profile)?;
-        let (child, stream) = start(
+        let (child, reader, out) = start(
             profile,
             initial.dark == Some(true),
             incognito,
             Surface::Browser,
         )?;
-        let (reader, out) = stream.into_split();
         let incoming = FramedRead::new(
             reader,
             AnyDelimiterCodec::new_with_max_length(vec![0], vec![0], 24 * 1024 * 1024),

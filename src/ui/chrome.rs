@@ -1193,12 +1193,12 @@ impl Workspace {
                             )
                         },
                     )
-                    .child(self.tool("square-pen", Act::NewDefault, cx).opacity(
-                        if self.selected.is_none() && self.state.projects.is_empty() {
-                            0.55
-                        } else {
-                            1.
-                        },
+                    .child(self.navigation_tool(
+                        "square-pen",
+                        Act::NewDefault,
+                        icon("square-pen"),
+                        self.selected.is_none() && self.state.projects.is_empty(),
+                        cx,
                     )),
             )
             .child(list)

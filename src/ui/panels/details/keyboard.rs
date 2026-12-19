@@ -367,7 +367,11 @@ impl Workspace {
         }
         use DetailMenu::*;
         match d.keyboard.current()? {
-            Stop::Control(Files) => Some("Open in Files"),
+            Stop::Control(Files) => Some(if cfg!(target_os = "macos") {
+                "Open in Finder"
+            } else {
+                "Open in Files"
+            }),
             Stop::Menu(Files) => Some("Choose editor"),
             Stop::Control(Scripts) => Some("Run project script"),
             Stop::Menu(Scripts) => Some("Project scripts"),

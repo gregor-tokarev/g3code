@@ -417,7 +417,7 @@ impl ProviderForm {
 }
 
 impl Workspace {
-    pub(super) fn show_provider_dialog(
+    pub(in crate::ui) fn show_provider_dialog(
         &mut self,
         more: bool,
         window: &mut Window,

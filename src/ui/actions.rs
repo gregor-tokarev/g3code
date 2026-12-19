@@ -270,10 +270,8 @@ impl Workspace {
             self.toggle_legacy_models(window, cx);
             return;
         }
-        let opens_settings = matches!(
-            action,
-            A::Settings(_) | A::Setting(..) | A::ProjectSettings(_)
-        );
+        let opens_settings = matches!(action, A::Settings(page) if page != "Create theme")
+            || matches!(action, A::Setting(..) | A::ProjectSettings(_));
         if self.finding_thread() {
             self.highlight = None;
             self.find = if opens_settings {
@@ -685,6 +683,13 @@ impl Workspace {
                     self.area_focus.settings_row = Some((thread, cx.focus_handle()));
                 }
             }
+            A::Settings("Create theme") => {
+                if self.theme_editor_open() {
+                    self.dismiss_theme_layer(window, cx);
+                } else {
+                    self.new_theme(window, cx);
+                }
+            }
             A::Settings(page) => {
                 self.preferences.start_page(page, self.settings.is_none());
                 if page == "About" {
@@ -774,6 +779,9 @@ impl Workspace {
                 } else if projects.is_empty() {
                     if self.selected.is_some() {
                         self.new_thread(None, window, cx);
+                    } else {
+                        self.back_menu.push((Menu::Palette, String::new()));
+                        self.show_menu(Menu::NewThread, window, cx);
                     }
                 } else if let [id] = projects.as_slice() {
                     self.new_thread((!id.is_nil()).then_some(*id), window, cx);
@@ -1695,6 +1703,16 @@ impl Workspace {
             }
             return;
         }
+        if self.menu.is_none()
+            && self.settings.is_none()
+            && !self.welcome
+            && self.theme_editor_open()
+            && self.theme_key(k, window, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if self.workflows.is_some()
             && self.menu.is_none()
             && self.settings.is_none()
@@ -1703,6 +1721,22 @@ impl Workspace {
                 && (key != "escape" || self.completion.is_some()))
         {
             if self.workflow_key(key, primary, window, cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+            } else if self
+                .workflows
+                .as_ref()
+                .is_some_and(|page| !page.confirming())
+                && let Some(
+                    action @ (Act::Settings(_)
+                    | Act::Menu(Menu::Themes | Menu::Palette)
+                    | Act::Appearance(_)
+                    | Act::Sidebar
+                    | Act::FocusArea(_)),
+                ) = self.shortcut(k, window, cx)
+            {
+                self.act(action, window, cx);
                 cx.stop_propagation();
                 window.prevent_default();
                 cx.notify();
@@ -1849,6 +1883,19 @@ impl Workspace {
             if self.inbox_key(key, primary, window, cx) {
                 cx.stop_propagation();
                 window.prevent_default();
+            } else if self.inbox.as_ref().is_some_and(|page| page.target.is_none())
+                && let Some(
+                    action @ (Act::Settings(_)
+                    | Act::Menu(Menu::Themes | Menu::Palette)
+                    | Act::Appearance(_)
+                    | Act::Sidebar
+                    | Act::FocusArea(_)),
+                ) = self.shortcut(k, window, cx)
+            {
+                self.act(action, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
             }
             return;
         }
