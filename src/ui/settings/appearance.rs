@@ -905,6 +905,7 @@ impl Workspace {
         let action = |kind: &'static str, glyph: &'static str, tip: &'static str| {
             let key = key.clone();
             self.settings_click(format!("theme-{kind}-{index}"), cx, move |s, w, cx| {
+                s.hint = None;
                 let id = key.strip_prefix("user:").unwrap_or(&key);
                 match kind {
                     "export" => s.export_theme(id, w, cx),
@@ -1045,6 +1046,9 @@ impl Workspace {
             .is_some_and(|h| h.trigger.starts_with("theme-"));
         let focus = window.focused(cx);
         let themes = &mut self.preferences.themes;
+        if themes.modal() && hovered {
+            self.hint = None;
+        }
         if window.last_input_was_keyboard() && themes.grid_focus != focus {
             if hovered {
                 self.hint = None;

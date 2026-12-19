@@ -450,7 +450,7 @@ impl Workspace {
         };
         if rows
             .get(dest)
-            .is_none_or(|row| row.group != rows[index].group)
+            .is_none_or(|row| row.group != rows[index].group || row.hidden != rows[index].hidden)
         {
             return;
         }
@@ -519,7 +519,9 @@ impl Workspace {
             None
         };
         if let Some(error) = error {
-            self.preferences.models.adding.as_mut().unwrap().error = Some(error.into());
+            let add = self.preferences.models.adding.as_mut().unwrap();
+            add.error = Some(error.into());
+            add.reveal.set(true);
             return;
         }
         // Keep insertion order separately from explicit reordering. Adding
@@ -768,7 +770,6 @@ impl Workspace {
         let mut list = col().flex_none();
         let mut previous: Option<&Entry> = None;
         let lib = self.library(&p.name);
-        let flags = rows.iter().any(|r| !p.efforts_for(&r.slug).is_empty());
         for (i, m) in rows.iter().enumerate() {
             if !m.matches_query(&query) {
                 continue;
@@ -839,36 +840,58 @@ impl Workspace {
                     ),
                 );
             let mut capabilities = Vec::new();
-            let fast = if m.custom
-                && let Some(opts) = lib.options.get(&m.slug).filter(|opts| !opts.is_empty())
-            {
-                opts.iter().any(|d| {
+            let custom_opts = if m.custom {
+                lib.options.get(&m.slug).filter(|opts| !opts.is_empty())
+            } else {
+                None
+            };
+            if let Some(opts) = custom_opts {
+                let fast = opts.iter().any(|d| {
                     d.id == "fastMode"
-                        || (d.id == "serviceTier"
+                        || (!d.toggle
+                            && d.id == "serviceTier"
                             && d.choices
                                 .iter()
                                 .any(|c| c.id == "fast" || c.label == "Fast"))
-                })
+                });
+                if fast {
+                    capabilities.push("Fast mode");
+                }
+                if opts.iter().any(|d| d.id == "thinking") {
+                    capabilities.push("Thinking");
+                }
+                if opts.iter().any(|d| {
+                    !d.toggle
+                        && matches!(
+                            d.id.as_str(),
+                            "reasoningEffort" | "effort" | "reasoning" | "variant"
+                        )
+                }) {
+                    capabilities.push("Reasoning");
+                }
             } else {
-                p.controls
-                    .get(self.model_option_source(p, &m.slug))
-                    .is_some_and(|c| c.fast)
-            };
-            if fast
-                || (!m.custom
-                    && p.driver_name() == "Claude"
-                    && p.selection_for(&m.slug, &Selection::default())
-                        .supports_fast(p.driver_name()))
-            {
-                capabilities.push("Fast mode");
-            }
-            if !m.custom
-                && !m.missing
-                && m.slug != "auto"
-                && flags
-                && p.efforts_for(&m.slug).is_empty()
-            {
-                capabilities.push("No reasoning");
+                let source = self.model_option_source(p, &m.slug);
+                let fast = p.controls.get(source).is_some_and(|c| c.fast)
+                    || (!m.custom
+                        && p.driver_name() == "Claude"
+                        && p.selection_for(&m.slug, &Selection::default())
+                            .supports_fast(p.driver_name()));
+                if fast {
+                    capabilities.push("Fast mode");
+                }
+                let has_efforts = !m.missing && !p.efforts_for(source).is_empty();
+                let thinking = (p.driver_name() == "Pi" && has_efforts)
+                    || (!m.custom
+                        && !m.missing
+                        && p.driver_name() == "Claude"
+                        && m.slug.contains("haiku")
+                        && !has_efforts);
+                if thinking {
+                    capabilities.push("Thinking");
+                }
+                if has_efforts && p.driver_name() != "Pi" {
+                    capabilities.push("Reasoning");
+                }
             }
             line = line
                 .child(
@@ -941,7 +964,7 @@ impl Workspace {
                 }
                 if i.checked_add_signed(direction)
                     .and_then(|j| rows.get(j))
-                    .is_some_and(|r| r.group == m.group)
+                    .is_some_and(|r| r.group == m.group && r.hidden == m.hidden)
                 {
                     let name = p.name.clone();
                     let id = m.slug.clone();
@@ -1124,6 +1147,7 @@ impl Workspace {
             section.child(list)
         };
         if let Some(form) = adding {
+            let reveal_error = form.error.is_some() && form.reveal.get();
             section = section.child(
                 row()
                     .when(self.preferences.phone, |r| r.flex_col().items_start())
@@ -1135,7 +1159,7 @@ impl Workspace {
                         )
                         .relative()
                         .when_else(
-                            form.reveal.replace(false),
+                            !reveal_error && form.reveal.replace(false),
                             |s| s.child(self.provider_scroll_marker(false, true)),
                             |s| {
                                 s.children(self.provider_focus_marker(
@@ -1180,8 +1204,12 @@ impl Workspace {
             if let Some(e) = &form.error {
                 section = section.child(
                     small()
+                        .relative()
                         .mt(px(8.))
                         .text_color(rgb(0xf87171))
+                        .when(form.reveal.replace(false), |s| {
+                            s.child(self.provider_scroll_marker(false, true))
+                        })
                         .child(e.clone()),
                 );
             }

@@ -113,6 +113,7 @@ fn mobile_qr() -> impl IntoElement {
 pub(super) struct Discovery {
     pub(super) from_settings: bool,
     pub(super) importing: Option<u64>,
+    pub(super) installs: Vec<String>,
     pub(super) scroll: ScrollHandle,
     list_scroll: ScrollHandle,
     controls: RefCell<HashMap<SharedString, FocusHandle>>,
@@ -125,6 +126,8 @@ pub(super) struct Discovery {
     error: Option<String>,
     truncated: bool,
     hide_usage: bool,
+    usage_toggled: bool,
+    usage_persisted: bool,
     reviewing: bool,
     phone: bool,
 }
@@ -219,7 +222,11 @@ impl Discovery {
             return "Importing…".into();
         }
         if self.selected.is_empty() {
-            return "Start".into();
+            return if self.from_settings {
+                "Done".into()
+            } else {
+                "Start".into()
+            };
         }
         let added = self
             .projects
@@ -231,8 +238,11 @@ impl Discovery {
             })
             .count();
         match added {
+            0 if self.from_settings => "Import threads".into(),
             0 => "Import threads and start".into(),
+            1 if self.from_settings => "Import 1 project".into(),
             1 => "Import 1 project and start".into(),
+            n if self.from_settings => format!("Import {n} projects"),
             n => format!("Import {n} projects and start"),
         }
     }
@@ -246,13 +256,43 @@ impl Workspace {
             reviewing: true,
             ..Default::default()
         };
-        // The settings link opens the page just past its headline action.
         self.preferences
             .discovery
-            .control(&"all".into(), cx)
+            .control(&"welcome-back".into(), cx)
             .focus(window, cx);
         self.find_projects();
     }
+
+    pub(super) fn cancel_welcome_to_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.discovery.importing.is_some() {
+            return;
+        }
+        self.welcome = false;
+        self.preferences.discovery = Default::default();
+        self.preferences.more = false;
+        self.preferences.install = None;
+        self.preferences.codex_login = None;
+        self.act(Act::Settings("Projects"), window, cx);
+    }
+
+    pub(super) fn refresh_welcome_projects(&mut self) {
+        let from_settings = self.preferences.discovery.from_settings;
+        let discovery = &mut self.preferences.discovery;
+        discovery.projects = None;
+        discovery.sources.clear();
+        discovery.selected.clear();
+        discovery.toggled.clear();
+        discovery.error = None;
+        discovery.truncated = false;
+        if from_settings {
+            self.find_projects();
+        }
+    }
+
     fn history_sources(&self) -> Vec<String> {
         ["Claude", "Codex", "Pi"]
             .into_iter()
@@ -260,26 +300,44 @@ impl Workspace {
                 self.state
                     .providers
                     .iter()
-                    .any(|p| p.driver_name() == name && self.provider_enabled(&p.name))
+                    .any(|p| p.driver_name() == name && self.welcome_agent_enabled(&p.name))
             })
             .map(str::to_owned)
             .collect()
     }
-    fn find_with_usage_preference(&mut self) {
-        if !self.preferences.discovery.hide_usage {
-            for source in self.history_sources() {
-                self.state
-                    .options
-                    .preferences
-                    .entry(format!("usage.show.{source}"))
-                    .or_insert_with(|| "true".into());
-            }
+
+    pub(super) fn persist_usage_preference(&mut self) {
+        let d = &self.preferences.discovery;
+        if d.from_settings || d.usage_persisted {
+            return;
+        }
+        if self.state.options.onboarded
+            && self.pref_on("usage.reviewed", false)
+            && !d.usage_toggled
+        {
+            return;
+        }
+        let sources = self.history_sources();
+        if sources.is_empty() {
+            return;
+        }
+        let allow = !d.hide_usage;
+        for source in sources {
             self.state
                 .options
                 .preferences
-                .insert("usage.reviewed".into(), "true".into());
-            self.save_settings();
+                .insert(format!("usage.show.{source}"), allow.to_string());
         }
+        self.state
+            .options
+            .preferences
+            .insert("usage.reviewed".into(), "true".into());
+        self.preferences.discovery.usage_persisted = true;
+        self.save_settings();
+    }
+
+    fn find_with_usage_preference(&mut self) {
+        self.persist_usage_preference();
         self.find_projects();
     }
 
@@ -311,11 +369,10 @@ impl Workspace {
             .flat_map(|(_, p)| p.sessions.iter().copied())
             .collect();
         if sessions.is_empty() {
-            let review = discovery.from_settings;
-            self.finish_welcome(w, cx);
-            if review {
-                self.leave_conversation(true);
-                self.act(Act::Home, w, cx);
+            if discovery.from_settings {
+                self.cancel_welcome_to_settings(w, cx);
+            } else {
+                self.finish_welcome(w, cx);
             }
             return;
         }
@@ -495,6 +552,12 @@ impl Workspace {
             .strip_suffix(&filename)
             .unwrap_or_default()
             .to_owned();
+        let (dir_prefix, sep) = if let Some(stripped) = prefix.strip_suffix(['/', '\\']) {
+            let sep = &prefix[stripped.len()..];
+            (stripped.to_owned(), sep.to_owned())
+        } else {
+            (prefix, String::new())
+        };
         let label = item
             .repository
             .as_ref()
@@ -510,19 +573,24 @@ impl Workspace {
                     .child(label),
             );
         }
-        line = line.child(
-            row()
-                .min_w_0()
-                .font_family(if cfg!(target_os = "macos") {
-                    "Menlo"
-                } else {
-                    "DejaVu Sans Mono"
-                })
-                .text_size(px(if nested { 12. } else { 11. }))
-                .when(!nested, |s| s.text_color(self.dim()))
-                .child(div().min_w_0().truncate().child(prefix))
-                .child(div().flex_none().max_w_full().truncate().child(filename)),
-        );
+        if nested || item.repository.is_some() {
+            line = line.child(
+                row()
+                    .min_w_0()
+                    .font_family(if cfg!(target_os = "macos") {
+                        "Menlo"
+                    } else {
+                        "DejaVu Sans Mono"
+                    })
+                    .text_size(px(if nested { 12. } else { 11. }))
+                    .when(!nested, |s| s.text_color(self.dim()))
+                    .when(!dir_prefix.is_empty(), |s| {
+                        s.child(div().min_w_0().truncate().child(dir_prefix))
+                    })
+                    .when(!sep.is_empty(), |s| s.child(div().flex_none().child(sep)))
+                    .child(div().flex_none().max_w_full().truncate().child(filename)),
+            );
+        }
         self.settings_click(format!("history-entry-{i}"), cx, move |this, _, _| {
             let d = &mut this.preferences.discovery;
             if d.importing.is_none() && !d.selected.remove(&i) {
@@ -678,7 +746,25 @@ impl Workspace {
             d.sources.clone()
         };
         if sources.is_empty() && d.projects.is_none() && d.error.is_none() {
-            return None;
+            if !d.from_settings {
+                return None;
+            }
+            return Some(
+                row()
+                    .min_h(px(40.))
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(self.dim())
+                            .child("Enable Claude Code, Codex, or Pi to scan session history."),
+                    )
+                    .child(
+                        self.settings_click("retry", cx, |this, _, _| this.find_projects())
+                            .tab_index(0)
+                            .child("Rescan"),
+                    ),
+            );
         }
         let labels = sources
             .iter()
@@ -732,7 +818,12 @@ impl Workspace {
                                 .child("Find my projects"))
                     )
                     .child(
-                        self.settings_control("usage",cx,|this,_,_| this.preferences.discovery.hide_usage^=true)
+                        self.settings_control("usage",cx,|this,_,_| {
+                            let d = &mut this.preferences.discovery;
+                            d.hide_usage ^= true;
+                            d.usage_toggled = true;
+                            d.usage_persisted = false;
+                        })
                             .ml(px(32.)).py(px(4.)).h_auto().min_h(px(28.))
                             .gap(px(12.)).justify_start().text_size(px(12.)).line_height(px(16.))
                             .whitespace_normal().font_weight(FontWeight::NORMAL).text_color(self.dim())
@@ -750,13 +841,43 @@ impl Workspace {
                 .child("Scan limit reached. Some projects or conversations may be missing.")
         };
         if total == 0 {
-            return d.truncated.then(limit);
+            if d.truncated {
+                return Some(limit());
+            }
+            if d.from_settings {
+                return Some(
+                    row()
+                        .min_h(px(40.))
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(self.dim())
+                                .child(format!("No existing {sources} projects found.")),
+                        )
+                        .child(
+                            self.settings_click("retry", cx, |this, _, _| this.find_projects())
+                                .tab_index(0)
+                                .child("Rescan"),
+                        ),
+                );
+            }
+            return None;
         }
         let count = d.selected.len();
-        let label = match count {
-            0 => "Import projects and their threads".to_owned(),
-            1 => "Import 1 project and its threads".to_owned(),
-            n => format!("Import {n} projects and their threads"),
+        let added = items
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                d.selected.contains(i) && !self.state.projects.iter().any(|q| q.path == p.folder)
+            })
+            .count();
+        let label = match (count, added) {
+            (0, _) => "Import projects and their threads".to_owned(),
+            (1, 0) => "Import threads from 1 project".to_owned(),
+            (n, 0) => format!("Import threads from {n} projects"),
+            (_, 1) => "Import 1 project and its threads".to_owned(),
+            (_, n) => format!("Import {n} projects and their threads"),
         };
         let partial =
             count > 0 && count < total && d.selected != d.defaults(&self.state.projects, true);
@@ -806,8 +927,6 @@ impl Workspace {
                     self.settings_click("review", cx, |this, _, _| {
                         let d = &mut this.preferences.discovery;
                         d.reviewing ^= true;
-                        d.toggled.clear();
-                        d.list_scroll = ScrollHandle::new();
                     })
                     .tab_index(0)
                     .px(px(7.))
@@ -851,7 +970,8 @@ impl Workspace {
                                 let caption = if all { "Select all" } else { "Select none" };
                                 let disabled = d.importing.is_some()
                                     || (if all { count == total } else { count == 0 });
-                                self.settings_click(caption, cx, move |this, _, _| {
+                                let over = self.over();
+                                self.settings_control(caption, cx, move |this, _, _| {
                                     if !disabled {
                                         this.preferences.discovery.selected = if all {
                                             (0..total).collect()
@@ -865,6 +985,7 @@ impl Workspace {
                                 .h(px(if narrow { 28. } else { 24. }))
                                 .px(px(8.))
                                 .text_size(px(if narrow { 14. } else { 12. }))
+                                .when(!disabled, |s| s.hover(move |s| s.bg(over)))
                                 .when(disabled, |s| s.opacity(0.5).cursor_default())
                                 .child(caption)
                             })),

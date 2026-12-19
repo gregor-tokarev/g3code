@@ -52,7 +52,7 @@ impl Workspace {
         }
         let glyph = match name {
             "Muse Code" => "Muse",
-            "Grok Build" => "cursor",
+            "Grok Build" => "grok",
             _ => name,
         };
         let logo = provider_icon(glyph).size(px(size));
@@ -94,7 +94,11 @@ impl Workspace {
             plan: previous.plan,
             ..agent.selection_for(id, saved)
         };
-        if self.selected.is_none() {
+        if self.selected.is_none()
+            || self
+                .current()
+                .is_some_and(|t| t.unsent && !self.provider_enabled(&self.selection.provider))
+        {
             self.selection = self.state.options.selection.clone();
         }
     }
@@ -121,11 +125,47 @@ impl Workspace {
         {
             self.select_agent_model(&next, None);
         }
+        if !enabled
+            && self.current().is_some_and(|t| t.unsent)
+            && self.selection.provider == name
+        {
+            if self.provider_enabled(&self.state.options.selection.provider) {
+                self.selection = self.state.options.selection.clone();
+            } else if let Some(next) = self.picker_providers().first() {
+                self.selection = Selection {
+                    permission: self.selection.permission.clone(),
+                    plan: self.selection.plan,
+                    ..next.selection_for("", &self.selection)
+                };
+            }
+        }
         self.save_settings();
+        if self.welcome
+            && matches!(self.driver_for(name), "Claude" | "Codex" | "Pi")
+            && self.preferences.discovery.importing.is_none()
+            && self.preferences.discovery.scanning.is_none()
+            && self.preferences.discovery.projects.is_some()
+        {
+            self.refresh_welcome_projects();
+        }
     }
 
     fn ready_to_use(&self, agent: &api::Provider) -> bool {
         agent.installed && (agent.ready || !matches!(agent.driver_name(), "Codex" | "Claude"))
+    }
+
+    pub(super) fn welcome_agent_enabled(&self, name: &str) -> bool {
+        let key = format!("agent.{name}");
+        if self.state.options.preferences.contains_key(&key) || self.state.options.onboarded {
+            self.provider_enabled(name)
+        } else if PRIMARY.contains(&name) {
+            self.state
+                .providers
+                .iter()
+                .any(|p| p.name == name && self.ready_to_use(p))
+        } else {
+            self.provider_enabled(name)
+        }
     }
 
     pub(in crate::ui) fn setup_agent(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -136,7 +176,10 @@ impl Workspace {
             .any(|p| p.name == name && self.ready_to_use(p))
         {
             self.configure_agent(name, true);
-            self.preferences.install = None;
+            self.preferences.discovery.installs.retain(|n| n != name);
+            if self.preferences.install.as_deref() == Some(name) {
+                self.preferences.install = self.preferences.discovery.installs.first().cloned();
+            }
         } else if name == "Codex"
             && self.client.local.is_some()
             && self
@@ -145,11 +188,47 @@ impl Workspace {
                 .iter()
                 .any(|p| p.name == name && p.installed)
         {
-            self.preferences.install = None;
+            self.preferences.discovery.installs.retain(|n| n != name);
+            if self.preferences.install.as_deref() == Some(name) {
+                self.preferences.install = self.preferences.discovery.installs.first().cloned();
+            }
             self.begin_codex_login(None, cx);
         } else {
+            self.preferences.discovery.installs.clear();
             self.preferences.install = Some(name.into());
         }
+    }
+
+    fn setup_all_agents(&mut self, cx: &mut Context<Self>) {
+        let mut pending = Vec::new();
+        for &name in PRIMARY {
+            if self
+                .state
+                .providers
+                .iter()
+                .any(|p| p.name == name && self.ready_to_use(p))
+            {
+                if !self.welcome_agent_enabled(name) {
+                    self.configure_agent(name, true);
+                }
+            } else if name == "Codex"
+                && self.client.local.is_some()
+                && self
+                    .state
+                    .providers
+                    .iter()
+                    .any(|p| p.name == name && p.installed)
+            {
+                if self.preferences.codex_login.is_none() {
+                    self.begin_codex_login(None, cx);
+                }
+            } else {
+                pending.push(name.to_owned());
+            }
+        }
+        self.preferences.install = pending.first().cloned();
+        self.preferences.discovery.installs = pending;
+        self.request(Request::RefreshProviders);
     }
 
     pub(super) fn first_use_button(
@@ -192,7 +271,7 @@ impl Workspace {
             .providers
             .iter()
             .find(|p| p.name == name && p.installed);
-        let is_enabled = self.provider_enabled(name);
+        let is_enabled = self.welcome_agent_enabled(name);
         let ready = agent.is_some_and(|p| self.ready_to_use(p)) && is_enabled;
         if name == "Codex"
             && let Some(login) = &self.preferences.codex_login
@@ -289,7 +368,7 @@ impl Workspace {
             .state
             .providers
             .iter()
-            .filter(|p| this.ready_to_use(p) && this.provider_enabled(&p.name))
+            .filter(|p| this.ready_to_use(p) && this.welcome_agent_enabled(&p.name))
             .map(|p| p.name.clone())
             .collect::<Vec<_>>();
         if !this.state.options.onboarded {
@@ -315,6 +394,7 @@ impl Workspace {
                 .preferences
                 .insert("agents.configured".into(), "true".into());
         }
+        this.persist_usage_preference();
         if let Some(name) = enabled
             .iter()
             .find(|n| **n == this.state.options.selection.provider)
@@ -340,11 +420,15 @@ impl Workspace {
 
     pub(super) fn focus_welcome_setup(&self, window: &mut Window, cx: &mut Context<Self>) {
         let page = &self.preferences.discovery;
+        if page.from_settings {
+            page.control(&"welcome-back".into(), cx).focus(window, cx);
+            return;
+        }
         let pending: Vec<&str> = PRIMARY
             .iter()
             .copied()
             .filter(|name| {
-                !self.provider_enabled(name)
+                !self.welcome_agent_enabled(name)
                     || !self
                         .state
                         .providers
@@ -367,7 +451,7 @@ impl Workspace {
             .state
             .providers
             .iter()
-            .filter(|p| self.ready_to_use(p) && self.provider_enabled(&p.name))
+            .filter(|p| self.ready_to_use(p) && self.welcome_agent_enabled(&p.name))
             .count();
         let more = self.preferences.more;
         let narrow = window.viewport_size().width < px(640.);
@@ -376,7 +460,7 @@ impl Workspace {
             .iter()
             .copied()
             .filter(|n| {
-                !self.provider_enabled(n)
+                !self.welcome_agent_enabled(n)
                     || !self
                         .state
                         .providers
@@ -390,6 +474,16 @@ impl Workspace {
             agents =
                 agents.child(self.welcome_agent(name, Some(*name) == first, false, narrow, cx));
         }
+        let extra: Vec<&str> = EXTRA
+            .iter()
+            .copied()
+            .filter(|name| {
+                self.state
+                    .providers
+                    .iter()
+                    .any(|p| !p.custom && p.name == *name)
+            })
+            .collect();
         let foreground = self.fg();
         let mut expand = self
             .settings_control("more-agents", cx, |this, _, _| {
@@ -413,7 +507,7 @@ impl Workspace {
         if !more {
             expand = expand.child(
                 row().gap(px(8.)).opacity(0.6).children(
-                    EXTRA
+                    extra
                         .iter()
                         .chain(["ACP"].iter())
                         .map(|n| self.agent_logo(n, 14., true)),
@@ -426,7 +520,7 @@ impl Workspace {
             "chevron-down"
         })));
         if more {
-            for pair in EXTRA.chunks(if narrow { 1 } else { 2 }) {
+            for pair in extra.chunks(if narrow { 1 } else { 2 }) {
                 agents = agents.child(
                     row().gap(px(32.)).children(
                         pair.iter()
@@ -463,62 +557,132 @@ impl Workspace {
         for agent in self.state.providers.iter().filter(|p| p.custom) {
             agents = agents.child(self.welcome_agent(&agent.name, false, true, narrow, cx));
         }
-        if let Some(name) = &self.preferences.install {
-            let url = provider_url(name);
-            let installed = self
-                .state
-                .providers
+        let pending_installs: Vec<&str> = if !self.preferences.discovery.installs.is_empty() {
+            self.preferences
+                .discovery
+                .installs
                 .iter()
-                .any(|p| p.name == *name && p.installed);
-            let login = if name == "Claude" {
-                "claude auth login"
-            } else {
-                "codex login"
-            };
-            agents = agents.child(
-                self.settings_card()
-                    .p(px(12.))
-                    .gap(px(6.))
-                    .child(if installed {
-                        format!("Run {login} in your terminal, then rescan.")
-                    } else {
-                        format!("{name} is not installed.")
-                    })
+                .map(String::as_str)
+                .filter(|name| {
+                    !self
+                        .state
+                        .providers
+                        .iter()
+                        .any(|p| p.name == *name && self.ready_to_use(p))
+                })
+                .collect()
+        } else {
+            self.preferences
+                .install
+                .as_deref()
+                .into_iter()
+                .collect()
+        };
+        if !pending_installs.is_empty() {
+            let single = pending_installs.len() == 1;
+            let mut card = self.settings_card().p(px(12.)).gap(px(8.));
+            for (idx, name) in pending_installs.iter().enumerate() {
+                let url = provider_url(name);
+                let installed = self
+                    .state
+                    .providers
+                    .iter()
+                    .any(|p| p.name == *name && p.installed);
+                let login = if *name == "Claude" {
+                    "claude auth login"
+                } else {
+                    "codex login"
+                };
+                let instructions_id = if single {
+                    "instructions".to_owned()
+                } else {
+                    format!("instructions-{idx}")
+                };
+                let copy_id = if single {
+                    "copy-login".to_owned()
+                } else {
+                    format!("copy-login-{idx}")
+                };
+                let mut actions = row()
+                    .gap(px(8.))
+                    .flex_wrap()
                     .child(
-                        row()
-                            .gap(px(8.))
-                            .flex_wrap()
-                            .child(
-                                self.settings_button("instructions", cx, move |_, _, cx| {
-                                    cx.open_url(url)
-                                })
-                                .child(if installed {
-                                    "Sign-in instructions"
+                        self.settings_button(instructions_id, cx, move |_, _, cx| cx.open_url(url))
+                            .child(if single {
+                                if installed {
+                                    "Sign-in instructions".to_owned()
                                 } else {
-                                    "Installation instructions"
-                                }),
-                            )
-                            .when(installed, |s| {
-                                s.child(
-                                    self.border_button("copy-login", Act::Copy(login.into()), cx)
-                                        .child("Copy command"),
-                                )
+                                    "Installation instructions".to_owned()
+                                }
+                            } else if installed {
+                                format!("{name} sign-in instructions")
+                            } else {
+                                format!("Install {name}")
+                            }),
+                    )
+                    .when(installed, |s| {
+                        s.child(
+                            self.border_button(copy_id, Act::Copy(login.into()), cx)
+                                .child("Copy command"),
+                        )
+                    });
+                if single {
+                    actions = actions
+                        .child(
+                            self.settings_button("rescan", cx, |this, _, _| {
+                                this.preferences.install = None;
+                                this.preferences.discovery.installs.clear();
+                                this.request(Request::RefreshProviders);
                             })
-                            .child(
-                                self.settings_button("rescan", cx, |this, _, _| {
-                                    this.preferences.install = None;
-                                    this.request(Request::RefreshProviders);
-                                })
-                                .child("Rescan"),
-                            )
-                            .child(
-                                self.settings_click("cancel", cx, |this, _, _| {
-                                    this.preferences.install = None
-                                })
-                                .child("Cancel"),
-                            ),
-                    ),
-            );
+                            .child("Rescan"),
+                        )
+                        .child(
+                            self.settings_click("cancel", cx, |this, _, _| {
+                                this.preferences.install = None;
+                                this.preferences.discovery.installs.clear();
+                            })
+                            .child("Cancel"),
+                        );
+                }
+                card = card.child(
+                    col()
+                        .gap(px(6.))
+                        .when(idx > 0, |s| {
+                            s.pt(px(8.)).border_t_1().border_color(self.settings_line())
+                        })
+                        .child(if installed {
+                            format!("Run {login} in your terminal, then rescan.")
+                        } else {
+                            format!("{name} is not installed.")
+                        })
+                        .child(actions),
+                );
+            }
+            if !single {
+                card = card.child(
+                    row()
+                        .gap(px(8.))
+                        .pt(px(4.))
+                        .border_t_1()
+                        .border_color(self.settings_line())
+                        .child(
+                            self.settings_button("rescan", cx, |this, _, _| {
+                                this.preferences.install = None;
+                                this.preferences.discovery.installs.clear();
+                                this.request(Request::RefreshProviders);
+                            })
+                            .child("Rescan"),
+                        )
+                        .child(
+                            self.settings_click("cancel", cx, |this, _, _| {
+                                this.preferences.install = None;
+                                this.preferences.discovery.installs.clear();
+                            })
+                            .child("Cancel"),
+                        ),
+                );
+            }
+            agents = agents.child(card);
         }
         if !self.client.remote
             && let Some(command) = self.welcome_cli_row(narrow, cx)
@@ -562,18 +726,15 @@ impl Workspace {
             .when(show_setup_all, |s| {
                 s.child(
                     self.settings_button("all", cx, |this, _, cx| {
-                        for name in PRIMARY {
-                            if *name != "Codex" || this.preferences.codex_login.is_none() {
-                                this.setup_agent(name, cx);
-                            }
-                        }
-                        this.request(Request::RefreshProviders);
+                        this.setup_all_agents(cx);
                     })
                     .tab_index(0)
                     .when(narrow, |s| s.h(px(32.)).text_size(px(16.)))
                     .child("Set up all"),
                 )
             });
+        let d = &self.preferences.discovery;
+        let importing = d.importing.is_some();
         let mut content = col()
             .w_full()
             .max_w(px(768.))
@@ -590,6 +751,27 @@ impl Workspace {
                 56.
             }))
             .pb(px(24.))
+            .when(d.from_settings, |s| {
+                s.child(
+                    row().mb(px(12.)).child(
+                        self.settings_click("welcome-back", cx, move |this, w, cx| {
+                            if !importing {
+                                this.cancel_welcome_to_settings(w, cx);
+                            }
+                        })
+                        .tab_index(0)
+                        .track_focus(&d.control(&"welcome-back".into(), cx).tab_stop(!importing))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .ml(px(-8.))
+                        .gap(px(6.))
+                        .text_color(self.dim())
+                        .when(importing, |s| s.opacity(0.5).cursor_default())
+                        .child(icon("arrow-left").size(px(14.)))
+                        .child("Back to Settings"),
+                    ),
+                )
+            })
             .child(header)
             .child(
                 row()
@@ -614,7 +796,6 @@ impl Workspace {
                     )
                     .child(agents.when(narrow, |s| s.flex_none().w_full())),
             );
-        let d = &self.preferences.discovery;
         let show_projects = ready > 0 || d.from_settings;
         if show_projects {
             if let Some(projects) = self.welcome_projects(narrow, window, cx) {
@@ -628,11 +809,26 @@ impl Workspace {
                 ));
             }
         }
-        let importing = d.importing.is_some();
         let footer_actions = row()
             .flex_none()
             .gap(px(12.))
-            .when(ready == 0, |s| {
+            .when(d.from_settings, |s| {
+                s.child(
+                    self.settings_button("welcome-cancel", cx, move |this, w, cx| {
+                        if !importing {
+                            this.cancel_welcome_to_settings(w, cx);
+                        }
+                    })
+                    .tab_index(0)
+                    .track_focus(&d.control(&"welcome-cancel".into(), cx).tab_stop(!importing))
+                    .h(px(32.))
+                    .px(px(12.))
+                    .when(narrow, |s| s.h(px(36.)).text_size(px(16.)))
+                    .when(importing, |s| s.opacity(0.5).cursor_default())
+                    .child("Cancel"),
+                )
+            })
+            .when(ready == 0 && !d.from_settings, |s| {
                 s.child(
                     self.settings_control("skip", cx, Self::start_welcome)
                         .tab_index(0)
@@ -648,21 +844,21 @@ impl Workspace {
             })
             .child(
                 self.settings_control("start", cx, move |this, w, cx| {
-                    if ready > 0 && !importing {
+                    if (ready > 0 || this.preferences.discovery.from_settings) && !importing {
                         this.start_welcome(w, cx);
                     }
                 })
                 .tab_index(0)
                 .track_focus(
                     &d.control(&"start".into(), cx)
-                        .tab_stop(ready > 0 && !importing),
+                        .tab_stop((ready > 0 || d.from_settings) && !importing),
                 )
                 .h(px(32.))
                 .px(px(12.))
                 .when(narrow, |s| s.h(px(36.)).text_size(px(16.)))
                 .bg(self.settings_accent())
                 .text_color(rgb(0xffffff))
-                .when(ready == 0 || importing, |s| {
+                .when((ready == 0 && !d.from_settings) || importing, |s| {
                     s.opacity(0.64).cursor_default()
                 })
                 .child(d.start_label(&self.state.projects)),
@@ -694,7 +890,40 @@ impl Workspace {
                 .h(px(18.)).rounded(px(0.)).font_weight(FontWeight::NORMAL)
                 .underline().child("privacy policy."));
         content = content.child(footer).child(spacer()).child(notice);
+        let root_focus = d.control(&"welcome-page".into(), cx).tab_stop(false);
         col()
+            .id("welcome-root")
+            .track_focus(&root_focus)
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape"
+                    && this.preferences.dialog.is_none()
+                    && this.preferences.codex_login.is_none()
+                    && this.preferences.discovery.importing.is_none()
+                {
+                    if this.preferences.install.is_some()
+                        || !this.preferences.discovery.installs.is_empty()
+                    {
+                        this.preferences.install = None;
+                        this.preferences.discovery.installs.clear();
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        cx.notify();
+                    } else if this.preferences.discovery.from_settings {
+                        this.cancel_welcome_to_settings(w, cx);
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        cx.notify();
+                    } else if this.state.options.onboarded {
+                        this.welcome = false;
+                        this.preferences.discovery = Default::default();
+                        this.preferences.more = false;
+                        this.focus_composer(w, cx);
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        cx.notify();
+                    }
+                }
+            }))
             .size_full()
             .relative()
             .child(

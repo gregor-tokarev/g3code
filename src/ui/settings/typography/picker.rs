@@ -49,6 +49,7 @@ impl Control {
 
 pub(super) struct FontMenu {
     control: Control,
+    default_label: String,
     search: Option<Entity<InputState>>,
     options: Vec<String>,
     visible: Vec<usize>,
@@ -77,11 +78,21 @@ impl FontState {
 impl FontMenu {
     fn filter(&mut self, text: &str) {
         let query = text.trim().to_lowercase();
+        let default_lower = self.default_label.to_lowercase();
         self.visible = self
             .options
             .iter()
             .enumerate()
-            .filter_map(|(i, name)| name.to_lowercase().contains(&query).then_some(i))
+            .filter_map(|(i, name)| {
+                let matched = if name.is_empty() {
+                    query.is_empty()
+                        || default_lower.contains(&query)
+                        || "default".contains(&query)
+                } else {
+                    name.to_lowercase().contains(&query)
+                };
+                matched.then_some(i)
+            })
             .collect();
         self.index = Some(0);
         self.scroll.set_offset(Point::default());
@@ -195,14 +206,12 @@ impl Workspace {
         let bottom = unscale_px(w.viewport_size().height - bounds.bottom()) - margin;
         let above = bottom < desired && top > bottom;
         let max_height = (if above { top } else { bottom }).max(88.);
+        let default_label = control.label(self, "");
         let selected = control.value(self);
-        let index = if control.size {
-            options.iter().position(|s| s == &selected).unwrap_or(0)
-        } else {
-            0
-        };
+        let index = options.iter().position(|s| s == &selected).unwrap_or(0);
         let mut menu = FontMenu {
             control,
+            default_label,
             search,
             visible: (0..options.len()).collect(),
             options,

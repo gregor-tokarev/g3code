@@ -12,15 +12,15 @@ pub(super) const PERIODS: [(&str, usize); 4] = [
 const USAGE_PROVIDERS: [&str; 8] = [
     "Codex",
     "Claude",
-    "Grok Build (legacy ACP)",
     "Grok Build",
+    "Grok Build (legacy ACP)",
     "OpenCode",
     "Antigravity",
     "Pi",
     "Muse Code",
 ];
 
-fn provider_label(name: &str) -> &str {
+pub(super) fn provider_label(name: &str) -> &str {
     if name == "Claude" {
         "Claude Code"
     } else {
@@ -415,17 +415,15 @@ impl Workspace {
             if view.model.take().is_none() {
                 self.dismiss_settings(window, cx);
             }
-        } else if view.model.is_some() {
-            return false;
         } else {
             let value = match command {
                 Some("usage.cost") => "Cost",
                 Some("usage.tokens") => "Tokens",
                 Some("usage.limits") => "Limits",
-                Some("usage.period.day") => PERIODS[0].0,
-                Some("usage.period.week") => PERIODS[1].0,
-                Some("usage.period.month") => PERIODS[2].0,
-                Some("usage.period.quarter") => PERIODS[3].0,
+                Some("usage.period.day") if view.metric != Metric::Limits => PERIODS[0].0,
+                Some("usage.period.week") if view.metric != Metric::Limits => PERIODS[1].0,
+                Some("usage.period.month") if view.metric != Metric::Limits => PERIODS[2].0,
+                Some("usage.period.quarter") if view.metric != Metric::Limits => PERIODS[3].0,
                 Some("usage.open") => {
                     self.dismiss_settings(window, cx);
                     cx.notify();
