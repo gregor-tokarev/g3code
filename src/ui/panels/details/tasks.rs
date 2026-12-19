@@ -194,6 +194,14 @@ impl Workspace {
         let header = self.task_heading("Automations").child(
             row()
                 .id("manage-scheduled-tasks")
+                .relative()
+                .when(
+                    self.panel_state
+                        .details
+                        .keyboard
+                        .highlighted(Stop::ManageAutomations),
+                    |s| s.child(self.detail_ring(0., false)),
+                )
                 .aria_label("Manage scheduled tasks")
                 .size(px(24.))
                 .rounded(px(6.))
@@ -211,7 +219,7 @@ impl Workspace {
             .id("thread-automations")
             .max_h(px(216.))
             .overflow_y_scroll();
-        let clock_24 = self.preference("time-format", "System default") == "24-hour";
+        let clock_24 = self.uses_24_hour_clock();
         let now = now();
         let thread_id = thread.id;
         for task in &thread.tasks {
@@ -315,6 +323,14 @@ impl Workspace {
                     .child(
                         row()
                             .id(format!("run-automation-{id}"))
+                            .relative()
+                            .when(
+                                self.panel_state
+                                    .details
+                                    .keyboard
+                                    .highlighted(Stop::RunAutomation(id)),
+                                |s| s.child(self.detail_ring(0., false)),
+                            )
                             .aria_label(format!("Run {title} now"))
                             .size(px(24.))
                             .flex_none()
@@ -336,6 +352,14 @@ impl Workspace {
                     .child(
                         self.toggle_track(enabled)
                             .id(format!("toggle-automation-{id}"))
+                            .relative()
+                            .when(
+                                self.panel_state
+                                    .details
+                                    .keyboard
+                                    .highlighted(Stop::ToggleAutomation(id)),
+                                |s| s.child(self.detail_ring(0., false)),
+                            )
                             .aria_label(format!("{toggle} {title}"))
                             .when(!can_toggle, |s| s.opacity(0.64))
                             .when(can_toggle, |s| {

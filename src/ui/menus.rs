@@ -127,13 +127,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 impl Workspace {
-    pub(super) fn use_24_hour(&self) -> bool {
-        self.preference("time-format", "System default") == "24-hour"
-    }
-
     fn format_snooze_hint(&self, hint: &str, wake: Option<i64>) -> String {
         use chrono::{Local, TimeZone};
-        if !self.use_24_hour() {
+        if !self.uses_24_hour_clock() {
             return hint.to_owned();
         }
         let Some(ts) = wake else {
@@ -581,6 +577,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if menu == Menu::FindHere
+            && self.panel.is_some()
+            && self.panel_sheet(window)
+            && self.panel != Some(Panel::Diff)
+        {
+            return;
+        }
         self.model_picker.side = side;
         self.prepare_thread_menu(menu, cx);
         self.folders.palette_query = false;
@@ -707,7 +710,7 @@ impl Workspace {
                 Field::CommitDiff => "Commit hash",
                 Field::Promote(_) => "Project name",
                 Field::Wake(_) => {
-                    self.custom_snooze.reset_dialog(self.use_24_hour());
+                    self.custom_snooze.reset_dialog(self.uses_24_hour_clock());
                     self.query.update(cx, |q, cx| {
                         q.set_value("2", window, cx);
                         q.set_placeholder("", window, cx);
@@ -937,6 +940,16 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
+                let files = match self.prepare_image_attachments(
+                    self.attachments.get(&id).cloned().unwrap_or_default(),
+                ) {
+                    Ok(files) => files,
+                    Err(error) => {
+                        self.toast = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
                 self.settings = Some("Scheduled tasks");
                 Act::Request(Request::Task(
                     id,
@@ -946,7 +959,7 @@ impl Workspace {
                             agent_origin: false,
                             id: Id::new_v4(),
                             text: self.reply_prompt(id, &prompt),
-                            files: self.attachments.get(&id).cloned().unwrap_or_default(),
+                            files,
                             selection: self.selection.clone(),
                         },
                     ),
@@ -2070,6 +2083,9 @@ impl Workspace {
                         );
                         if !t.running && t.has_completed_run == Some(true) {
                             add("circle", "Mark unread", "", Act::MarkUnread(id));
+                        }
+                        if !t.running {
+                            add("git-fork", "Fork thread", "", Act::Fork(id, None));
                         }
                         add("folder", "Move to project…", "", Act::Menu(M::Move(id)));
                         if !header {

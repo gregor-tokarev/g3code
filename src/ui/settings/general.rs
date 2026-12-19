@@ -194,8 +194,6 @@ impl RowSelect {
 }
 
 impl Workspace {
-    // Wired by Wave 2 clock callsites (timeline, tasks, scheduled, usage, snooze).
-    #[allow(dead_code)]
     pub(in crate::ui) fn uses_24_hour_clock(&self) -> bool {
         match self.preference("time-format", "System default") {
             "24-hour" => true,

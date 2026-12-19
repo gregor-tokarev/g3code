@@ -102,12 +102,16 @@ pub(in crate::ui::settings) struct Clock {
 }
 
 impl Clock {
-    pub(in crate::ui::settings) fn for_time(time: NaiveTime) -> Self {
+    pub(in crate::ui::settings) fn for_time(time: NaiveTime, twenty_four: bool) -> Self {
         let value = Local::now().date_naive().and_time(time);
         Self {
             before: time.to_string(),
             value,
-            first: [time.hour() % 12, time.minute(), time.hour() / 12],
+            first: [
+                part(value, 0, twenty_four),
+                time.minute(),
+                part(value, 2, twenty_four),
+            ],
             focus: Focus::Time(0),
             months: None,
             offset: [0.; 3],
@@ -119,7 +123,7 @@ impl Clock {
     }
 
     // Escape first undoes a preview. A second press closes the picker.
-    pub(in crate::ui::settings) fn revert_time(&mut self) -> bool {
+    pub(in crate::ui::settings) fn revert_time(&mut self, twenty_four: bool) -> bool {
         let Ok(time) = self.before.parse::<NaiveTime>() else {
             return false;
         };
@@ -127,7 +131,11 @@ impl Clock {
             return false;
         }
         self.value = self.value.date().and_time(time);
-        self.first = [time.hour() % 12, time.minute(), time.hour() / 12];
+        self.first = [
+            part(self.value, 0, twenty_four),
+            time.minute(),
+            part(self.value, 2, twenty_four),
+        ];
         self.offset = [0.; 3];
         true
     }

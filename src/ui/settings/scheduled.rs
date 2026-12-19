@@ -320,7 +320,7 @@ impl Workspace {
             }
             None => template.map_or(Timing::Fixed, |t| t.2),
         };
-        let twenty_four = self.preference("time-format", "System default") == "24-hour";
+        let twenty_four = self.uses_24_hour_clock();
         if !twenty_four && let Ok(v) = NaiveTime::parse_from_str(&time, "%H:%M") {
             time = v.format("%I:%M %p").to_string();
         }

@@ -204,10 +204,6 @@ fn wakes(presets: &[Preset], now: DateTime<Local>, twenty_four: bool) -> Vec<Wak
 }
 
 impl Workspace {
-    pub(super) fn snooze_twenty_four(&self) -> bool {
-        self.preference("time-format", "System default") == "24-hour"
-    }
-
     fn snooze_presets(&self) -> Vec<Preset> {
         let source = self.preference(KEY, "");
         if let Some(editor) = &self.preferences.snooze_rows
@@ -225,7 +221,7 @@ impl Workspace {
             })
             .unwrap_or_else(|| candidates()[..5].to_vec());
         let now = Local::now();
-        let twenty_four = self.snooze_twenty_four();
+        let twenty_four = self.uses_24_hour_clock();
         presets.sort_by_key(|p| p.wake(now, twenty_four).map_or(i64::MAX, |w| w.time / 60));
         presets
     }
@@ -234,7 +230,7 @@ impl Workspace {
         let mut entries = wakes(
             &self.snooze_presets(),
             Local::now(),
-            self.snooze_twenty_four(),
+            self.uses_24_hour_clock(),
         )
         .into_iter()
         .map(|w| (w.label, w.when, Some(w.time)))
@@ -273,7 +269,7 @@ impl Workspace {
     fn settle_snooze_rows(&mut self) {
         let mut presets = self.snooze_presets();
         let now = Local::now();
-        let twenty_four = self.snooze_twenty_four();
+        let twenty_four = self.uses_24_hour_clock();
         presets.sort_by_key(|p| p.wake(now, twenty_four).map_or(i64::MAX, |w| w.time / 60));
         if self
             .preferences
@@ -332,10 +328,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let twenty_four = self.snooze_twenty_four();
+        let twenty_four = self.uses_24_hour_clock();
         if let Some((_, clock)) = &mut self.preferences.snooze_clock {
             match key {
-                "escape" if clock.revert_time() => {}
+                "escape" if clock.revert_time(twenty_four) => {}
                 "escape" => self.close_snooze_clock(false),
                 "enter" | "space" => self.close_snooze_clock(true),
                 _ => clock.time_key(key, window.modifiers().shift, twenty_four),
@@ -523,7 +519,7 @@ impl Workspace {
             p.time = clock.time();
         }
         let now = Local::now();
-        let twenty_four = self.snooze_twenty_four();
+        let twenty_four = self.uses_24_hour_clock();
         let edited = self.snooze_changed();
         let reset = edited.then(|| {
             self.settings_click("reset-snooze", cx, |this, window, cx| {

@@ -2315,7 +2315,7 @@ impl Workspace {
     ) -> Stateful<Div> {
         static TABULAR: std::sync::LazyLock<FontFeatures> =
             std::sync::LazyLock::new(|| FontFeatures(vec![("tnum".into(), 1)].into()));
-        let is_24h = self.preference("time-format", "System default") == "24-hour";
+        let is_24h = self.uses_24_hour_clock();
         let (clock, tooltip) = cached_timestamp(timestamp, is_24h);
         small()
             .id(format!("clock-{scope}-{id}"))
@@ -2506,7 +2506,7 @@ impl Workspace {
                 m.text.clone(),
                 cx,
             ));
-            if !side && !thread.running && !m.imported {
+            if !side && !thread.running {
                 tools = tools.child(control(
                     "git-fork",
                     Act::Fork(thread.id, Some(m.id)),

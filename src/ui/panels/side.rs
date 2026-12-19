@@ -729,6 +729,14 @@ impl Workspace {
             self.act(Act::Settings("Providers"), window, cx);
             return;
         }
+        let files = match self.prepare_image_attachments(files) {
+            Ok(files) => files,
+            Err(error) => {
+                self.toast = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let text = self.reply_prompt(id, &text);
         let prompt = api::Prompt {
             agent_origin: false,
@@ -1315,12 +1323,8 @@ impl Workspace {
                     })
             })
             .aria_label("Choose model and reasoning effort");
-        let glyph = match selection.permission {
-            Permission::Supervised => "lock",
-            Permission::FullAccess => "shield-off",
-            Permission::Auto => "shield-check",
-            Permission::AcceptEdits => "pen-line",
-        };
+        let (glyph, description) = Self::permission_mode(&selection.permission);
+        let permission_tip = self.permission_tooltip(&selection.permission);
         let permissions = self
             .button(
                 "side-permission",
@@ -1349,7 +1353,8 @@ impl Workspace {
             )
             .when(!resting && permission_text, |s| s.child(permission))
             .aria_label("Permissions")
-            .tooltip(move |w, cx| Tooltip::new(format!("Permissions: {permission}")).build(w, cx));
+            .aria_description(description)
+            .tooltip(move |w, cx| Tooltip::new(permission_tip.clone()).build(w, cx));
         let mut composer = col()
             .relative()
             .child(picker_anchor(&side.composer, self.completing(id)))

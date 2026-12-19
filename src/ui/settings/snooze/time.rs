@@ -35,7 +35,7 @@ impl Workspace {
         let Some(preset) = self.snooze_presets().get(index).copied() else {
             return false;
         };
-        let twenty_four = self.snooze_twenty_four();
+        let twenty_four = self.uses_24_hour_clock();
         let max_part = if twenty_four { 1 } else { 2 };
         let time = preset.time;
         let previous = self.preferences.snooze_digit.take();
@@ -108,7 +108,7 @@ impl Workspace {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let twenty_four = self.snooze_twenty_four();
+        let twenty_four = self.uses_24_hour_clock();
         let mut parts =
             row()
                 .pl(px(9.))
@@ -195,8 +195,10 @@ impl Workspace {
                     .child(icon("clock").size(px(14.)).text_color(self.fg()))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         trigger.focus(w, cx);
-                        this.preferences.snooze_clock =
-                            Some((index, scheduled::Clock::for_time(time)));
+                        this.preferences.snooze_clock = Some((
+                            index,
+                            scheduled::Clock::for_time(time, this.uses_24_hour_clock()),
+                        ));
                         cx.stop_propagation();
                         cx.notify();
                     })),

@@ -160,10 +160,7 @@ impl Workspace {
                 let expired = !enabled && matches!(task.schedule.after(now()), Ok(None));
                 let running = Some(task.prompt.id) == t.active_turn;
                 let busy = t.running || !t.queue.is_empty() || t.section == Section::Archived;
-                let timing = panels::schedule_label(
-                    &task.schedule,
-                    self.preference("time-format", "System default") == "24-hour",
-                );
+                let timing = panels::schedule_label(&task.schedule, self.uses_24_hour_clock());
                 let timing = if matches!(task.schedule, Schedule::FixedTime { .. }) {
                     format!("{timing} {}", self.task_time_zone())
                 } else {

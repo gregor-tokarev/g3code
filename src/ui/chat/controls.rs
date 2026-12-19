@@ -1433,30 +1433,9 @@ impl Workspace {
         phone: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let glyph = match self.composer_selection().permission {
-            Permission::Supervised => "lock",
-            Permission::FullAccess => "shield-off",
-            Permission::Auto => "shield-check",
-            Permission::AcceptEdits => "pen-line",
-        };
-        let label_text = match self.composer_selection().permission {
-            Permission::Supervised => {
-                "Permissions: Supervised. Ask before commands and file changes."
-            }
-            Permission::FullAccess => "Permissions: Full access. Run without asking for approval.",
-            Permission::AcceptEdits => {
-                "Permissions: Auto-accept edits. Ask before running commands."
-            }
-            Permission::Auto => "Permissions: Auto. Let the agent decide when to ask.",
-        };
-        let key = self.binding("composer.permissions");
-        let tooltip = if !compact {
-            label_text.to_owned()
-        } else if key.is_empty() {
-            "Permissions".to_owned()
-        } else {
-            format!("Permissions · {}", shortcuts::label(key))
-        };
+        let permission = &self.composer_selection().permission;
+        let (glyph, description) = Self::permission_mode(permission);
+        let tooltip = self.permission_tooltip(permission);
         self.with_hint(
             self.button("access", Act::Menu(Menu::Permissions), cx),
             "access",
@@ -1496,9 +1475,10 @@ impl Workspace {
                 .size(px(if compact { 12. } else { 16. })),
         )
         .when(label, |s| {
-            s.child(self.desktop_label(self.composer_selection().permission.label()))
+            s.child(self.desktop_label(permission.label()))
         })
         .aria_label("Permissions")
+        .aria_description(description)
     }
 
     pub(super) fn context_strip(
