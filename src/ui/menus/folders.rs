@@ -137,6 +137,7 @@ pub(in crate::ui) struct FolderBrowser {
 }
 
 fn anchored_path(path: &str) -> bool {
+    let path = path.trim();
     path.starts_with('/') || path.starts_with("~/") || relative_path(path)
 }
 
@@ -186,39 +187,6 @@ fn folder_label(name: &str, width: Pixels, window: &Window) -> Div {
     div().overflow_hidden().whitespace_nowrap().child(label)
 }
 
-// Prefer exact, prefix, word boundary, substring, then ordered subsequence matches.
-fn rank(value: &str, query: &str) -> Option<usize> {
-    if query.is_empty() || value == query {
-        return Some(0);
-    }
-    // The desktop search counts positions in UTF-16, including in names
-    // with accented letters and supplementary characters.
-    let penalty = value
-        .encode_utf16()
-        .count()
-        .saturating_sub(query.encode_utf16().count())
-        .min(64);
-    if value.starts_with(query) {
-        return Some(1000 + penalty);
-    }
-    if let Some(i) = value.char_indices().find_map(|(i, c)| {
-        (" -_.".contains(c) && value[i + 1..].starts_with(query)).then_some(i + 1)
-    }) {
-        return Some(2000 + 2 * value[..i].encode_utf16().count() + penalty);
-    }
-    if let Some(i) = value.find(query) {
-        return Some(3000 + 2 * value[..i].encode_utf16().count() + penalty);
-    }
-    let mut rest = value;
-    let mut score = 4000 + penalty;
-    for (index, ch) in query.chars().enumerate() {
-        let (gap, tail) = rest.split_once(ch)?;
-        score += gap.encode_utf16().count() * if index == 0 { 2 } else { 4 };
-        rest = tail;
-    }
-    Some(score)
-}
-
 fn retain_common_prefix(prefix: &mut String, other: impl Iterator<Item = char>) {
     let bytes = prefix
         .chars()
@@ -264,6 +232,7 @@ impl FolderBrowser {
     }
 
     fn resolve(&self, path: &str) -> Option<String> {
+        let path = path.trim();
         if path.starts_with('/') || path.starts_with("~/") {
             Some(path.to_owned())
         } else if relative_path(path) {
@@ -315,7 +284,6 @@ impl FolderBrowser {
         } else {
             query.to_lowercase()
         };
-        let mut choices = Vec::new();
         let mut rows = Vec::new();
         self.exact = None;
         if self.parent().is_some() {
@@ -337,16 +305,11 @@ impl FolderBrowser {
                 }
                 if filter.is_empty() {
                     rows.push(entry.clone());
-                } else {
-                    // A decomposed accent on disk can match both "Cafe" and
-                    // "Café". Rank the original spelling and NFC separately.
-                    let raw = rank(&entry.to_lowercase(), &typed);
-                    let composed = (entry != &name || self.leaf != query)
-                        .then(|| rank(&name.to_lowercase(), &filter))
-                        .flatten();
-                    if let Some(score) = raw.into_iter().chain(composed).min() {
-                        choices.push((score, entry));
-                    }
+                } else if entry.to_lowercase().starts_with(&typed)
+                    || name.to_lowercase().starts_with(&filter)
+                {
+                    // Preserve the server's alphabetical directory ordering.
+                    rows.push(entry.clone());
                 }
             }
             self.exact = match equivalents.as_slice() {
@@ -357,13 +320,24 @@ impl FolderBrowser {
                     .cloned(),
             };
         }
-        choices.sort_by_key(|choice| choice.0);
-        rows.extend(choices.into_iter().map(|(_, s)| s.clone()));
         let mut sizes = vec![size(px(0.), px(32.)); rows.len() + 2];
         sizes[0].height = px(FolderBrowser::HEADING);
         sizes[rows.len() + 1].height = px(8.);
         self.sizes = Rc::new(sizes);
         self.rows = Rc::new(rows);
+    }
+
+    fn first_prefix_match(&self) -> Option<usize> {
+        if self.leaf.is_empty() {
+            return None;
+        }
+        let typed = self.leaf.to_lowercase();
+        let prefix = normalized(&self.leaf).to_lowercase();
+        self.rows.iter().position(|name| {
+            name != ".."
+                && (name.to_lowercase().starts_with(&typed)
+                    || normalized(name).to_lowercase().starts_with(&prefix))
+        })
     }
 
     fn needs_creation(&self) -> bool {
@@ -412,9 +386,39 @@ fn github_owner(owner: &str, allow_underscore: bool) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || (allow_underscore && c == b'_'))
 }
 
+const INVALID_CLONE_URL_HELP: &str =
+    "Enter an HTTPS, HTTP, SSH, or file:// Git repository URL, or a local path starting with / or ~/.";
+
+fn is_valid_clone_source(source: &str) -> bool {
+    let source = source.trim();
+    if source.is_empty() || source.chars().any(char::is_control) || source.contains("::") {
+        return false;
+    }
+    if source.starts_with('/') || source.starts_with("~/") {
+        return true;
+    }
+    if source.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = source.strip_prefix("git@") {
+        return rest
+            .split_once(':')
+            .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty());
+    }
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" | "http" | "ssh" => url.host_str().is_some_and(|h| !h.is_empty()),
+        "file" => !url.path().is_empty(),
+        _ => false,
+    }
+}
+
 // The confirmation view keeps the pasted text as the title. Only the URL
 // in its second line and the suggested directory use the resolved remote.
 fn clone_remote(input: &str) -> String {
+    let input = input.trim();
     if let Some((owner, repo)) = input.split_once('/')
         && github_owner(owner, false)
         && !repo.is_empty()
@@ -428,7 +432,20 @@ fn clone_remote(input: &str) -> String {
     let Ok(mut url) = url::Url::parse(input) else {
         return input.into();
     };
-    if url.scheme() != "https" || input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if url.scheme() == "file" {
+        if !input.chars().any(char::is_control)
+            && !input.contains("::")
+            && let Ok(path) = url.to_file_path()
+            && let Some(path) = path.to_str()
+            && anchored_path(path)
+        {
+            return path.to_owned();
+        }
+        return input.into();
+    }
+    if !matches!(url.scheme(), "https" | "http")
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return input.into();
     }
     let host = url.host_str().unwrap_or_default();
@@ -495,7 +512,10 @@ fn clone_path(source: &str, by_host: bool) -> String {
     } else {
         path.split(['?', '#']).next().unwrap_or_default()
     };
-    if by_host && let Some(relative) = host_clone_path(host, path, scp) {
+    if by_host
+        && !matches!(scheme, Some(("file", _)))
+        && let Some(relative) = host_clone_path(host, path, scp)
+    {
         return relative;
     }
     // Flat suggestions keep URI escapes and the literal # in SSH paths.
@@ -648,7 +668,17 @@ impl Workspace {
             }
             return;
         }
+        let value = value.trim().to_owned();
         let url = clone_remote(&value);
+        if !is_valid_clone_source(&url) {
+            self.project_notice(
+                "Invalid repository URL",
+                INVALID_CLONE_URL_HELP.into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let relative = clone_path(&url, self.pref_on("clone-into-host", false));
         let target = format!("{}{relative}", self.project_root());
         self.menu = Some(Menu::Field(Field::Project));
@@ -670,7 +700,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if path.is_empty()
-            && (self.menu == Some(Menu::Field(Field::Project))
+            && ((self.menu == Some(Menu::Field(Field::Project)) && self.folders.origin.is_none())
                 || self.menu == Some(Menu::Palette) && self.folders.palette_query)
         {
             if self.back_menu.is_empty() {
@@ -689,10 +719,12 @@ impl Workspace {
                 self.browse_path(path);
             }
             Some(Menu::Field(Field::Project))
-                if !anchored_path(path) && self.folders.origin.is_none() =>
+                if !anchored_path(path)
+                    && self.folders.origin.is_none()
+                    && self.back_menu.is_empty() =>
             {
-                // Editing away a path prefix temporarily returns to command
-                // search. Retain the original source view for Backspace.
+                // Editing away a path prefix in the root palette returns to
+                // command search. Inside Add project -> Local folder, stay scoped.
                 self.folders.palette_query = true;
                 self.menu = Some(Menu::Palette);
             }
@@ -718,6 +750,7 @@ impl Workspace {
         self.cursor = usize::MAX;
         let folders = &mut self.folders;
         folders.submit_on_load = false;
+        let path = path.trim();
         // Preserve what the user typed in the input until they navigate.
         let root;
         let path = if !cfg!(windows) && path.starts_with("//") {
@@ -745,6 +778,7 @@ impl Workspace {
                 None if directory.starts_with('.') => {
                     folders.error = Some("Relative paths require an active project.".into())
                 }
+                None if path.is_empty() && folders.origin.is_some() => {}
                 None => folders.error = Some("Enter a folder path starting with ~/ or /.".into()),
             }
         }
@@ -854,7 +888,11 @@ impl Workspace {
                 self.folder_tab(shift, window, cx);
                 return true;
             }
-            return matches!(key, "enter" | "space" | "up" | "down" | "home" | "end");
+            if matches!(key, "up" | "down") {
+                self.query.update(cx, |q, cx| q.focus(window, cx));
+            } else {
+                return matches!(key, "enter" | "space" | "home" | "end");
+            }
         }
         if self.focus.is_focused(window) && self.folders.scroll.max_offset().y > px(1.) {
             // A scrollbar press leaves focus between Add and the list.
@@ -887,7 +925,9 @@ impl Workspace {
             let submit = buttons.submit.is_focused(window);
             let chooser = buttons.chooser.is_focused(window);
             let back = buttons.back.is_focused(window);
-            if submit || chooser || back {
+            if chooser && matches!(key, "up" | "down") {
+                self.query.update(cx, |q, cx| q.focus(window, cx));
+            } else if submit || chooser || back {
                 match key {
                     "enter" | "space" if submit => self.submit_folder(cx),
                     "enter" | "space" if chooser => self.pick_project_path(window, cx),
@@ -964,6 +1004,14 @@ impl Workspace {
                         });
                         cx.notify();
                     }
+                } else if let Some(index) = self.folders.first_prefix_match() {
+                    // Repeated Tab on an ambiguous prefix keeps focus in the
+                    // path input and highlights the first matching candidate
+                    // instead of moving focus onto Create & Add.
+                    self.menu_navigated = true;
+                    self.cursor = index;
+                    self.folders.reveal(index);
+                    cx.notify();
                 } else if self.folders.loading.is_none() {
                     self.folder_tab(false, window, cx);
                 }
@@ -1032,7 +1080,7 @@ impl Workspace {
         });
         let input = self.query.read(cx).focus_handle(cx);
         let mut order = vec![&input];
-        if can_submit {
+        if can_submit && !matches!(menu, Menu::Field(Field::Project | Field::Clone(_))) {
             order.push(&buttons.submit);
         }
         let list = &self.area_focus.navigation["project-results"];
@@ -1107,8 +1155,9 @@ impl Workspace {
             folders.submit_on_load = true;
             return;
         }
-        let leaf = folders.exact.as_ref().unwrap_or(&folders.leaf);
-        let Some(path) = folders.resolve(&format!("{}{leaf}", folders.directory)) else {
+        let leaf = folders.exact.as_deref().unwrap_or(folders.leaf.trim());
+        let raw = format!("{}{leaf}", folders.directory.trim_start());
+        let Some(path) = folders.resolve(raw.trim()) else {
             return;
         };
         let create = folders.needs_creation();
@@ -1116,6 +1165,7 @@ impl Workspace {
     }
 
     fn open_project_path(&mut self, path: String, create: bool, cx: &mut Context<Self>) {
+        let path = path.trim().to_owned();
         let folders = &mut self.folders;
         if folders.submitting.is_some() {
             return;
@@ -1182,23 +1232,30 @@ impl Workspace {
                         self.toast = Some(error.clone());
                     } else {
                         let cloning = folders.origin.is_some();
-                        self.project_sources.push_failure(
+                        let message = if cloning
+                            && error == "Enter an HTTPS or SSH Git repository URL"
+                        {
+                            INVALID_CLONE_URL_HELP.into()
+                        } else {
+                            error.clone()
+                        };
+                        self.project_notice(
                             if cloning {
                                 "Clone failed"
                             } else {
                                 "Failed to add project"
                             },
-                            if !cloning && error.starts_with("Cannot create ") {
-                                "Failed to mutate project.".into()
-                            } else {
-                                error.clone()
-                            },
+                            message,
+                            cx,
                         );
                         return true;
                     }
                     folders.error = Some(error.clone());
                     return true;
                 }
+                self.project_sources
+                    .failures
+                    .retain(|failure| failure.title == "Action failed");
                 self.act(Act::Dismiss, window, cx);
                 if let api::Event::CreatedProject(_, warning) = event {
                     self.project_warning = warning.clone();
@@ -1282,9 +1339,17 @@ impl Workspace {
                         );
                     }
                     Ok(None) => {
-                        // Returning focus to the input would let Enter submit
-                        // the path the user just cancelled in the system dialog.
-                        this.focus_folder_footer(window, cx);
+                        // Leave visible focus on "Open in Files" instead of an
+                        // invisible footer container, without letting Enter
+                        // submit the path cancelled in the native dialog.
+                        let buttons = this.folders.controls.get_or_insert_with(|| FolderControls {
+                            back: cx.focus_handle(),
+                            submit: cx.focus_handle(),
+                            chooser: cx.focus_handle(),
+                            name_option: 0,
+                        });
+                        buttons.chooser.focus(window, cx);
+                        cx.notify();
                         return;
                     }
                     _ => {
@@ -1748,11 +1813,12 @@ impl Workspace {
                 row()
                     .h(px(100.))
                     .justify_center()
+                    .px(px(16.))
                     .text_color(self.dim())
                     .child(if github {
                         "Enter a repository path and press Enter to look it up."
                     } else {
-                        "Enter a Git clone URL and press Enter to continue."
+                        "Enter an HTTPS, HTTP, SSH, or file:// Git URL, or a local / or ~/ path."
                     }),
             );
         }
@@ -1896,7 +1962,15 @@ impl Workspace {
         let failures = &self.project_sources.failures;
         let failure = failures.last()?;
         let tracked_folder = failure.title == "Failed to add folder";
-        let multiline = tracked_folder || failure.title == "Action failed";
+        let multiline = tracked_folder
+            || matches!(
+                failure.title,
+                "Action failed"
+                    | "Clone failed"
+                    | "Failed to add project"
+                    | "Repository lookup failed"
+                    | "Invalid repository URL"
+            );
         let copied = failure.copied.is_some();
         let copy_label = if copied { "Copied error" } else { "Copy error" };
         let surface = if self.state.options.light {
