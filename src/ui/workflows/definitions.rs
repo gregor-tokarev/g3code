@@ -188,11 +188,11 @@ impl Workspace {
                     .child(small().font_weight(weight()).text_color(rgb(0xff5252)).child("The file on disk does not load. The last version that did keeps running."))
                     .child(small().text_color(self.dim()).child(error.clone())));
             }
-            let height = 16. + 20. * (d.input.read(cx).value().matches('\n').count() + 1) as f32;
             return panel.child(
-                div()
+                col()
+                    .flex_1()
                     .min_h_0()
-                    .h(px(height))
+                    .w_full()
                     .bg(self.surface())
                     .pl(px(2.))
                     .child(

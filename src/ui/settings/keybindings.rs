@@ -32,7 +32,89 @@ impl Workspace {
         }]
     }
 
+    fn when_valid(&self, id: BindingId) -> bool {
+        if self.preferences.keys.has_invalid_when(id) {
+            return false;
+        }
+        let when = self
+            .preferences
+            .keys
+            .expression(id)
+            .unwrap_or_else(|| self.when_for(id));
+        Condition::parse(when).is_ok()
+    }
+
+    pub(in crate::ui) fn keybindings_find_key(
+        &mut self,
+        k: &Keystroke,
+        primary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings != Some("Keybindings")
+            || !primary
+            || k.modifiers.alt
+            || k.modifiers.shift
+            || !k.key.eq_ignore_ascii_case("f")
+            || self.preferences.dialog.is_some()
+            || self.preferences.picker.is_some()
+            || self.theme_editor_open()
+            || self.preferences.keys.open()
+        {
+            return false;
+        }
+        let Some(field) = self.preferences.inputs.get("key-search").cloned() else {
+            return false;
+        };
+        let search_focused = field.read(cx).focus_handle(cx).is_focused(window);
+        if !search_focused
+            && (self.preferences.input_focused(window, cx)
+                || self
+                    .settings_search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+        {
+            return false;
+        }
+        field.update(cx, |q, cx| {
+            q.focus(window, cx);
+            q.select_all(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    pub(in crate::ui) fn settings_global_shortcut(
+        &mut self,
+        k: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings.is_none()
+            || self.preferences.dialog_visible()
+            || self.preferences.picker.is_some()
+            || self.preferences.keys.open()
+            || self.theme_editor_open()
+            || self.recording.is_some()
+        {
+            return false;
+        }
+        match self.bound_command(&shortcuts::chord(k), window, cx) {
+            Some("palette.open") => {
+                self.act(Act::Menu(Menu::Palette), window, cx);
+                true
+            }
+            Some("navigation.back") => {
+                self.dismiss_settings(window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn binding_save(&self, id: BindingId, enabled: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let enabled = enabled && self.when_valid(id);
         let phone = self.preferences.phone;
         let accent = self.settings_accent();
         self.settings_control(format!("key-save-{id}"), cx, move |this, _, _| {
@@ -282,6 +364,7 @@ pub(in crate::ui) struct KeyEditor {
     pub(in crate::ui) refocused: Option<BindingId>,
     pub(in crate::ui) cancelled_new: bool,
     expressions: HashMap<BindingId, String>,
+    pub(super) invalid_when: HashSet<BindingId>,
     targets: HashMap<BindingId, FocusHandle>,
     focus_handlers: Vec<Subscription>,
     conditions: HashMap<BindingId, (FocusHandle, std::rc::Rc<std::cell::Cell<Pixels>>)>,
@@ -298,6 +381,7 @@ impl KeyEditor {
     pub(in crate::ui) fn reload_rows(&mut self, changed: &HashSet<BindingId>) {
         self.keys.retain(|id, _| !changed.contains(id));
         self.expressions.retain(|id, _| !changed.contains(id));
+        self.invalid_when.retain(|id| !changed.contains(id));
         if self.menu.is_some_and(|id| changed.contains(&id))
             || self
                 .condition
@@ -320,17 +404,23 @@ impl KeyEditor {
         self.menu = None;
         self.cursor = None;
         self.command_list = None;
-        self.condition = None;
+        if let Some(edit) = self.condition.take() {
+            self.invalid_when.remove(&edit.id);
+        }
     }
     pub(in crate::ui) fn reset_row(&mut self, id: BindingId) {
         self.close();
         self.cancel_key(id);
         self.expressions.remove(&id);
+        self.invalid_when.remove(&id);
         if id == BindingId::NEW {
             self.cancelled_new = false;
             self.adding = false;
             self.command = None;
         }
+    }
+    pub(in crate::ui) fn has_invalid_when(&self, id: BindingId) -> bool {
+        self.invalid_when.contains(&id)
     }
     pub(in crate::ui) fn cancel_key(&mut self, id: BindingId) {
         self.refocused = None;
@@ -433,10 +523,11 @@ fn shortcut_label(key: &str) -> String {
 impl Workspace {
     pub(in crate::ui) fn binding_dirty(&self, id: BindingId) -> bool {
         let editor = &self.preferences.keys;
-        editor
-            .keys
-            .get(&id)
-            .is_some_and(|key| key != self.key_for(id))
+        editor.has_invalid_when(id)
+            || editor
+                .keys
+                .get(&id)
+                .is_some_and(|key| key != self.key_for(id))
             || editor
                 .expression(id)
                 .is_some_and(|value| value != self.when_for(id))
@@ -825,7 +916,9 @@ impl Workspace {
                 target.is_focused(window) || recording || condition_focused,
                 |s| s.opacity(1.),
             ))
-            .when(dirty, |s| s.child(self.binding_save(id, true, cx)))
+            .when(dirty, |s| {
+                s.child(self.binding_save(id, self.when_valid(id), cx))
+            })
             .child(chord);
         let title_id = format!("binding-title-{id}");
         let heading = row()

@@ -46,7 +46,6 @@ pub(in crate::ui) fn default_condition(id: &str) -> &'static str {
         | "thread.previous"
         | "thread.next"
         | "theme.editor"
-        | "editor.favorite"
         | "workspace.focusNext"
         | "workspace.focusPrevious"
         | "terminal.toggle"
@@ -56,14 +55,16 @@ pub(in crate::ui) fn default_condition(id: &str) -> &'static str {
         | "rightPanel.toggleMaximized"
         | "" => "",
         "rightPanel.new" => "rightPanelOpen && !terminalFocus",
-        s if s.starts_with("thread.jump.") => "!modelPickerOpen && isDesktop",
+        s if s.starts_with("thread.jump.") => "!modelPickerOpen && isDesktop && !terminalFocus",
         s if s.starts_with("preview.") => "previewFocus",
         s if s.starts_with("usage.") && s != "usage.open" => "usagePageOpen",
         "terminal.previousMac" | "terminal.nextMac" => "terminalFocus && isMac",
         "terminal.previous" | "terminal.next" => "terminalFocus && !isMac",
         s if s.starts_with("terminal.") => "terminalFocus",
         "chat.find" => "!terminalFocus && !previewFocus",
-        "view.zoomIn" | "view.zoomInPlus" | "view.zoomOut" | "view.resetZoom" => "!previewFocus",
+        "view.zoomIn" | "view.zoomInPlus" | "view.zoomOut" | "view.resetZoom" => {
+            "!terminalFocus && !previewFocus"
+        }
         "thread.undo" => "!terminalFocus && !editableFocus",
         _ => "!terminalFocus",
     }
@@ -196,12 +197,15 @@ impl Parser<'_> {
             let node = self.or(depth + 1)?;
             return self.take(")").then_some(node).ok_or(());
         }
+        self.text = self.text.trim_start();
         let n = self
             .text
             .bytes()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'.' | b'-'))
             .count();
-        if n == 0 || !self.text.as_bytes()[0].is_ascii_alphabetic() {
+        if n == 0
+            || !(self.text.as_bytes()[0].is_ascii_alphabetic() || self.text.as_bytes()[0] == b'_')
+        {
             return Err(());
         }
         let (name, tail) = self.text.split_at(n);

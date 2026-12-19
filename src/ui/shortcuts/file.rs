@@ -67,13 +67,31 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 
 impl BindingFile {
     fn remember(&mut self, options: &Options) {
-        self.legacy.clone_from(&options.keybindings);
-        self.rules.clone_from(&options.shortcut_rules);
+        self.legacy = options
+            .keybindings
+            .iter()
+            .filter(|(id, _)| rules::editable(id))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.rules = options
+            .shortcut_rules
+            .iter()
+            .filter(|rule| rules::editable(&rule.command))
+            .cloned()
+            .collect();
     }
 
     fn restore(&self, options: &mut Options) {
-        options.keybindings.clone_from(&self.legacy);
-        options.shortcut_rules.clone_from(&self.rules);
+        // Only restore keybindings managed by keybindings.json; preserve
+        // project-action.* and non-editable bindings from the live snapshot.
+        options.keybindings.retain(|id, _| !rules::editable(id));
+        options
+            .keybindings
+            .extend(self.legacy.iter().map(|(k, v)| (k.clone(), v.clone())));
+        options
+            .shortcut_rules
+            .retain(|rule| !rules::editable(&rule.command));
+        options.shortcut_rules.extend(self.rules.iter().cloned());
     }
 
     fn display(&self, options: &mut Options) {

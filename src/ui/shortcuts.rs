@@ -518,28 +518,8 @@ pub(super) fn binding_label(id: &str, fallback: &'static str) -> &'static str {
     }
 }
 
-pub(super) fn chord(k: &Keystroke) -> String {
-    let mut parts = Vec::new();
-    let mods = k.modifiers;
-    if if cfg!(target_os = "macos") {
-        mods.platform
-    } else {
-        mods.control
-    } {
-        parts.push("Mod");
-    }
-    if cfg!(target_os = "macos") && mods.control {
-        parts.push("Ctrl");
-    }
-    if !cfg!(target_os = "macos") && mods.platform {
-        parts.push("Super");
-    }
-    if mods.alt {
-        parts.push("Alt");
-    }
-    // On X11 GPUI consumes Shift when it turns a key into a symbol.
-    // T3 records the unshifted key and the modifier separately.
-    let shift_pair = match k.key.as_str() {
+fn shift_pair(key: &str) -> Option<&'static str> {
+    match key {
         "!" => Some("1"),
         "@" => Some("2"),
         "#" => Some("3"),
@@ -561,16 +541,128 @@ pub(super) fn chord(k: &Keystroke) -> String {
         ":" => Some(";"),
         "\"" => Some("'"),
         _ => None,
-    };
-    if mods.shift || shift_pair.is_some() {
+    }
+}
+
+pub(super) fn chord(k: &Keystroke) -> String {
+    let mut parts = Vec::new();
+    let mods = k.modifiers;
+    if if cfg!(target_os = "macos") {
+        mods.platform
+    } else {
+        mods.control
+    } {
+        parts.push("Mod");
+    }
+    if cfg!(target_os = "macos") && mods.control {
+        parts.push("Ctrl");
+    }
+    if !cfg!(target_os = "macos") && mods.platform {
+        parts.push("Super");
+    }
+    if mods.alt {
+        parts.push("Alt");
+    }
+    // On X11 GPUI consumes Shift when it turns a key into a symbol.
+    // T3 records the unshifted key and the modifier separately.
+    let pair = shift_pair(&k.key);
+    if mods.shift || pair.is_some() {
         parts.push("Shift");
     }
-    let mut key = shift_pair.unwrap_or(&k.key).to_string();
+    let raw = if k.key == " " { "space" } else { k.key.as_str() };
+    let mut key = pair.unwrap_or(raw).to_string();
     if let Some(first) = key.get_mut(..1) {
         first.make_ascii_uppercase();
     }
     parts.push(&key);
     parts.join("+")
+}
+
+fn recordable_chord(k: &Keystroke) -> Option<String> {
+    let raw = if k.key == " " {
+        "space".to_owned()
+    } else {
+        k.key.to_ascii_lowercase()
+    };
+    if raw.is_empty()
+        || raw.chars().any(char::is_whitespace)
+        || matches!(
+            raw.as_str(),
+            "meta"
+                | "control"
+                | "ctrl"
+                | "shift"
+                | "alt"
+                | "option"
+                | "super"
+                | "cmd"
+                | "command"
+                | "platform"
+                | "win"
+                | "windows"
+                | "altgraph"
+                | "fn"
+                | "capslock"
+                | "caps_lock"
+                | "numlock"
+                | "num_lock"
+                | "scrolllock"
+                | "scroll_lock"
+                | "dead"
+                | "unidentified"
+        )
+    {
+        return None;
+    }
+    let is_function_key = raw
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    let known_key = raw.chars().count() == 1
+        || is_function_key
+        || matches!(
+            raw.as_str(),
+            "space"
+                | "escape"
+                | "esc"
+                | "enter"
+                | "return"
+                | "tab"
+                | "backspace"
+                | "delete"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "arrowup"
+                | "arrowdown"
+                | "arrowleft"
+                | "arrowright"
+                | "insert"
+        );
+    if !known_key {
+        return None;
+    }
+    let has_modifier = k.modifiers.control
+        || k.modifiers.platform
+        || k.modifiers.alt
+        || k.modifiers.shift
+        || shift_pair(&k.key).is_some();
+    if !has_modifier && !is_function_key {
+        return None;
+    }
+    Some(chord(k))
+}
+
+fn is_rich_text_bold_shortcut(k: &Keystroke) -> bool {
+    k.key.eq_ignore_ascii_case("b")
+        && (k.modifiers.control || k.modifiers.platform)
+        && !k.modifiers.alt
+        && !k.modifiers.shift
 }
 
 pub(super) fn platform_chord(key: &str) -> std::borrow::Cow<'_, str> {
@@ -711,6 +803,9 @@ impl Workspace {
     }
 
     pub(super) fn set_binding(&mut self, id: BindingId, key: String) {
+        if self.preferences.keys.has_invalid_when(id) {
+            return;
+        }
         let when = self
             .preferences
             .keys
@@ -771,20 +866,38 @@ impl Workspace {
             } else {
                 self.preferences.keys.restore_focus(id, window, cx);
             }
-        } else if k.key == "tab" && self.preferences.keys.refocused != Some(id) {
+        } else if k.key == "tab"
+            && !k.modifiers.control
+            && !k.modifiers.platform
+            && !k.modifiers.alt
+        {
             self.recording = None;
+            self.preferences.keys.refocused = None;
             if k.modifiers.shift {
                 window.focus_prev(cx);
             } else {
                 window.focus_next(cx);
             }
-        } else {
-            self.preferences.keys.draft(id, chord(k));
+        } else if let Some(recorded) = recordable_chord(k) {
+            self.preferences.keys.draft(id, recorded);
             if id != BindingId::NEW && !self.binding_dirty(id) {
                 self.recording = None;
                 self.preferences.keys.cancel_key(id);
             }
         }
+    }
+
+    fn rich_composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.settings.is_none()
+            && self.menu.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && (self
+                .queue_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                || self.side_input_focused(window, cx))
     }
 
     fn condition_met(&self, command: &str, text: &str, window: &Window, cx: &App) -> bool {
@@ -805,6 +918,9 @@ impl Workspace {
                     && self.focus.is_focused(window)
                     && self.settings.is_none()
                     && self.menu.is_none()
+                    && self.inbox.is_none()
+                    && self.workflows.is_none()
+                    && !self.welcome
             }
             "rightPanelOpen" => self.panel.is_some(),
             "previewOpen" => self.panel == Some(Panel::Browser),
@@ -937,14 +1053,38 @@ impl Workspace {
             "palette.open" => Act::Menu(Menu::Palette),
             "editor.favorite" if self.current().is_some() => Act::OpenFolder,
             "chat.new" | "chat.newAlternate" => Act::NewDefault,
-            "chat.newLocal" => Act::New(self.current().and_then(|t| t.project)),
+            "chat.newLocal" => {
+                if self.state.projects.is_empty() {
+                    return None;
+                }
+                let project = match self.current() {
+                    Some(t) => t.project,
+                    None => Some(self.home_project()?),
+                };
+                if project.is_none() && self.state.scratch_workspace_root.is_none() {
+                    return None;
+                }
+                Act::New(project)
+            }
             "chat.newWithoutProject" if self.state.scratch_workspace_root.is_some() => {
                 Act::New(None)
             }
             "sidebar.toggle"
                 if k.modifiers.control
                     && self.console.is_some()
-                    && self.focus.is_focused(window) =>
+                    && self.focus.is_focused(window)
+                    && self.settings.is_none()
+                    && self.menu.is_none()
+                    && self.inbox.is_none()
+                    && self.workflows.is_none()
+                    && !self.welcome =>
+            {
+                return None;
+            }
+            "sidebar.toggle"
+                if self.pref_on("rich-text", true)
+                    && is_rich_text_bold_shortcut(k)
+                    && self.rich_composer_focused(window, cx) =>
             {
                 return None;
             }
@@ -1019,7 +1159,10 @@ impl Workspace {
             "composer.previousWorktree" => Act::Work(WorkspaceAction::UsePreviousCheckout(
                 self.previous_worktree()?,
             )),
-            "composer.workspace" if self.current()?.project.is_some() => {
+            "composer.workspace"
+                if self.current().is_some_and(|t| t.project.is_some())
+                    && !self.status.branch.is_empty() =>
+            {
                 Act::Menu(self.workspace_menu(self.current()?))
             }
             "chat.find" => Act::Menu(Menu::FindHere),
@@ -1086,7 +1229,12 @@ impl Workspace {
             "composer.model" => Act::Menu(Menu::Models),
             "composer.effort" => Act::Menu(Menu::Effort),
             "composer.permissions" => Act::Menu(Menu::Permissions),
-            "composer.branch" => Act::Menu(Menu::Branches),
+            "composer.branch"
+                if self.current().is_some_and(|t| t.project.is_some())
+                    && !self.status.branch.is_empty() =>
+            {
+                Act::Menu(Menu::Branches)
+            }
             "navigation.back" => Act::Back,
             "navigation.forward" => Act::Forward,
             "view.zoomIn" | "view.zoomInPlus" => Act::UiScale(1),

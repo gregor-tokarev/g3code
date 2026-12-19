@@ -426,9 +426,6 @@ impl Workspace {
         }
         match (primary, key) {
             (true, "s") if page.draft.is_some() => self.workflow_save(cx),
-            (true, "b") => self.act(Act::Sidebar, w, cx),
-            (true, "k") => self.act(Act::Menu(Menu::Palette), w, cx),
-            (true, ",") => self.act(Act::Settings("General"), w, cx),
             (true, "r") => self.workflow_send(Command::List),
             (_, "escape" | "[") if (key == "escape" || primary) && page.creating => {
                 page.creating = false;
