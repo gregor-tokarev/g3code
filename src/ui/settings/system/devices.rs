@@ -113,16 +113,10 @@ struct HostForm {
 impl HostForm {
     fn host(&self, cx: &App) -> Host {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        let target = read(&self.target);
-        let name = read(&self.name);
         Host {
             id: self.id,
-            name: if name.is_empty() {
-                target.clone()
-            } else {
-                name
-            },
-            target,
+            name: read(&self.name),
+            target: read(&self.target),
             identity: read(&self.identity),
             port: read(&self.port),
         }
@@ -132,6 +126,10 @@ impl HostForm {
 impl DeviceSettings {
     pub(in crate::ui::settings) fn close_menu(&mut self) -> bool {
         std::mem::take(&mut self.adding)
+    }
+
+    pub(in crate::ui::settings) fn clear_form(&mut self) {
+        self.form = None;
     }
 }
 
@@ -243,6 +241,10 @@ impl Workspace {
             form.status = Some(error.to_string());
             return;
         }
+        if !check && host.name.is_empty() {
+            form.status = Some("Enter a name for this host.".into());
+            return;
+        }
         if check {
             if form.pending.is_some() {
                 return;
@@ -299,7 +301,15 @@ impl Workspace {
         let existing = self
             .device_sources()
             .is_ok_and(|sources| sources.hosts.iter().any(|h| h.id == form.id));
-        let valid = form.host(cx).destination().is_ok() && form.pending.is_none();
+        let host = form.host(cx);
+        let destination = host.destination();
+        let has_name = !host.name.is_empty();
+        let busy = form.pending.is_some();
+        let can_test = destination.is_ok() && !busy;
+        let can_save = has_name && destination.is_ok() && !busy;
+        let has_ssh_input =
+            !host.target.is_empty() || !host.identity.is_empty() || !host.port.is_empty();
+        let validation_error = destination.as_ref().err().filter(|_| has_ssh_input);
         let field = |label: &'static str, field: &Entity<InputState>| {
             let focused = field.read(cx).focus_handle(cx).is_focused(window);
             col().min_w_0().child(label).child(
@@ -331,12 +341,23 @@ impl Workspace {
             this.preferences.dialog = None;
             this.preferences.devices.form = None;
         };
-        let status = if form.pending.is_some() {
-            "Checking environments…"
+        let (status, is_error): (String, bool) = if busy {
+            ("Checking environments…".into(), false)
+        } else if let Some(error) = validation_error {
+            (error.to_string(), true)
+        } else if let Some(status) = form.status.as_deref() {
+            (status.to_owned(), status != "Connection checks passed")
         } else {
-            form.status
-                .as_deref()
-                .unwrap_or("Check access before saving")
+            ("Check access before saving".into(), false)
+        };
+        let status_color = if is_error {
+            rgb(if self.state.options.light {
+                0xdc2626
+            } else {
+                0xff6467
+            })
+        } else {
+            self.dim()
         };
         let body = col()
             .p(px(24.))
@@ -402,17 +423,17 @@ impl Workspace {
                         small()
                             .min_w_0()
                             .flex_1()
-                            .text_color(self.dim())
-                            .child(status.to_owned()),
+                            .text_color(status_color)
+                            .child(status),
                     )
                     .child(
                         self.settings_button("device-check", cx, move |this, _, cx| {
-                            if valid {
+                            if !busy {
                                 this.submit_source(true, cx);
                             }
                         })
                         .font_weight(FontWeight::NORMAL)
-                        .when(!valid, |s| s.opacity(0.65).cursor_default())
+                        .when(!can_test, |s| s.opacity(0.65).cursor_default())
                         .child("Test connection"),
                     ),
             );
@@ -459,7 +480,7 @@ impl Workspace {
                     )
                     .child(
                         self.settings_click("device-save", cx, move |this, _, cx| {
-                            if valid {
+                            if !busy {
                                 this.submit_source(false, cx);
                             }
                         })
@@ -467,7 +488,7 @@ impl Workspace {
                         .px(px(12.))
                         .bg(self.settings_accent())
                         .text_color(rgb(0xffffff))
-                        .when(!valid, |s| s.opacity(0.55).cursor_default())
+                        .when(!can_save, |s| s.opacity(0.55).cursor_default())
                         .child("Save host"),
                     ),
             );

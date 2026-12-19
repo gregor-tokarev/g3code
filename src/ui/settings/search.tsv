@@ -54,18 +54,21 @@ Threads	Keep threads with a PR	pull request inactivity auto-settle merge close s
 Threads	Days of inactivity before auto-settle	thread timeout activity sidebar
 General	Thread notifications	notification sound alert completion input approval desktop
 General	In-app notifications	notification toast popup completion input approval failure
+General	Show usage consumed	usage limits bar progress fill drain remaining allowance percentage quota
 General	Language	locale translation english deutsch german español spanish français french português portuguese brasil brazilian chinese 中文 japanese 日本語 korean 한국어 russian русский swedish svenska sprache idioma langue 语言 言語 언어 язык
 General	Time format	timestamp clock locale system browser os 12 hour 24 hour
 Threads	Response streaming	output token paragraph buffered wait turn legacy
 Diffs & pull requests	Hide whitespace changes	diff ignore spaces edits default
 Diffs & pull requests	Default diff file state	collapsed expanded collapse expand files pull request pr code tab
 Diffs & pull requests	Diff layout	stacked split side by side unified inline view
-Diffs & pull requests	Open pull requests and changes panels proactively	proactive automatically open diff pull request pr right panel agent completion
+Diffs & pull requests	Open subagents, pull requests, and changes panels proactively	proactive automatically open subagent subagents agents diff pull request pr right panel agent completion
 Chat	Show skills in slash menu	command menu dollar $ slash /
 Chat	Rich text composer	composer rich text tiptap bold italic markdown styled wysiwyg
 Chat	Send shortcut	enter return command ctrl multiline prompt new line composer
+Chat	Resize image attachments	composer image photo screenshot scale shrink downsize limit 2000px 10 mb original size attachment
 Chat	Follow-up behavior	queue steer running turn send default behavior composer
 Chat	Open subagents and side chats in	subagent side chat linked thread click right panel side panel main view command ctrl middle click
+Chat	Open threads at your last message	opening threads scroll position top bottom jump last user message reply
 Maintenance	Provider update checks	installed cli versions newer available codex claude cursor grok fx kiro opencode
 Maintenance	Continue threads after restarts	resume running active interrupted work restart reboot machine crash desktop update automatically
 Maintenance	Keep awake while agents work	caffeinate sleep prevent stay awake power laptop lid inhibit

@@ -23,6 +23,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
         "None",
         "Environment identification",
     ),
+    ("usage-limits-show-used", "false", "Show usage consumed"),
     ("language", "en", "Language"),
     ("time-format", "System default", "Time format"),
     ("notifications", "Off", "Thread notifications"),
@@ -58,16 +59,26 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     (
         "proactive-diff",
         "false",
-        "Open pull requests and changes panels proactively",
+        "Open subagents, pull requests, and changes panels proactively",
     ),
     ("skills", "true", "Show skills in slash menu"),
     ("rich-text", "true", "Rich text composer"),
     ("send", "Enter", "Send shortcut"),
+    (
+        "resize-image-attachments",
+        "true",
+        "Resize image attachments",
+    ),
     ("follow-up", "Steer", "Follow-up behavior"),
     (
         "side-chat-view",
         "Side panel",
         "Open subagents and side chats in",
+    ),
+    (
+        "open-threads-at-last-user-message",
+        "false",
+        "Open threads at your last message",
     ),
     ("activity", "Show all", "Tool calls in chat"),
     (
@@ -125,6 +136,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
         "true",
         "Open pull requests in G3 Code",
     ),
+    ("use-devices", "false", "Use devices"),
 ];
 
 impl Workspace {
@@ -165,6 +177,8 @@ impl Workspace {
             Some(w),
             cx,
         );
+        #[cfg(target_os = "macos")]
+        cx.set_text_rendering_mode(TextRenderingMode::PlatformDefault);
         self.sync_ui_scale(w, cx);
         self.save_device_theme();
         self.save_settings();
