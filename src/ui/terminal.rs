@@ -538,15 +538,15 @@ fn color(c: vt100::Color, default: Rgba) -> Rgba {
 impl Workspace {
     pub(in crate::ui) fn sync_terminal_layout(&mut self) {
         let dir = self.client.recovery_dir.parent().map(std::path::Path::to_path_buf);
-        if !self.terminal_state.layout_loaded {
-            if let Some(dir) = &dir {
-                let layout = ensure_terminal_layout(Some(dir));
-                if self.terminal_state.height.is_none() {
-                    self.terminal_state.height = layout.height.map(|h| h.clamp(180., 2000.));
-                }
-                self.terminal_state.saved_layout = layout;
-                self.terminal_state.layout_loaded = true;
+        if !self.terminal_state.layout_loaded
+            && let Some(dir) = &dir
+        {
+            let layout = ensure_terminal_layout(Some(dir));
+            if self.terminal_state.height.is_none() {
+                self.terminal_state.height = layout.height.map(|h| h.clamp(180., 2000.));
             }
+            self.terminal_state.saved_layout = layout;
+            self.terminal_state.layout_loaded = true;
         }
         if self.selected != self.terminal_state.tracked_thread {
             self.terminal_state.tracked_thread = self.selected;

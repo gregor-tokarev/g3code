@@ -2558,7 +2558,7 @@ impl Workspace {
                 available
             };
             let wrap = self.diff_word_wrap();
-            let metrics = gutter::Layout::new(
+            let mut metrics = gutter::Layout::new(
                 gutter,
                 state,
                 self.code_line_height(),
@@ -2567,6 +2567,8 @@ impl Workspace {
                 window,
                 cx,
             );
+            metrics.occluded = self.settings.is_some()
+                || self.menu.is_some_and(|m| !matches!(m, Menu::FindHere));
             let comment_width = if primary
                 .as_ref()
                 .is_some_and(|p| gutter.single_column_files.contains_key(p.path()))

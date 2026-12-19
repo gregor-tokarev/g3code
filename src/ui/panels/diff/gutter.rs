@@ -131,6 +131,7 @@ pub(super) struct Layout {
     pub width: f32,
     pub rem: f32,
     pub inset: f32,
+    pub occluded: bool,
     column: f32,
     cell: f32,
     reflow: bool,
@@ -151,6 +152,7 @@ impl Layout {
                 width: 33.,
                 rem: 16.,
                 inset: 0.,
+                occluded: false,
                 column: 0.,
                 cell: 0.,
                 reflow: false,
@@ -240,6 +242,7 @@ impl Layout {
             width: wide.min(height + inset + 10.),
             rem: 12.,
             inset,
+            occluded: false,
             column: room,
             cell,
             reflow: wrap && state.mode() == DiffMode::Split,
@@ -269,6 +272,9 @@ impl Layout {
     pub fn overlay(self, child: impl IntoElement + 'static, header: bool) -> impl IntoElement {
         canvas(
             move |bounds, window, cx| {
+                if self.occluded {
+                    return;
+                }
                 let mut mask = window.content_mask();
                 mask.bounds.origin.x -= px(self.inset);
                 mask.bounds.size.width += px(self.inset);
