@@ -26,19 +26,6 @@ fn composer_menu_command(menu: Menu) -> Option<&'static str> {
     }
 }
 
-fn can_preview_file(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| {
-            [
-                "md", "markdown", "mdx", "mdown", "mkd", "csv", "tsv", "html", "htm", "mmd",
-                "mermaid",
-            ]
-            .iter()
-            .any(|x| ext.eq_ignore_ascii_case(x))
-        })
-}
-
 fn composer_on_edge(input: &TextareaState, top: bool) -> bool {
     let range = input.selected_range();
     if !range.is_empty() {
@@ -719,35 +706,11 @@ impl Workspace {
                 self.resume_find(window, cx);
             }
             A::Jump(path, line) => {
-                if let Some(id) = self.selected
-                    && let Some(doc) = self.docs.get(&id)
-                    && doc.path == path
-                    && (!can_preview_file(&path)
-                        || doc.dirty(cx)
-                        || doc.reviewing(cx)
-                        || doc.editor.read(cx).focus_handle(cx).is_rendered(window))
+                if self
+                    .selected
+                    .is_some_and(|id| self.jump_in_open_document(id, &path, line, window, cx))
                 {
                     self.jump = None;
-                    self.panel = Some(Panel::Document);
-                    let text = doc.editor.read(cx).value();
-                    let row = line.saturating_sub(1).min(text.matches('\n').count());
-                    let offset: usize = text.split_inclusive('\n').take(row).map(str::len).sum();
-                    doc.editor.update(cx, |s, cx| {
-                        s.set_selected_range(offset..offset, cx);
-                        s.focus(window, cx);
-                    });
-                    let editor = doc.editor.downgrade();
-                    window.on_next_frame(move |_, cx| {
-                        let _ = editor.update(cx, |s, cx| {
-                            if let (Some(line_bounds), Some(view_bounds)) =
-                                (s.row_bounds(row), s.text_bounds())
-                            {
-                                let mut offset = s.scroll_offset();
-                                offset.y += view_bounds.center().y - line_bounds.center().y;
-                                s.set_scroll_offset(offset, cx);
-                            }
-                        });
-                    });
                 } else {
                     self.jump = Some(path.clone());
                     self.jump_line = line;

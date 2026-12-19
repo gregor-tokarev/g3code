@@ -281,7 +281,10 @@ impl Workspace {
     // The quick action follows branch state. Whether we can actually open a
     // pull request on that remote is checked again before any write.
     fn suggest_pr(&self) -> bool {
-        self.offer_github() && !self.status.default_branch && !self.has_open_pr()
+        self.status.github.is_some()
+            && self.offer_github()
+            && !self.status.default_branch
+            && !self.has_open_pr()
     }
 
     pub(in crate::ui) fn pr_setup_problem(&self) -> Option<&'static str> {
