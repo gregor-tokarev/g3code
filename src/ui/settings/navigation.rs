@@ -1810,8 +1810,9 @@ impl Workspace {
             0.
         };
         let top = (if width >= 1024. { 40_f32 } else { 52_f32 }).max(min_top);
-        let panel_width = (width - 2. * margin).min(1280.);
-        let panel_height = (height - margin - top).min(960.);
+        let cap = 1. / scale::current().min(1.);
+        let panel_width = (width - 2. * margin).min(1280. * cap);
+        let panel_height = (height - margin - top).min(960. * cap);
         if page == "Usage" {
             return self.usage_overlay(panel_width, panel_height, top - margin, window, cx);
         }
