@@ -125,11 +125,16 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let editor = &self.preferences.rows;
-        self.settings_click(id, cx, move |this, window, cx| {
+        let click = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.preferences.rows.keyboard = false;
             this.activate_row_control(control, window, cx);
-        })
-        .relative()
+        };
+        let base = if matches!(control, Done) {
+            self.settings_control(id, cx, click)
+        } else {
+            self.settings_click(id, cx, click)
+        };
+        base.relative()
         .when(
             editor.focused(control) && !matches!(control, Height(_)),
             |s| s.shadow(self.inset_focus_ring(2.)),

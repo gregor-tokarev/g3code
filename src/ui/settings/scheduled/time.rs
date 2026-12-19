@@ -518,15 +518,21 @@ impl Workspace {
     fn clock_button(
         &self,
         id: impl Into<SharedString>,
+        selected: bool,
         cx: &Context<Self>,
         choose: impl Fn(&mut Clock) + 'static,
     ) -> Stateful<Div> {
+        let hover = if selected {
+            self.clock_highlight()
+        } else {
+            self.over()
+        };
         row()
             .id(id.into())
             .cursor_pointer()
             .justify_center()
             .flex_none()
-            .hover(|s| s.bg(self.over()))
+            .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |this, _, w, cx| {
                 if let Some((_, clock)) = &mut this.preferences.snooze_clock {
                     choose(clock);
@@ -577,7 +583,7 @@ impl Workspace {
         // inserts the four-column grid immediately below its heading.
         for year in menu.top..(menu.top + 10).min(10000) {
             list = list.child(
-                self.clock_button(format!("year-{year}"), cx, move |clock| {
+                self.clock_button(format!("year-{year}"), false, cx, move |clock| {
                     if let Some(menu) = &mut clock.months {
                         menu.top = year;
                         menu.expanded = year;
@@ -604,7 +610,7 @@ impl Workspace {
                     let month = NaiveDate::from_ymd_opt(year, quarter * 4 + i + 1, 1).unwrap();
                     let selected = month == menu.selected;
                     months = months.child(
-                        self.clock_button(format!("month-{month}"), cx, move |clock| {
+                        self.clock_button(format!("month-{month}"), selected, cx, move |clock| {
                             clock.choose_month(month)
                         })
                         .aria_label(month.format("%B %Y").to_string())
@@ -614,7 +620,6 @@ impl Workspace {
                             s.bg(self.clock_highlight())
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(if light { 0xffffff } else { 0x282828 }))
-                                .hover(|s| s.bg(self.clock_highlight()))
                         })
                         .when(selected && focused, |s| {
                             s.border_2().border_color(self.calendar_focus())
@@ -635,6 +640,7 @@ impl Workspace {
         let arrow = |forward| {
             self.clock_button(
                 if forward { "next-month" } else { "prev-month" },
+                false,
                 cx,
                 move |clock| {
                     clock.focus = Focus::Day;
@@ -667,7 +673,7 @@ impl Workspace {
             )
         };
         let header = self
-            .clock_button("schedule-month", cx, |clock| {
+            .clock_button("schedule-month", false, cx, |clock| {
                 if clock.months.is_some() {
                     clock.months = None;
                     clock.focus = Focus::Day;
@@ -720,7 +726,7 @@ impl Workspace {
                 let day = first + Duration::days(week * 7 + col);
                 let selected = day == clock.value.date();
                 let button = self
-                    .clock_button(format!("date-{day}"), cx, move |clock| {
+                    .clock_button(format!("date-{day}"), selected, cx, move |clock| {
                         if (1..=9999).contains(&day.year()) {
                             clock.focus = Focus::Day;
                             clock.value = day.and_time(clock.value.time());
@@ -740,7 +746,6 @@ impl Workspace {
                             } else {
                                 0x282828
                             }))
-                            .hover(|s| s.bg(self.clock_highlight()))
                     })
                     .when(selected && clock.focus == Focus::Day, |s| {
                         s.border_2().border_color(self.calendar_focus())
@@ -891,7 +896,7 @@ impl Workspace {
                     _ => format!("{index:02}"),
                 };
                 column = column.child(
-                    self.clock_button(format!("clock-{i}-{j}"), cx, move |clock| {
+                    self.clock_button(format!("clock-{i}-{j}"), selected, cx, move |clock| {
                         clock.value = set_part(clock.value, i, index, twenty_four);
                         clock.focus = Focus::Time(i);
                     })
@@ -906,7 +911,6 @@ impl Workspace {
                                 0x282828
                             }))
                             .font_weight(FontWeight::BOLD)
-                            .hover(|s| s.bg(self.clock_highlight()))
                     })
                     .when(selected && clock.focus == Focus::Time(i), |s| {
                         s.border_2().border_color(self.fg())

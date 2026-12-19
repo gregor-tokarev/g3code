@@ -503,16 +503,13 @@ impl Workspace {
             counts(agents.iter().map(|a| a.task.status))
         };
         group = group.child(
-            self.work_toggle(key.clone(), Act::Fold(key), expanded, cx)
+            self.work_toggle_styled(key.clone(), Act::Fold(key), expanded, !active && !expanded, cx)
                 .aria_label(label.clone())
                 .w_full()
                 .py(px(8.))
                 .pl(px(8.))
                 .pr(px(13.))
                 .gap(px(10.))
-                .when(!active && !expanded, |s| {
-                    s.opacity(0.55).hover(|s| s.opacity(1.))
-                })
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .child(avatars)

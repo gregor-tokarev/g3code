@@ -2537,13 +2537,15 @@ impl Workspace {
             })
     }
 
-    fn work_toggle(
+    fn work_toggle_styled(
         &self,
         id: String,
         action: Act,
         expanded: bool,
+        dimmed: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let fg = self.fg();
         row()
             .id(id)
             .group("work-toggle")
@@ -2557,11 +2559,28 @@ impl Workspace {
             .text_size(px(14.))
             .line_height(px(22.))
             .text_color(self.dim())
-            .hover(|s| s.text_color(self.fg()))
+            .when(dimmed, |s| s.opacity(0.55))
+            .hover(move |s| {
+                if dimmed {
+                    s.text_color(fg).opacity(1.)
+                } else {
+                    s.text_color(fg)
+                }
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.activate(action.clone(), window, cx);
             }))
+    }
+
+    fn work_toggle(
+        &self,
+        id: String,
+        action: Act,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.work_toggle_styled(id, action, expanded, false, cx)
     }
 
     fn command_header(
