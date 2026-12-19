@@ -225,7 +225,7 @@ impl Workspace {
                             .aria_label(format!("{label} in days"))
                             .text_right()
                             .text_size(px(14.))
-                            .w(px(100.))
+                            .w(px(48.))
                             .h(px(26.)),
                     )
                     .child(
@@ -283,8 +283,9 @@ impl Workspace {
                 self.settings_click("reset-cleanup-mode", cx, |this, _, _| {
                     this.set_cleanup(MODE, None)
                 })
+                .aria_label("Reset automatic worktree cleanup to inherit")
                 .size(px(18.))
-                .child(icon("undo-2").size(px(12.)))
+                .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
             });
             rows.push(self.thread_row(
                 (MODE, "Automatic worktree cleanup"),

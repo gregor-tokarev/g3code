@@ -127,23 +127,32 @@ impl Workspace {
 impl Workspace {
     fn reset_worktree(&self, key: &'static str, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let saved = self.thread_setting_key(key);
-        self.state
-            .options
-            .preferences
-            .contains_key(&saved)
-            .then(|| {
-                self.settings_click(format!("reset-{key}"), cx, move |this, _, _| {
-                    this.preferences.inputs.remove(key);
-                    if key == INSTRUCTIONS {
-                        this.preferences.branch_instructions = None;
-                    }
-                    this.state.options.preferences.remove(&saved);
-                    this.save_settings();
-                })
-                .aria_label(format!("Reset {key} to default"))
-                .size(px(18.))
-                .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
+        let default = match key {
+            LOCATION | INSTRUCTIONS => "",
+            REMOTE => "true",
+            SUBMODULES => "Recursive",
+            NAMING => STATIC,
+            PREFIX => "g3",
+            _ => "",
+        };
+        let changed = if self.preferences.scope.is_some() {
+            self.state.options.preferences.contains_key(&saved)
+        } else {
+            self.thread_preference(key, default) != default
+        };
+        changed.then(|| {
+            self.settings_click(format!("reset-{key}"), cx, move |this, _, _| {
+                this.preferences.inputs.remove(key);
+                if key == INSTRUCTIONS {
+                    this.preferences.branch_instructions = None;
+                }
+                this.state.options.preferences.remove(&saved);
+                this.save_settings();
             })
+            .aria_label(format!("Reset {key} to default"))
+            .size(px(18.))
+            .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
+        })
     }
 
     fn worktree_input(
@@ -283,7 +292,6 @@ impl Workspace {
         let mut branches = vec![self.thread_row((NAMING, "Worktree branch naming"),
             match mode {
                 SEMANTIC => "Choose how new worktree branches are named from your first message. The prefix describes the work, such as feat/add-search, fix/login-timeout, or refactor/auth.",
-                "Manual" => "Enter a branch name when creating the worktree.",
                 _ => "Choose how new worktree branches are named from your first message.",
             },
             self.choice(NAMING, mode, &[STATIC, SEMANTIC, CUSTOM], if mode==CUSTOM{168.}else{160.}, cx),

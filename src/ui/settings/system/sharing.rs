@@ -367,7 +367,9 @@ impl Workspace {
                                     .hover(move |s| s.bg(hover_bg))
                             })
                             .when(!can_revoke, |s| {
-                                s.cursor_default().hover(move |s| s.bg(disabled_fill))
+                                s.opacity(0.45)
+                                    .cursor_default()
+                                    .hover(move |s| s.bg(disabled_fill))
                             })
                             .child("Revoke others"),
                         )

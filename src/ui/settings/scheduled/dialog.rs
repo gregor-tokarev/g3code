@@ -24,7 +24,7 @@ const DESTINATIONS: [(TaskMode, &str); 3] = [
 enum Choice {
     Fixed,
     Mode(TaskMode),
-    Thread(Id),
+    Thread(Option<Id>),
     Project(Option<Id>),
     Workspace(WorkspaceMode),
     Branch(String),
@@ -88,16 +88,13 @@ impl Workspace {
                     .collect::<Vec<_>>();
                 threads.sort_by_key(|t| (Some(t.id) != f.thread, std::cmp::Reverse(t.updated)));
                 let mut choices = Vec::new();
-                if query.is_empty() {
-                    choices.push((
-                        DESTINATIONS[0].1.to_owned(),
-                        Choice::Mode(TaskMode::NewThread),
-                    ));
+                if query.is_empty() && f.thread.is_some() && f.existing.is_none() {
+                    choices.push(("Started by the first run".to_owned(), Choice::Thread(None)));
                 }
                 choices.extend(
                     threads
                         .into_iter()
-                        .map(|t| (t.title.clone(), Choice::Thread(t.id))),
+                        .map(|t| (t.title.clone(), Choice::Thread(Some(t.id)))),
                 );
                 choices
             }
@@ -198,8 +195,10 @@ impl Workspace {
                 }
             }
             Choice::Thread(id) => {
-                f.thread = Some(id);
-                if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
+                f.thread = id;
+                if let Some(id) = id
+                    && let Some(t) = self.state.threads.iter().find(|t| t.id == id)
+                {
                     f.project = t.project;
                 }
             }
@@ -211,6 +210,7 @@ impl Workspace {
                 if let Some((mut selection, base)) = project_default {
                     f.base = base;
                     f.available.clear();
+                    f.current_branch = None;
                     f.branch_request = None;
                     f.checkout
                         .update(cx, |input, cx| input.set_value("", w, cx));
@@ -219,6 +219,7 @@ impl Workspace {
                         f.selection = selection;
                     }
                 }
+                self.load_scheduled_branches(cx);
             }
         }
     }
@@ -378,7 +379,7 @@ impl Workspace {
                             f.focus.select(key).focus(w, cx);
                         }
                         if key == Field::Base {
-                            this.load_scheduled_branches();
+                            this.load_scheduled_branches(cx);
                         }
                     }
                 },
@@ -468,8 +469,9 @@ impl Workspace {
             }
             for (i, (label, choice)) in choices.into_iter().enumerate() {
                 let current = key == Field::Base
-                    && self.current().is_some_and(|t| t.project == f.project)
-                    && label == self.status.branch;
+                    && ((self.current().is_some_and(|t| t.project == f.project)
+                        && label == self.status.branch)
+                        || f.current_branch.as_deref() == Some(label.as_str()));
                 pop = pop.child(
                     self.settings_click(format!("task-choice-{i}"), cx, move |this, w, cx| {
                         this.schedule_choose(choice.clone(), w, cx)
@@ -772,6 +774,11 @@ impl Workspace {
                         )))
             }
             Timing::Interval => {
+                let unit = if f.minutes.read(cx).value().trim().parse::<f64>().ok() == Some(1.0) {
+                    "minute"
+                } else {
+                    "minutes"
+                };
                 timing = timing
                     .child(label("Run every"))
                     .child(
@@ -779,7 +786,7 @@ impl Workspace {
                             .w(px(96.))
                             .child(self.task_text(&f.minutes, "Minutes", None, window, cx)),
                     )
-                    .child(small().text_color(self.dim()).child("minutes"))
+                    .child(small().text_color(self.dim()).child(unit))
             }
         }
         col()
@@ -891,8 +898,11 @@ impl Workspace {
                         )
                     }),
                 )
-                .when(!disabled && available, |s| {
-                    s.child(self.traits_button(ModelTarget::Scheduled, &f.selection, cx))
+                .when(!bound && available, |s| {
+                    s.child(
+                        self.traits_button(ModelTarget::Scheduled, &f.selection, cx)
+                            .when(saving, |s| s.opacity(0.65)),
+                    )
                 }),
         );
         let form = col()

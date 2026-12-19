@@ -1,4 +1,6 @@
 use super::*;
+use kit::component::tooltip::Tooltip;
+use std::{cell::RefCell, rc::Rc};
 mod identity;
 pub(super) use identity::IconPicker;
 
@@ -40,9 +42,46 @@ impl Workspace {
             .and_then(|id| self.settings_project(id));
         // A G3 window has one server. Both environment choices target that server.
         let key = Self::project_action_source(scoped.as_ref().map(|p| p.id));
-        let actions = self.settings_actions(&key);
-        let source = key.clone();
+        let own = self.settings_actions(&key);
         let default_actions = scoped.is_none();
+        let inherits_defaults = scoped.as_ref().is_some_and(|p| !p.id.is_nil());
+        let overridden = inherits_defaults && !own.is_empty();
+        let inherited = inherits_defaults && !overridden;
+        let actions = if inherited {
+            self.settings_actions("project-scripts.all")
+        } else {
+            own
+        };
+        let source = key.clone();
+        let reset_key = key.clone();
+        let reset = overridden.then(|| {
+            self.settings_click("reset-project-scripts", cx, move |this, _, _| {
+                if this.disconnected {
+                    this.toast = Some("Reconnect before changing project actions.".into());
+                    return;
+                }
+                let previous = this.state.options.preferences.get(&reset_key).cloned();
+                let empty = "[]".to_owned();
+                match this.client.send(Request::SetActions {
+                    previous,
+                    key: reset_key.clone(),
+                    actions: empty.clone(),
+                }) {
+                    Ok(_) => {
+                        this.state
+                            .options
+                            .preferences
+                            .insert(reset_key.clone(), empty);
+                        this.load_project_actions(Vec::new());
+                    }
+                    Err(e) => this.toast = Some(e.to_string()),
+                }
+            })
+            .size(px(18.))
+            .aria_label("Reset actions to inherited defaults")
+            .tooltip(|w, cx| Tooltip::new("Reset to inherited default actions").build(w, cx))
+            .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
+        });
         let mut rows = vec![self.thread_row(
             (
                 "project-scripts",
@@ -64,7 +103,7 @@ impl Workspace {
             .gap(px(4.))
             .child(icon("plus").size(px(12.)))
             .child(if default_actions { "Add" } else { "Add action" }),
-            None,
+            reset,
             window,
             cx,
         )];
@@ -79,7 +118,7 @@ impl Workspace {
         }
         for (index, action) in actions.into_iter().enumerate() {
             let image = action.icon_name();
-            let badges = action.badges().map(|label| {
+            let badge = |label: &'static str| {
                 div()
                     .flex_none()
                     .rounded(px(4.))
@@ -91,9 +130,17 @@ impl Workspace {
                     .font_weight(FontWeight::NORMAL)
                     .text_color(self.dim())
                     .child(label)
-            });
+            };
+            let badges = action
+                .badges()
+                .chain(inherited.then_some("inherited"))
+                .map(badge);
             let name = action.name.clone();
-            let source = key.clone();
+            let source = if inherited {
+                "project-scripts.all".to_owned()
+            } else {
+                key.clone()
+            };
             rows.push(
                 row()
                     .group("settings-action")
@@ -359,7 +406,7 @@ impl Workspace {
 
     fn auto_settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let enabled = self.thread_preference("auto-settle", "false") == "true";
-        let saved = self.thread_preference("settle-days", "14").to_owned();
+        let saved = self.thread_preference("settle-days", SETTLE_DAYS).to_owned();
         let scoped = self.preferences.scope.is_some();
         let overridden = ["auto-settle", "settle-days"].iter().any(|key| {
             self.state
@@ -423,12 +470,36 @@ impl Workspace {
             let input = if let Some(state) = self.preferences.inputs.get("settle-days") {
                 state.clone()
             } else {
+                let scope = self.preferences.scope;
                 self.preferences.settle_days_dirty = false;
+                let last = Rc::new(RefCell::new(saved.clone()));
+                let last_sub = last.clone();
+                let last_obs = last;
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(saved));
+                let commit_settle_days = move |this: &mut Self, next: &str| {
+                    let saved_key = scope.map_or_else(
+                        || "settle-days".to_owned(),
+                        |id| format!("settle-days.{id}"),
+                    );
+                    if this
+                        .state
+                        .options
+                        .preferences
+                        .get(&saved_key)
+                        .map(String::as_str)
+                        != Some(next)
+                    {
+                        this.state
+                            .options
+                            .preferences
+                            .insert(saved_key, next.to_owned());
+                        this.save_settings();
+                    }
+                };
                 cx.subscribe_in(
                     &input,
                     window,
-                    |this, field, event: &InputEvent, window, cx| {
+                    move |this, field, event: &InputEvent, window, cx| {
                         if this.preferences.inputs.get("settle-days") != Some(field) {
                             return;
                         }
@@ -438,8 +509,23 @@ impl Workspace {
                                     field.update(cx, |s, cx| s.select_all(window, cx));
                                 }
                                 cx.notify();
+                                return;
                             }
-                            InputEvent::Change => this.preferences.settle_days_dirty = true,
+                            InputEvent::Change => {
+                                this.preferences.settle_days_dirty = true;
+                                let value = field.read(cx).value();
+                                *last_sub.borrow_mut() = value.to_string();
+                                if let Some(days) = value
+                                    .trim()
+                                    .parse::<u16>()
+                                    .ok()
+                                    .filter(|n| (1..=90).contains(n))
+                                {
+                                    commit_settle_days(this, &days.to_string());
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             _ => {}
                         }
                         if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -454,7 +540,10 @@ impl Workspace {
                             .filter(|n| (1..=90).contains(n));
                         let next = valid.map_or_else(
                             || {
-                                this.thread_preference("settle-days", SETTLE_DAYS)
+                                this.state
+                                    .options
+                                    .project_setting(scope, "settle-days")
+                                    .unwrap_or(SETTLE_DAYS)
                                     .to_owned()
                             },
                             |days| days.to_string(),
@@ -462,13 +551,37 @@ impl Workspace {
                         if value.as_ref() != next {
                             field.update(cx, |s, cx| s.set_value(next.clone(), window, cx));
                         }
+                        *last_sub.borrow_mut() = next.clone();
                         // Re-entering the inherited value still creates a project override.
                         if dirty && valid.is_some() {
-                            this.apply_setting("settle-days", &next, window, cx);
+                            commit_settle_days(this, &next);
                         }
                         cx.notify();
                     },
                 )
+                .detach();
+                cx.observe_in(&input, window, move |this, field, _, cx| {
+                    if this.preferences.inputs.get("settle-days") != Some(&field) {
+                        return;
+                    }
+                    let value = field.read(cx).value().to_string();
+                    let prev = last_obs.borrow().clone();
+                    if value == prev {
+                        return;
+                    }
+                    *last_obs.borrow_mut() = value.clone();
+                    if this.preferences.settle_days_dirty
+                        && prev.trim().parse::<i32>().is_ok()
+                        && let Some(days) = value
+                            .trim()
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|n| (1..=90).contains(n))
+                    {
+                        commit_settle_days(this, &days.to_string());
+                        cx.notify();
+                    }
+                })
                 .detach();
                 self.preferences.inputs.insert("settle-days", input.clone());
                 input
@@ -508,7 +621,7 @@ impl Workspace {
                     cx,
                 ),
             );
-            let keep = self.thread_preference("keep-pr", "true") == "true";
+            let keep = self.thread_preference("keep-pr", "false") == "true";
             rows.push(
                 self.thread_row(
                     ("keep-pr", "Keep threads with a PR"),
@@ -522,7 +635,7 @@ impl Workspace {
                     .h(px(if self.preferences.phone { 22. } else { 18. }))
                     .rounded_full()
                     .child(self.toggle_track(keep)),
-                    if scoped {
+                    if scoped || keep {
                         self.thread_reset("keep-pr", cx)
                     } else {
                         None

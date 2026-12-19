@@ -7,6 +7,8 @@ pub(super) struct Removal {
     checkout: bool,
     name: String,
     pending: Option<(u64, Id)>,
+    removed_projects: Vec<Id>,
+    removed_threads: Vec<Id>,
     remaining_member: Option<Id>,
     last_member: bool,
     scroll: ScrollHandle,
@@ -154,8 +156,17 @@ impl Workspace {
             );
             return;
         }
+        let removed_projects: Vec<Id> = plans.iter().map(|p| p.id).collect();
+        let removed_threads: Vec<Id> = plans
+            .iter()
+            .flat_map(|p| p.threads.keys().copied())
+            .collect();
         match self.client.send(Request::RemoveProjectAndThreads(plans)) {
-            Ok(serial) => removal.pending = Some((serial, id)),
+            Ok(serial) => {
+                removal.pending = Some((serial, id));
+                removal.removed_projects = removed_projects;
+                removal.removed_threads = removed_threads;
+            }
             Err(e) => self.toast = Some(e.to_string()),
         }
     }
@@ -170,23 +181,58 @@ impl Workspace {
         };
         if serial == Some(pending) || matches!(event, api::Event::Disconnected(_)) {
             self.preferences.removal.pending = None;
-            if matches!(event, api::Event::Ok) && self.preferences.scope == Some(id) {
+            let removed_projects = std::mem::take(&mut self.preferences.removal.removed_projects);
+            let removed_threads = std::mem::take(&mut self.preferences.removal.removed_threads);
+            if matches!(event, api::Event::Ok) {
                 let remaining = self
                     .preferences
                     .removal
                     .remaining_member
                     .take()
-                    .filter(|id| self.state.projects.iter().any(|p| p.id == *id));
-                let offset = self.preferences.scroll.offset();
-                self.select_scope(remaining);
-                if let Some(next) = remaining {
-                    self.preferences.scroll.set_offset(offset);
-                    let removal = &mut self.preferences.removal;
-                    if removal.last_member
-                        && let Some((id, caption, _)) = &mut removal.trigger
-                    {
-                        *id = next;
-                        *caption = "Remove project";
+                    .filter(|id| {
+                        !removed_projects.contains(id)
+                            && self.state.projects.iter().any(|p| p.id == *id)
+                    });
+                if self.preferences.scope == Some(id) {
+                    let offset = self.preferences.scroll.offset();
+                    self.select_scope(remaining);
+                    if let Some(next) = remaining {
+                        self.preferences.scroll.set_offset(offset);
+                        let removal = &mut self.preferences.removal;
+                        if removal.last_member
+                            && let Some((id, caption, _)) = &mut removal.trigger
+                        {
+                            *id = next;
+                            *caption = "Remove project";
+                        }
+                    }
+                }
+                let active_removed = self.selected.is_none()
+                    || self
+                        .selected
+                        .is_some_and(|t| removed_threads.contains(&t))
+                    || self
+                        .current()
+                        .and_then(|t| t.project)
+                        .is_some_and(|p| removed_projects.contains(&p));
+                if active_removed && self.pending.is_none() {
+                    let next_project = remaining
+                        .filter(|id| !self.project_archived(*id))
+                        .or_else(|| {
+                            self.home_project()
+                                .filter(|id| !removed_projects.contains(id))
+                        })
+                        .or_else(|| {
+                            self.ordered_projects()
+                                .into_iter()
+                                .find(|p| {
+                                    !removed_projects.contains(&p.id)
+                                        && !self.project_archived(p.id)
+                                })
+                                .map(|p| p.id)
+                        });
+                    if let Some(project) = next_project {
+                        self.new_thread_in(Some(project), None);
                     }
                 }
             }

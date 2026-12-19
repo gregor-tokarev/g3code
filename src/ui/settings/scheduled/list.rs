@@ -36,7 +36,7 @@ impl Workspace {
         {
             let mut menu = col()
                 .id("task-options")
-                .w(px(if confirm { 252. } else { 160. }))
+                .w(px(if confirm { 288. } else { 160. }))
                 .p(px(4.))
                 .shadow_lg()
                 .border_1()
@@ -58,7 +58,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .font_weight(weight())
-                                    .truncate()
+                                    .whitespace_normal()
                                     .child(format!("Delete “{}”?", task.label())),
                             )
                             .child(
@@ -280,7 +280,7 @@ impl Workspace {
                     .child(icon("plus").size(px(12.)))
                     .child("New task"),
             );
-        if rows.is_empty() && !any_tasks && self.preferences.scope.is_none() {
+        if rows.is_empty() && !any_tasks {
             let templates: [(
                 &'static str,
                 &'static str,
@@ -322,7 +322,7 @@ impl Workspace {
                     "Rerun the flaky suite and report tests that failed twice.",
                     Timing::Interval,
                     "09:00",
-                    [true; 7],
+                    [false, true, true, true, true, true, false],
                     "360",
                 ),
             ];
@@ -396,7 +396,20 @@ impl Workspace {
                                     .w_full()
                                     .justify_between()
                                     .child(icon(icon_name).size(px(14.)).text_color(self.dim()))
-                                    .child(small().font_weight(weight()).text_color(self.fg()).child(cadence)),
+                                    .child(
+                                        small()
+                                            .rounded_full()
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .bg(self.over())
+                                            .border_1()
+                                            .border_color(self.settings_line())
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
+                                            .font_weight(weight())
+                                            .text_color(self.dim())
+                                            .child(cadence),
+                                    ),
                             )
                             .child(div().w_full().whitespace_normal().font_weight(weight()).child(title))
                             .child(
