@@ -410,6 +410,30 @@ async fn latest(claude: bool) -> Option<String> {
 }
 
 pub(crate) async fn check_provider(p: &mut Provider, releases: bool, runtime: Runtime) {
+    if p.driver_name() == "Pi" {
+        let mut exit = None;
+        let (catalog, version) = tokio::join!(
+            pi::probe_models(&runtime, &mut exit),
+            installed_version(&runtime),
+        );
+        if let Some(probe) = catalog {
+            pi::apply_models(p, probe);
+            p.ready = !p.models.is_empty();
+            p.health.auth_unknown = false;
+            p.health.probe_exit = None;
+        } else {
+            pi::clear_models(p);
+            p.ready = false;
+            p.health.probe_exit = exit;
+            p.health.auth_unknown = exit.is_none();
+        }
+        if version.is_some() {
+            p.version = version;
+        }
+        p.health.checked_at = now();
+        p.health.checking = false;
+        return;
+    }
     let claude = p.driver_name() == "Claude";
     p.health.overrides_codex_home = runtime.env.contains_key("CODEX_HOME");
     p.health.overrides_claude_home = runtime.env.contains_key("CLAUDE_CONFIG_DIR");

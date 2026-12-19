@@ -236,10 +236,19 @@ fn is_skipped_env_var(key: &OsStr) -> bool {
 
 fn fallback_tool_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(agent_dir) = std::env::var_os("PI_CODING_AGENT_DIR") {
+        let path = PathBuf::from(agent_dir);
+        if path.is_absolute() {
+            dirs.push(path.join("bin"));
+        }
+    }
     if let Some(home) = dirs::home_dir() {
         for rel in [
             ".local/bin",
             "bin",
+            ".bin",
+            "local/bin",
+            ".pi/agent/bin",
             ".claude/local",
             ".codex/packages/standalone/current/bin",
             ".opencode/bin",

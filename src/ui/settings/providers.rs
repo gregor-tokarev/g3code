@@ -127,6 +127,7 @@ impl Workspace {
             return match (p.driver_name(), p.executable.as_str()) {
                 ("Claude", "claude") => "Claude Agent CLI (`claude`) was not found on PATH.",
                 ("Codex", "codex") => "Could not start Codex CLI (`codex`). Check Settings → Providers → Codex → Binary path on the server. Installing ChatGPT or Codex desktop may not add codex to PATH.",
+                ("Pi", "pi") => "Pi CLI (`pi`) was not found on PATH.",
                 _ => "CLI not detected on PATH.",
             }
             .to_owned();
@@ -655,6 +656,7 @@ impl Workspace {
                 let (label,detail)=match *key {
                     "binary"=>("Binary path",format!("Path to the {current} binary used by this instance.")),
                     "home" if current=="Claude"=>("CLAUDE_CONFIG_DIR path","Custom Claude home and config directory. Keeps .claude.json and .claude separate.".into()),
+                    "home" if current=="Pi"=>("PI_CODING_AGENT_DIR path","Custom Pi agent directory for settings, auth, models, and sessions.".into()),
                     "compact"=>("Auto-compact after","Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude’s default.".into()),
                     "args" if current=="Claude"=>("Launch arguments","Additional CLI arguments passed on session start.".into()),
                     "home"=>("CODEX_HOME path","Custom Codex home and config directory.".into()),

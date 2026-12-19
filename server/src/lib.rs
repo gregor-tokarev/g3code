@@ -297,7 +297,7 @@ impl Server {
             let mut e = inner.lock().unwrap();
             let mut gens = HashMap::new();
             for entry in &mut e.state.providers {
-                if matches!(entry.driver_name(), "Claude" | "Codex") && entry.installed {
+                if matches!(entry.driver_name(), "Claude" | "Codex" | "Pi") && entry.installed {
                     let generation = Id::new_v4();
                     entry.health.checking = true;
                     entry.health.generation = generation;
@@ -331,7 +331,7 @@ impl Server {
             let mut changed = false;
             let Engine { state, db, .. } = &mut *e;
             for entry in &mut state.providers {
-                if matches!(entry.driver_name(), "Claude" | "Codex")
+                if matches!(entry.driver_name(), "Claude" | "Codex" | "Pi")
                     && let Ok(runtime) = provider::Runtime::load(db, entry)
                 {
                     // Skip providers whose health probe was already superseded
@@ -406,7 +406,7 @@ impl Server {
             let mut changed = false;
             let Engine { state, db, .. } = &mut *e;
             for entry in &mut state.providers {
-                if matches!(entry.driver_name(), "Claude" | "Codex")
+                if matches!(entry.driver_name(), "Claude" | "Codex" | "Pi")
                     && let Ok(runtime) = provider::Runtime::load(db, entry)
                 {
                     let prev_installed = entry.installed;
@@ -1654,6 +1654,15 @@ impl Engine {
                         entry.ready = previous.ready;
                         entry.health = previous.health.clone();
                         entry.version = previous.version.clone();
+                        if entry.driver_name() == "Pi"
+                            && entry.models.is_empty()
+                            && !previous.models.is_empty()
+                        {
+                            entry.models = previous.models.clone();
+                            entry.model_labels = previous.model_labels.clone();
+                            entry.efforts = previous.efforts.clone();
+                            entry.default_efforts = previous.default_efforts.clone();
+                        }
                     }
                 }
                 self.state.providers = providers;
@@ -1689,6 +1698,20 @@ impl Engine {
                     .find(|p| p.name == name)
                     .context("Unknown provider")?;
                 provider::Runtime::save(&self.db, p, key, value)?;
+                if let Some(entry) = self
+                    .state
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.name == name && p.driver_name() == "Pi")
+                {
+                    entry.models.clear();
+                    entry.model_labels.clear();
+                    entry.efforts.clear();
+                    entry.default_efforts.clear();
+                    entry.ready = false;
+                    entry.version = None;
+                    entry.health = Default::default();
+                }
                 self.handle(Request::RefreshProviders)?;
                 return self.handle(Request::ProviderEnvironment(name));
             }
@@ -1720,6 +1743,20 @@ impl Engine {
                     variables.remove(&key);
                 }
                 self.db.save_provider_variables(&name, &variables)?;
+                if let Some(entry) = self
+                    .state
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.name == name && p.driver_name() == "Pi")
+                {
+                    entry.models.clear();
+                    entry.model_labels.clear();
+                    entry.efforts.clear();
+                    entry.default_efforts.clear();
+                    entry.ready = false;
+                    entry.version = None;
+                    entry.health = Default::default();
+                }
                 self.handle(Request::RefreshProviders)?;
                 return self.handle(Request::ProviderEnvironment(name));
             }
