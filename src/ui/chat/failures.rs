@@ -65,9 +65,13 @@ impl Workspace {
 
     pub(in crate::ui) fn provider_failure(&self, provider: &Provider) -> Option<String> {
         let code = provider.health.probe_exit?;
-        let mut message = format!(
-            "Codex app-server provider probe failed: Codex App Server process exited with code {code}"
-        );
+        let mut message = if provider.driver_name() == "Pi" {
+            format!("Pi RPC provider probe failed: Pi process exited with code {code}")
+        } else {
+            format!(
+                "Codex app-server provider probe failed: Codex App Server process exited with code {code}"
+            )
+        };
         if provider.health.missing_codex_home {
             // An embedded app knows its own inherited home. Custom instance
             // settings and the remote machine's paths stay on the server.

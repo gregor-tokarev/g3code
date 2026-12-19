@@ -59,6 +59,7 @@ impl Runtime {
             let key = match p.driver_name() {
                 "Codex" => "CODEX_HOME",
                 "Claude" => "CLAUDE_CONFIG_DIR",
+                "Pi" => "PI_CODING_AGENT_DIR",
                 _ => bail!("This provider has no home directory setting."),
             };
             env.insert(key.into(), expand(home)?);

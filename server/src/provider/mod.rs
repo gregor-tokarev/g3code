@@ -2,6 +2,7 @@ mod acp;
 mod claude;
 mod codex;
 mod orchestration;
+mod pi;
 mod suggestions;
 use crate::protocol::*;
 use anyhow::{Context, Result, bail};
@@ -29,6 +30,7 @@ const PROVIDERS: &[(&str, &str, &str, &[&str])] = &[
         &["acp", "--agent-engine=v3", "--auth-method=cli"],
     ),
     ("fx", "fx", "fx", &["acp"]),
+    ("Pi", "pi", "pi", &["--mode", "rpc"]),
 ];
 
 fn bundled_providers() -> &'static [Provider] {
@@ -110,7 +112,7 @@ fn assemble_providers(mut custom: Vec<Provider>) -> Vec<Provider> {
 pub fn discover(custom: Vec<Provider>, db: &crate::store::Store) -> Result<Vec<Provider>> {
     let mut providers = assemble_providers(custom);
     for p in &mut providers {
-        if matches!(p.driver_name(), "Codex" | "Claude") {
+        if matches!(p.driver_name(), "Codex" | "Claude" | "Pi") {
             let runtime = Runtime::load(db, p)?;
             p.installed = which::which(&runtime.executable).is_ok();
             if p.installed && p.driver_name() == "Codex" {
@@ -480,6 +482,43 @@ struct Session {
     events: mpsc::Sender<(Id, Update)>,
 }
 
+struct GracefulChild {
+    child: Option<tokio::process::Child>,
+    graceful: bool,
+}
+
+impl Drop for GracefulChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !self.graceful {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(raw) = child.id().and_then(|id| i32::try_from(id).ok()) {
+            use nix::{
+                sys::signal::{Signal, kill},
+                unistd::Pid,
+            };
+            let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if tokio::time::timeout(std::time::Duration::from_millis(1500), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                });
+                return;
+            }
+        }
+        let _ = child.start_kill();
+    }
+}
+
 async fn execute(
     provider: (Provider, Runtime),
     thread: Thread,
@@ -502,12 +541,14 @@ async fn execute(
         .env_remove("G3_TOKEN")
         .env_remove("G3_READ_TOKEN")
         .args(args)
-        .args(&runtime.arguments)
         .current_dir(&thread.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(name != "Pi");
+    if name != "Pi" {
+        command.args(&runtime.arguments);
+    }
     for var in [
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
@@ -539,6 +580,7 @@ async fn execute(
     } else {
         None
     };
+    let mut pi_launch = None;
     if name == "Claude" {
         tools.claude(&mut command)?;
         // Preserve explicit system prompt overrides in custom launch arguments.
@@ -554,6 +596,9 @@ async fn execute(
         if runtime.suggest {
             command.args(["--prompt-suggestions", "true"]);
         }
+    } else if name == "Pi" {
+        pi_launch = Some(pi::configure(&mut command, &thread, selection, &runtime.arguments)?);
+        command.args(&runtime.arguments);
     }
     let mut child = command.spawn().with_context(|| {
         format!(
@@ -586,29 +631,50 @@ async fn execute(
         input: child.stdin.take().unwrap(),
         lines: BufReader::new(child.stdout.take().unwrap()).lines(),
     };
+    let mut child = GracefulChild {
+        child: Some(child),
+        graceful: name == "Pi",
+    };
     let result = match name {
         "Codex" => {
             let controls = provider.controls.get(&session.prompt.selection.model);
             codex::run(&mut session, steering, controls).await
         }
         "Claude" => claude::run(&mut session, runtime.ask_resume).await,
+        "Pi" => {
+            let forgot = pi_launch.as_ref().is_some_and(|l| l.forgot_session);
+            pi::run(&mut session, forgot).await
+        }
         _ => acp::run(&mut session, provider.auth_method.as_deref()).await,
     };
     drop(lease);
     if runtime.suggest && result.is_ok() && (name == "Claude" || session.completed_turn.is_some()) {
-        return Ok(Some(Box::new(Sample::new(child, session))));
+        return Ok(Some(Box::new(Sample::new(
+            child.child.take().unwrap(),
+            session,
+        ))));
     }
     let opening_codex = name == "Codex" && !session.codex_open;
     drop(session);
-    let exit = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await
-    {
-        Ok(Ok(status)) => status.code(),
-        Ok(Err(_)) => None,
-        Err(_) => {
-            let _ = child.kill().await;
-            None
-        }
+    let exit = {
+        let wait = child.child.as_mut().unwrap();
+        let exit = match tokio::time::timeout(
+            std::time::Duration::from_millis(if name == "Pi" { 1000 } else { 500 }),
+            wait.wait(),
+        )
+        .await
+        {
+            Ok(Ok(status)) => status.code(),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                let _ = wait.kill().await;
+                None
+            }
+        };
+        child.child = None;
+        exit
     };
+    drop(pi_launch);
     if let Err(e) = result {
         if e.to_string() == "Turn interrupted" {
             return Err(e);

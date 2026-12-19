@@ -290,6 +290,7 @@ impl ProviderForm {
                 "Claude" => "claude",
                 "Codex" => "codex",
                 "fx" => "fx",
+                "Pi" => "pi",
                 _ => "Executable",
             };
             let mut fields = vec![("binary", binary)];
@@ -297,6 +298,8 @@ impl ProviderForm {
                 fields.extend([("home", "~/.codex"), ("shadow", "~/.codex-g3/personal")]);
             } else if self.provider == "Claude" {
                 fields.extend([("home", "~/.claude"), ("compact", "e.g. 300000")]);
+            } else if self.provider == "Pi" {
+                fields.push(("home", "~/.pi/agent"));
             }
             fields.push((
                 "args",

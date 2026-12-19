@@ -227,11 +227,31 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let claude = self.driver_for(provider) == "Claude";
+        let driver = self.driver_for(provider);
+        let claude = driver == "Claude";
+        let pi = driver == "Pi";
         for (key, hint) in [
             ("label", provider),
-            ("binary", if claude { "claude" } else { "codex" }),
-            ("home", if claude { "~/.claude" } else { "~/.codex" }),
+            (
+                "binary",
+                if claude {
+                    "claude"
+                } else if pi {
+                    "pi"
+                } else {
+                    "codex"
+                },
+            ),
+            (
+                "home",
+                if claude {
+                    "~/.claude"
+                } else if pi {
+                    "~/.pi/agent"
+                } else {
+                    "~/.codex"
+                },
+            ),
             ("shadow", "~/.codex-g3/personal"),
             ("compact", "e.g. 300000"),
             ("args", if claude { "e.g. --chrome" } else { "" }),
@@ -323,13 +343,11 @@ impl Workspace {
         let label = match key {
             "label" => "Display name",
             "binary" => "Binary path",
-            "home" => {
-                if self.driver_for(&self.preferences.runtime.name) == "Claude" {
-                    "CLAUDE_CONFIG_DIR path"
-                } else {
-                    "CODEX_HOME path"
-                }
-            }
+            "home" => match self.driver_for(&self.preferences.runtime.name) {
+                "Claude" => "CLAUDE_CONFIG_DIR path",
+                "Pi" => "PI_CODING_AGENT_DIR path",
+                _ => "CODEX_HOME path",
+            },
             "shadow" => "Shadow home path",
             "compact" => "Auto-compact after",
             _ => "Launch arguments",
@@ -556,53 +574,13 @@ impl Workspace {
         let state = &self.preferences.runtime;
         let driver = p.driver_name();
         let claude = driver == "Claude";
+        let pi = driver == "Pi";
         let stacked = self.preferences.stacked;
         let height = if self.preferences.phone { 32. } else { 28. };
         let mut detail = col().flex_none();
-        if matches!(driver, "Codex" | "Claude") {
+        if matches!(driver, "Codex" | "Claude" | "Pi") {
             let host = self.state.machine.clone();
             let enabled = self.provider_enabled(&p.name);
-            let methods: &[&str] = if claude {
-                &[
-                    "Provider default",
-                    "Claude subscription",
-                    "Anthropic Console",
-                    "Single sign-on",
-                ]
-            } else {
-                &["Provider default", "ChatGPT account", "API key"]
-            };
-            let account = self.settings_codex_login(cx).unwrap_or_else(|| {
-                let unavailable = self.disconnected || !p.installed || !enabled;
-                let signed_in = p.ready && !p.health.ready_without_account;
-                let login = row()
-                    .gap(px(6.))
-                    .flex_wrap()
-                    .child(self.choice("runtime-auth", &state.auth, methods, 176., cx))
-                    .child(
-                        self.settings_button("provider-login", cx, Self::start_provider_login)
-                            .when(!unavailable, |s| {
-                                self.provider_button(s, "provider-login", cx)
-                            })
-                            .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
-                            .when(unavailable, |s| {
-                                s.tab_stop(false).opacity(0.65).cursor_default()
-                            })
-                            .child(if signed_in {
-                                "Change account"
-                            } else if state.retry {
-                                "Retry sign-in"
-                            } else {
-                                "Sign in"
-                            }),
-                    );
-                let label = if signed_in {
-                    "Signed in.".to_owned()
-                } else {
-                    format!("Sign in on {host}.")
-                };
-                self.settings_row("Account", label, login).px_0()
-            });
             let docs = welcome::provider_url(driver);
             let runtime = col()
                 .items_end()
@@ -641,7 +619,7 @@ impl Workspace {
                 .gap(px(8.))
                 .items_end()
                 .when(self.preferences.phone, |s| s.items_start())
-                .child(small().text_color(self.dim()).child(host))
+                .child(small().text_color(self.dim()).child(host.clone()))
                 .when(!enabled, |s| {
                     let name = p.name.clone();
                     let label = format!(
@@ -673,51 +651,113 @@ impl Workspace {
                         .px_0()
                         .border_t_1()
                         .border_color(self.settings_line()),
-                )
-                .child(account.border_t_1().border_color(self.settings_line()));
-            if state.login {
-                let command = match state.auth.as_str() {
-                    "API key" => "codex login --with-api-key",
-                    "Claude subscription" => "claude auth login --claudeai",
-                    "Anthropic Console" => "claude auth login --console",
-                    "Single sign-on" => "claude auth login --sso",
-                    _ if claude => "claude auth login",
-                    _ => "codex login",
-                };
-                detail = detail.child(
-                    self.settings_row(
-                        "Run in a private terminal",
-                        command,
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                self.settings_button("provider-docs", cx, move |_, _, cx| {
-                                    cx.open_url(docs)
-                                })
-                                .child("Instructions"),
-                            )
-                            .child(
-                                self.border_button(
-                                    "copy-login",
-                                    Act::Copy(command.to_string()),
-                                    cx,
-                                )
-                                .child("Copy command"),
-                            ),
-                    )
-                    .px_0(),
                 );
+            if !pi {
+                let methods: &[&str] = if claude {
+                    &[
+                        "Provider default",
+                        "Claude subscription",
+                        "Anthropic Console",
+                        "Single sign-on",
+                    ]
+                } else {
+                    &["Provider default", "ChatGPT account", "API key"]
+                };
+                let account = self.settings_codex_login(cx).unwrap_or_else(|| {
+                    let unavailable = self.disconnected || !p.installed || !enabled;
+                    let signed_in = p.ready && !p.health.ready_without_account;
+                    let login = row()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .child(self.choice("runtime-auth", &state.auth, methods, 176., cx))
+                        .child(
+                            self.settings_button("provider-login", cx, Self::start_provider_login)
+                                .when(!unavailable, |s| {
+                                    self.provider_button(s, "provider-login", cx)
+                                })
+                                .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
+                                .when(unavailable, |s| {
+                                    s.tab_stop(false).opacity(0.65).cursor_default()
+                                })
+                                .child(if signed_in {
+                                    "Change account"
+                                } else if state.retry {
+                                    "Retry sign-in"
+                                } else {
+                                    "Sign in"
+                                }),
+                        );
+                    let label = if signed_in {
+                        "Signed in.".to_owned()
+                    } else {
+                        format!("Sign in on {host}.")
+                    };
+                    self.settings_row("Account", label, login).px_0()
+                });
+                detail = detail.child(account.border_t_1().border_color(self.settings_line()));
+                if state.login {
+                    let command = match state.auth.as_str() {
+                        "API key" => "codex login --with-api-key",
+                        "Claude subscription" => "claude auth login --claudeai",
+                        "Anthropic Console" => "claude auth login --console",
+                        "Single sign-on" => "claude auth login --sso",
+                        _ if claude => "claude auth login",
+                        _ => "codex login",
+                    };
+                    detail = detail.child(
+                        self.settings_row(
+                            "Run in a private terminal",
+                            command,
+                            row()
+                                .gap(px(6.))
+                                .child(
+                                    self.settings_button("provider-docs", cx, move |_, _, cx| {
+                                        cx.open_url(docs)
+                                    })
+                                    .child("Instructions"),
+                                )
+                                .child(
+                                    self.border_button(
+                                        "copy-login",
+                                        Act::Copy(command.to_string()),
+                                        cx,
+                                    )
+                                    .child("Copy command"),
+                                ),
+                        )
+                        .px_0(),
+                    );
+                }
             }
             detail = detail.child(self.settings_title("Runtime").mt(px(30.)).mb(px(12.)));
             let mut fields = vec![(
                 "binary",
                 "Binary path",
                 format!("Path to the {driver} binary used by this instance."),
-                if claude { "claude" } else { "codex" },
+                if claude {
+                    "claude"
+                } else if pi {
+                    "pi"
+                } else {
+                    "codex"
+                },
             )];
             if claude {
                 fields.push(("home","CLAUDE_CONFIG_DIR path","Custom Claude home and config directory. Keeps .claude.json and Claude separate.".into(),"~/.claude"));
                 fields.push(("compact","Auto-compact after","Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude’s default.".into(),"e.g. 300000"));
+            } else if pi {
+                fields.push((
+                    "home",
+                    "PI_CODING_AGENT_DIR path",
+                    "Custom Pi agent directory for settings, auth, models, and sessions.".into(),
+                    "~/.pi/agent",
+                ));
+                fields.push((
+                    "args",
+                    "Launch arguments",
+                    "Additional CLI arguments passed to pi on session start.".into(),
+                    "",
+                ));
             } else {
                 fields.push((
                     "home",
@@ -755,7 +795,7 @@ impl Workspace {
                 );
             }
         }
-        if p.custom && !matches!(p.driver_name(), "Codex" | "Claude") {
+        if p.custom && !matches!(p.driver_name(), "Codex" | "Claude" | "Pi") {
             detail = detail.child(
                 self.settings_row(
                     if p.driver.is_none() {
