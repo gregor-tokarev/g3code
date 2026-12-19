@@ -1982,37 +1982,34 @@ impl Render for Workspace {
             .font_family(face.to_string())
             .text_size(px(size * 0.875))
             .line_height(px(20.))
-            .when(
-                self.stash_drawer.held.is_some() || self.quit_key.is_some(),
-                |s| {
-                    s.on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                        if !(if cfg!(target_os = "macos") {
-                            event.platform
-                        } else {
-                            event.control
-                        }) {
-                            this.release_quit_key(cx);
-                        }
-                        // macOS may suppress the letter key-up while Command is pressed.
-                        let modifier_released = |key: &mut Keystroke| {
-                            let m = key.modifiers;
-                            (m.platform && !event.platform)
-                                || (m.control && !event.control)
-                                || (m.alt && !event.alt)
-                                || (m.shift && !event.shift)
-                        };
-                        this.stash_drawer.held.take_if(modifier_released);
-                    }))
-                    .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                        this.stash_drawer
-                            .held
-                            .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
-                        if event.keystroke.key == "q" {
-                            this.release_quit_key(cx);
-                        }
-                    }))
-                },
-            )
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if this.quit_key.is_some()
+                    && !(if cfg!(target_os = "macos") {
+                        event.platform
+                    } else {
+                        event.control
+                    })
+                {
+                    this.release_quit_key(cx);
+                }
+                // macOS may suppress the letter key-up while Command is pressed.
+                let modifier_released = |key: &mut Keystroke| {
+                    let m = key.modifiers;
+                    (m.platform && !event.platform)
+                        || (m.control && !event.control)
+                        || (m.alt && !event.alt)
+                        || (m.shift && !event.shift)
+                };
+                this.stash_drawer.held.take_if(modifier_released);
+            }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                this.stash_drawer
+                    .held
+                    .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
+                if this.quit_key.is_some() && event.keystroke.key.eq_ignore_ascii_case("q") {
+                    this.release_quit_key(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, win, cx| {
                 if this.move_thread_drag(e, win, cx) {
                     return;
@@ -2098,7 +2095,11 @@ impl Render for Workspace {
         }
         if self.client.chooser {
             let chooser = self.environment_chooser(window, cx);
-            return window_state::resize_edges(root.child(chooser), window);
+            let mut view = root.child(chooser);
+            if let Some(overlay) = self.quit_hold_overlay() {
+                view = view.child(deferred(overlay).priority(10));
+            }
+            return window_state::resize_edges(view, window);
         }
         if self.welcome && self.settings.is_none() {
             root = root.child(self.welcome_page(window, cx));
@@ -2445,6 +2446,9 @@ impl Render for Workspace {
         if let Some(badge) = self.ui_scale_badge() {
             root = root.child(deferred(badge).priority(10));
         }
+        if let Some(overlay) = self.quit_hold_overlay() {
+            root = root.child(deferred(overlay).priority(10));
+        }
         if let Some(warning) = self.keybindings_warning(cx) {
             root = root.child(warning);
         } else if let Some(text) = &self.toast
@@ -2521,6 +2525,36 @@ pub(super) fn antigravity_icon() -> Img {
 }
 
 impl Workspace {
+    fn quit_hold_overlay(&self) -> Option<Stateful<Div>> {
+        let press = self.quit_key.as_ref()?;
+        Some(
+            row()
+                .id("quit-hold-overlay")
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.22))
+                .justify_center()
+                .px(px(16.))
+                .child(
+                    row()
+                        .justify_center()
+                        .max_w_full()
+                        .rounded_full()
+                        .bg(self.fg().opacity(0.95))
+                        .text_color(self.bg())
+                        .px(px(32.))
+                        .py(px(16.))
+                        .text_size(px(24.))
+                        .line_height(px(32.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_center()
+                        .shadow_xl()
+                        .child(press.hint().to_owned()),
+                ),
+        )
+    }
+
     pub(super) fn driver_for<'a>(&'a self, name: &'a str) -> &'a str {
         self.state
             .providers

@@ -2148,7 +2148,7 @@ impl Workspace {
                     .max_w(px(max_width)),
             );
         }
-        if thread.section == Section::Snoozed {
+        if side && thread.section == Section::Snoozed {
             let label = match thread.wake {
                 None => "Snoozed ·".to_owned(),
                 Some(_) => format!("Snoozed, {} left ·", sidebar::snooze_remaining(thread.wake)),

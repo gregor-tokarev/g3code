@@ -708,8 +708,11 @@ impl Workspace {
                 .find(|s| s.0 == thread.id)
                 .map(|s| (job, &s.1))
         });
-        let fresh =
-            !thread.side_chat && self.messages.is_empty() && !thread.running && setup.is_none();
+        let fresh = thread.unsent
+            && !thread.side_chat
+            && self.messages.is_empty()
+            && !thread.running
+            && setup.is_none();
         let viewport = window.viewport_size();
         let width = unscale_px(viewport.width);
         let panel_width = if self.panel.is_some() && !self.panel_sheet(window) {
@@ -914,7 +917,8 @@ impl Workspace {
                     .last()
                     .is_some_and(|m| matches!(m.role, api::Role::Assistant | api::Role::Plan))
                 && self.timeline.max_offset().y + self.timeline.offset().y <= px(25. + 9. + 39.);
-            if (scrolled_up || !self.near_bottom() && !answer_visible)
+            if !self.messages.is_empty()
+                && (scrolled_up || !self.near_bottom() && !answer_visible)
                 && !self.finding_thread()
                 && self.completion.is_none()
             {
@@ -1037,6 +1041,9 @@ impl Workspace {
         } else if let Some(remote) = thread.delegation.as_ref().and_then(|d| d.remote.as_ref()) {
             dock = dock.child(self.linked_task_notice(thread, remote, cx));
         } else {
+            if thread.section == Section::Snoozed {
+                dock = dock.child(self.snoozed_banner(thread, cx));
+            }
             dock = dock
                 .children(
                     self.composer_shelf(thread.id, available, window, cx)
@@ -1076,6 +1083,56 @@ impl Workspace {
                 }))
                 .child(dock),
         )
+    }
+
+    fn snoozed_banner(&self, thread: &api::Thread, cx: &Context<Self>) -> Stateful<Div> {
+        let label = match thread.wake {
+            None => "Snoozed ·".to_owned(),
+            Some(_) => format!("Snoozed, {} left ·", sidebar::snooze_remaining(thread.wake)),
+        };
+        let id = thread.id;
+        let wake_color = rgb(if self.state.options.light {
+            0x155dfc
+        } else {
+            0x51a2ff
+        });
+        let wake = row()
+            .id("wake-thread")
+            .cursor_pointer()
+            .flex_none()
+            .font_weight(weight())
+            .whitespace_nowrap()
+            .hover(|s| s.underline())
+            .h(px(16.))
+            .text_color(self.fg())
+            .child("Wake now")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.activate(Act::Settle(id, false), window, cx);
+                if this.selected == Some(id) {
+                    this.focus_composer(window, cx);
+                }
+            }));
+        row()
+            .id("snoozed-banner")
+            .w_full()
+            .mb(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .gap(px(6.))
+            .rounded(px(10.))
+            .bg(self.surface())
+            .border_1()
+            .border_color(self.edge())
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(self.dim())
+            .child(icon("alarm-clock").size(px(14.)).text_color(wake_color))
+            .child(label)
+            .child(InlineAction {
+                button: wake,
+                ring: self.inset_focus_ring(0.),
+            })
     }
 
     fn draft_heading(

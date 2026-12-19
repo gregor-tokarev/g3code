@@ -113,6 +113,13 @@ pub(super) struct QuitPress {
     down: bool,
     hold: bool,
     hint: String,
+    _timer: Task<()>,
+}
+
+impl QuitPress {
+    pub(super) fn hint(&self) -> &str {
+        &self.hint
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1025,28 +1032,12 @@ impl Workspace {
                     self.request(Request::Edit(id, edit));
                 }
             }
-            A::Request(req @ Request::Edit(id, Edit::Rewind(_) | Edit::RewindWithFiles { .. })) => {
-                if self.selected != Some(id)
-                    || !self.composer.read(cx).value().is_empty()
-                    || self.replies.contains_key(&id)
-                    || self.attachments.get(&id).is_some_and(|v| !v.is_empty())
-                {
-                    self.toast = Some(
-                        "Stash or discard your draft and attachments before rewinding.".into(),
-                    );
-                } else {
-                    if self.waiting_for_rewind(id, cx) {
-                        return;
-                    }
-                    self.save_draft();
-                    match self.client.send(req) {
-                        Ok(key) => {
-                            self.rewinding.insert(key, id);
-                        }
-                        Err(e) => self.toast = Some(e.to_string()),
-                    }
-                }
-            }
+            A::Request(
+                req @ Request::Edit(
+                    id,
+                    Edit::Rewind(key) | Edit::RewindWithFiles { key, .. },
+                ),
+            ) => self.rewind_thread(id, key, req, cx),
             A::Request(req @ Request::Edit(id, Edit::PlanWorktree(Some(_))))
                 if self.current().is_some_and(|t| {
                     t.id == id
@@ -1418,6 +1409,122 @@ impl Workspace {
             false
         }
     }
+
+    fn rewind_thread(&mut self, id: Id, key: Id, req: Request, cx: &mut Context<Self>) {
+        if self.selected != Some(id) || self.waiting_for_rewind(id, cx) {
+            return;
+        }
+        if self.submissions.values().any(|s| s.0 == id) {
+            self.still_sending(cx);
+            return;
+        }
+        let rollback = matches!(
+            req,
+            Request::Edit(
+                _,
+                Edit::RewindWithFiles {
+                    rollback_files: true,
+                    ..
+                }
+            )
+        );
+        let Some(thread) = self.state.threads.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        if self
+            .state
+            .threads
+            .iter()
+            .any(|t| t.is_running_delegation(id))
+        {
+            self.toast = Some("Wait for the delegated agents to finish or stop them first.".into());
+            return;
+        }
+        if thread.running || !thread.queue.is_empty() {
+            self.toast = Some("Finish the current turn and queue first.".into());
+            return;
+        }
+        let Some(target) = self
+            .messages
+            .iter()
+            .find(|m| m.id == key && matches!(m.role, api::Role::User))
+        else {
+            self.toast = Some("Prompt no longer exists.".into());
+            return;
+        };
+        if rollback {
+            if self
+                .state
+                .threads
+                .iter()
+                .any(|other| other.cwd == thread.cwd && other.running)
+            {
+                self.toast = Some(
+                    "Finish other operations in this workspace before restoring files.".into(),
+                );
+                return;
+            }
+            if thread.rollback_turns(&self.messages, key).is_none() {
+                self.toast = Some(
+                    "No complete file snapshot is available for this prompt and all later turns. Rewind messages only instead."
+                        .into(),
+                );
+                return;
+            }
+        }
+        let existing_files = self.attachments.get(&id).cloned().unwrap_or_default();
+        if existing_files.len() + target.files.len() > 100 {
+            self.toast = Some("Attach up to 100 files per prompt.".into());
+            return;
+        }
+        let existing_body = self.composer.read(cx).value().to_string();
+        let has_reply = self.replies.contains_key(&id);
+        let has_local_draft = !existing_body.is_empty() || has_reply || !existing_files.is_empty();
+        let has_server_draft = !thread.draft.is_empty() || !thread.draft_files.is_empty();
+        let rewound_has_text = {
+            let body =
+                ReplyTo::split(&target.text).map_or(target.text.as_str(), |(_, body)| body);
+            !body.is_empty()
+        };
+        if has_local_draft || has_server_draft || self.drafts.contains_key(&id) {
+            self.draft_generation += 1;
+            if let Err(e) = self
+                .client
+                .send(Request::Edit(id, Edit::Compose(String::new(), Vec::new())))
+            {
+                self.toast = Some(e.to_string());
+                return;
+            }
+            if !existing_body.is_empty() || has_reply {
+                // `Event::Rewound` joins the rewound prompt and the pending draft with
+                // `merge_prompts` (a single `\n`). Prefix an extra `\n` when both sides
+                // have body text so the merged draft separates them with `\n\n`.
+                let tail = if !existing_body.is_empty() && rewound_has_text {
+                    format!("\n{existing_body}")
+                } else {
+                    existing_body.clone()
+                };
+                let text = self.reply_prompt(id, &tail);
+                self.drafts.insert(id, LocalDraft { text, saving: None });
+            } else {
+                self.drafts.remove(&id);
+            }
+        } else {
+            self.save_draft();
+        }
+        match self.client.send(req) {
+            Ok(serial) => {
+                self.rewinding.insert(serial, id);
+            }
+            Err(e) => {
+                if !existing_body.is_empty() || has_reply {
+                    let text = self.reply_prompt(id, &existing_body);
+                    self.drafts.insert(id, LocalDraft { text, saving: None });
+                }
+                self.toast = Some(e.to_string());
+            }
+        }
+    }
     fn clear_submitted(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         self.replies.remove(&id);
         self.attachments.remove(&id);
@@ -1634,20 +1741,29 @@ impl Workspace {
         }
     }
     pub(super) fn cancel_quit_hint(&mut self) {
-        if let Some(press) = self.quit_key.take()
-            && self.toast.as_ref() == Some(&press.hint)
-        {
-            self.toast = None;
-        }
+        self.quit_key = None;
     }
 
     pub(super) fn release_quit_key(&mut self, cx: &mut Context<Self>) {
-        if let Some(press) = &mut self.quit_key {
-            press.down = false;
-            if press.hold && self.toast.as_ref() == Some(&press.hint) {
-                self.toast = None;
-                cx.notify();
-            }
+        const HOLD_LINGER: Duration = Duration::from_millis(1500);
+        let Some(press) = &mut self.quit_key else {
+            return;
+        };
+        if !press.down {
+            return;
+        }
+        press.down = false;
+        if press.hold {
+            let started = press.started;
+            press._timer = cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(HOLD_LINGER).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.quit_key.as_ref().is_some_and(|p| p.started == started) {
+                        this.cancel_quit_hint();
+                        cx.notify();
+                    }
+                });
+            });
         }
     }
 
@@ -1672,18 +1788,11 @@ impl Workspace {
         let started = Instant::now();
         let key = shortcuts::label("Mod+Q");
         let hint = if hold {
-            format!("Hold {key} to quit")
+            format!("Hold {key} to quit, or press twice")
         } else {
             format!("Press {key} again to quit")
         };
-        self.toast = Some(hint.clone());
-        self.quit_key = Some(QuitPress {
-            started,
-            down: true,
-            hold,
-            hint,
-        });
-        cx.spawn_in(window, async move |weak, cx| {
+        let timer = cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
                 .timer(if hold { HOLD } else { DOUBLE_PRESS })
                 .await;
@@ -1698,8 +1807,14 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.quit_key = Some(QuitPress {
+            started,
+            down: true,
+            hold,
+            hint,
+            _timer: timer,
+        });
         cx.notify();
     }
 
