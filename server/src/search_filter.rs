@@ -29,18 +29,18 @@ impl ParserConfig for Names {
 
 impl Filters {
     pub fn files(query: &str) -> (String, Self) {
-        Self::parse(Names, query, false, false)
+        Self::parse(Names, query, false)
     }
 
-    pub(crate) fn contents(query: &str, regex: bool) -> (String, Self) {
-        Self::parse(GrepConfig, query, true, regex)
+    pub(crate) fn contents(query: &str, _regex: bool) -> (String, Self) {
+        Self::parse(GrepConfig, query, true)
     }
 
-    fn parse(config: impl ParserConfig, raw: &str, contents: bool, regex: bool) -> (String, Self) {
+    fn parse(config: impl ParserConfig, raw: &str, contents: bool) -> (String, Self) {
         let query = QueryParser::new(config).parse(raw);
         let mut filters = Self::default();
-        if regex && query.constraints.is_empty() {
-            // Spaces are significant in an unfiltered regular expression.
+        if contents && query.constraints.is_empty() {
+            // Leading, trailing, and repeated spaces are significant in unfiltered content searches.
             return (raw.to_string(), filters);
         }
         let mut text = query.grep_text();

@@ -125,6 +125,8 @@ impl Server {
         std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
         dir.recursive(true).create(&root)?;
         let root = root.canonicalize()?;
+        #[cfg(unix)]
+        store::tighten_private_dir(&root);
         let lock = std::fs::File::options()
             .create(true)
             .truncate(false)
@@ -764,9 +766,31 @@ impl Server {
                         WorkspaceAction::ProviderSkills { provider, .. } => Some(provider),
                         _ => None,
                     };
-                    let discovery = choice.and_then(|name| {
-                        let p = e.state.providers.iter().find(|p| p.name == *name && p.installed && p.driver_name() == "Codex")?;
-                        Some((provider::Runtime::load(&e.db, p).ok()?, p.arguments.get(2..)?.to_vec()))
+                    let discovery = choice.map(|name| {
+                        if let Some(p) = e.state.providers.iter().find(|p| p.name == *name) {
+                            let runtime = provider::Runtime::load(&e.db, p).ok();
+                            let extra = if p.installed && p.driver_name() == "Codex" {
+                                p.arguments
+                                    .get(2..)
+                                    .map(<[String]>::to_vec)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            workspace::skills::Discovery {
+                                driver: p.driver_name().to_owned(),
+                                installed: p.installed,
+                                runtime,
+                                extra,
+                            }
+                        } else {
+                            workspace::skills::Discovery {
+                                driver: name.clone(),
+                                installed: false,
+                                runtime: None,
+                                extra: Vec::new(),
+                            }
+                        }
                     });
                     if writing {
                         e.busy.insert(id, path.clone());

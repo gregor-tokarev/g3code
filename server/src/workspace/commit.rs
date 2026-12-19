@@ -95,12 +95,43 @@ pub(super) fn changes(
             .collect::<Vec<_>>()
             .join("-")
             .to_ascii_lowercase();
-        let slug = if slug.is_empty() {
-            "change"
-        } else {
-            &slug[..slug.len().min(54)]
+        let slug = slug[..slug.len().min(54)].trim_end_matches('-');
+        let slug = if slug.is_empty() { "change" } else { slug };
+        let base = format!("feat/{slug}");
+        let mut existing = git(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<std::collections::HashSet<_>>();
+        if !current.branch.is_empty() {
+            existing.insert(current.branch.to_ascii_lowercase());
+        }
+        let collides = |candidate: &str| {
+            let lower = candidate.to_ascii_lowercase();
+            existing.contains(&lower)
+                || existing.iter().any(|branch| {
+                    branch
+                        .strip_prefix(&lower)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                        || lower
+                            .strip_prefix(branch.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
         };
-        let name = format!("feat/{slug}");
+        let mut name = base.clone();
+        if collides(&name) {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base}-{suffix}");
+                if !collides(&candidate) {
+                    name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
         git(&["switch", "-c", &name])?;
         new_branch = Some(name);
     }

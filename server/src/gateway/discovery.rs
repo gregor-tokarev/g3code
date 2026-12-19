@@ -148,7 +148,7 @@ impl Server {
             ("Claude", dir("CLAUDE_CONFIG_DIR", "").join(".claude.json")),
             ("Codex", dir("CODEX_HOME", ".codex").join("config.toml")),
             (
-                "Grok Build",
+                "Cursor",
                 dir("CURSOR_CONFIG_DIR", ".cursor").join("mcp.json"),
             ),
             ("Kiro", home.join(".kiro/settings/mcp.json")),
