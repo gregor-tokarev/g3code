@@ -6,12 +6,19 @@ use std::time::Duration;
 #[derive(Default)]
 pub(in crate::ui) struct Autosave {
     timer: Option<Task<()>>,
+    revision: u64,
     queued: bool,
     quiet: bool,
     failed: bool,
     conflict: bool,
     overwriting: bool,
     after: Option<(Option<Panel>, AfterSave)>,
+}
+
+impl Autosave {
+    pub(in crate::ui::panels) fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 pub(in crate::ui::panels) enum AfterSave {
@@ -39,6 +46,7 @@ impl Workspace {
         };
         let editor = doc.editor.entity_id();
         let autosave = &mut doc.autosave;
+        autosave.revision = autosave.revision.wrapping_add(1);
         autosave.after = None;
         autosave.queued = false;
         if autosave.conflict {
@@ -227,6 +235,8 @@ impl Workspace {
             return;
         }
         let path = doc.path.clone();
+        let editor = doc.editor.entity_id();
+        let revision = doc.autosave.revision();
         let temporary = self.panel_state.files.preview_tab.as_ref() == Some(&path);
         let request = if self.client.local.is_some()
             && let Some(root) = self.panel_state.files.local_documents.get(&path)
@@ -246,7 +256,7 @@ impl Workspace {
                 self.panel_state
                     .navigation
                     .reloading
-                    .insert(serial, (id, path, temporary));
+                    .insert(serial, (id, path, temporary, editor, revision));
             }
             Err(error) => {
                 self.toast = Some(format!("Cannot contact the server. {error}"));

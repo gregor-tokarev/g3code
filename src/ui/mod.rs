@@ -1511,8 +1511,10 @@ impl Workspace {
         if restoring == Some(false) {
             return false;
         }
-        let Some(file_mode) = self.file_open_reply(reply.serial, &mut event) else {
-            return false;
+        let file_mode = match self.file_open_reply(reply.serial, &mut event) {
+            panels::FileOpenReply::Proceed(mode) => mode,
+            panels::FileOpenReply::Handled => return true,
+            panels::FileOpenReply::Ignore => return false,
         };
         if self.detail_git_reply(reply.serial, &event, cx)
             || self.change_reply(reply.serial, &event, window, cx)

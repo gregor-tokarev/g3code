@@ -165,9 +165,22 @@ struct LocalSelections {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum FileOpenMode {
-    Open { temporary: bool },
-    Reload { temporary: bool },
+    Open {
+        temporary: bool,
+    },
+    Reload {
+        temporary: bool,
+        editor: EntityId,
+        revision: u64,
+    },
     SilentRefresh,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum FileOpenReply {
+    Proceed(FileOpenMode),
+    Handled,
+    Ignore,
 }
 
 #[derive(Default)]
@@ -185,7 +198,7 @@ pub(super) struct Navigation {
     pub(super) from_tab: bool,
     reads: HashSet<u64>,
     pub(super) refreshing: HashMap<u64, (Id, PathBuf)>,
-    pub(super) reloading: HashMap<u64, (Id, PathBuf, bool)>,
+    pub(super) reloading: HashMap<u64, (Id, PathBuf, bool, EntityId, u64)>,
     pub(super) overwrite_reads: HashMap<u64, (Id, PathBuf, String)>,
 }
 
@@ -391,7 +404,7 @@ impl Workspace {
         &mut self,
         serial: Option<u64>,
         event: &mut api::Event,
-    ) -> Option<FileOpenMode> {
+    ) -> FileOpenReply {
         if let Some(serial) = serial
             && let Some((owner, path, local_text)) =
                 self.panel_state.navigation.overwrite_reads.remove(&serial)
@@ -414,27 +427,31 @@ impl Workspace {
                     }
                 }
             }
-            return None;
+            return FileOpenReply::Handled;
         }
         if let Some(serial) = serial
-            && let Some((owner, path, temporary)) =
+            && let Some((owner, path, temporary, editor, revision)) =
                 self.panel_state.navigation.reloading.remove(&serial)
         {
             if self.selected != Some(owner) {
-                return None;
+                return FileOpenReply::Ignore;
             }
-            match event {
+            return match event {
                 api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, _))
                     if *ev_id == owner && *ev_path == path =>
                 {
-                    return Some(FileOpenMode::Reload { temporary });
+                    FileOpenReply::Proceed(FileOpenMode::Reload {
+                        temporary,
+                        editor,
+                        revision,
+                    })
                 }
                 api::Event::Error(reason) => {
                     self.toast = Some(reason.clone());
-                    return None;
+                    FileOpenReply::Handled
                 }
-                _ => return None,
-            }
+                _ => FileOpenReply::Ignore,
+            };
         }
         if let Some(serial) = serial
             && let Some((owner, path)) = self.panel_state.navigation.refreshing.remove(&serial)
@@ -444,17 +461,19 @@ impl Workspace {
                 && *ev_id == owner
                 && *ev_path == path
             {
-                return Some(FileOpenMode::SilentRefresh);
+                return FileOpenReply::Proceed(FileOpenMode::SilentRefresh);
             }
-            return None;
+            return FileOpenReply::Ignore;
         }
         let nav = &mut self.panel_state.navigation;
         let Some(serial) = serial.filter(|s| nav.reads.remove(s)) else {
-            return Some(FileOpenMode::Open { temporary: false });
+            return FileOpenReply::Proceed(FileOpenMode::Open { temporary: false });
         };
-        let (latest, temporary, origin) = nav.opening?;
+        let Some((latest, temporary, origin)) = nav.opening else {
+            return FileOpenReply::Ignore;
+        };
         if serial != latest {
-            return None;
+            return FileOpenReply::Ignore;
         }
         nav.opening = None;
         if origin != self.panel
@@ -465,7 +484,7 @@ impl Workspace {
         {
             self.jump = None;
             nav.returning = None;
-            return None;
+            return FileOpenReply::Ignore;
         }
         if let api::Event::Error(reason) = &*event {
             let state = &mut self.panel_state.files;
@@ -482,7 +501,7 @@ impl Workspace {
                 nav.returning = None;
             }
         }
-        Some(FileOpenMode::Open { temporary })
+        FileOpenReply::Proceed(FileOpenMode::Open { temporary })
     }
 
     pub(in crate::ui) fn files_restored(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {

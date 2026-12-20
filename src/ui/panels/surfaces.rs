@@ -486,7 +486,7 @@ impl Workspace {
             viewport - self.sidebar_space(window)
         } else {
             let saved = if self.pref_on("shared-panel-width", false) {
-                self.panel_state.shared_width.or(self.panel_state.width)
+                self.panel_state.shared_width
             } else {
                 self.panel_state.width
             };

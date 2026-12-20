@@ -8,7 +8,7 @@ mod files;
 pub(super) use files::{Autosave, FileReview, drag_file_icon, file_icon, specific_file_icon};
 mod frame;
 mod restore;
-pub(super) use restore::FileOpenMode;
+pub(super) use restore::{FileOpenMode, FileOpenReply};
 mod side;
 mod surfaces;
 mod syntax;
@@ -826,10 +826,14 @@ impl Workspace {
                 self.panel_state.navigation.loaded(Panel::Document);
                 let silent = matches!(file_mode, FileOpenMode::SilentRefresh);
                 let reload = matches!(file_mode, FileOpenMode::Reload { .. });
-                let file_preview = matches!(
-                    file_mode,
-                    FileOpenMode::Open { temporary: true } | FileOpenMode::Reload { temporary: true }
-                );
+                let file_preview = match file_mode {
+                    FileOpenMode::Open { temporary } | FileOpenMode::Reload { temporary, .. } => {
+                        temporary
+                    }
+                    FileOpenMode::SilentRefresh => {
+                        self.panel_state.files.preview_tab.as_ref() == Some(&path)
+                    }
+                };
                 let silent_panel = self.panel;
                 let silent_preview = self.panel_state.files.preview;
                 let silent_editor_focused = self.docs.get(&id).is_some_and(|doc| {
@@ -847,12 +851,16 @@ impl Workspace {
                     {
                         return;
                     }
-                } else if reload {
-                    if self
-                        .docs
-                        .get(&id)
-                        .is_none_or(|doc| doc.path != path || doc.saving.is_some())
-                    {
+                } else if let FileOpenMode::Reload {
+                    editor, revision, ..
+                } = file_mode
+                {
+                    if self.docs.get(&id).is_none_or(|doc| {
+                        doc.path != path
+                            || doc.saving.is_some()
+                            || doc.editor.entity_id() != editor
+                            || doc.autosave.revision() != revision
+                    }) {
                         return;
                     }
                 } else if let Some(doc) = self.docs.get(&id)

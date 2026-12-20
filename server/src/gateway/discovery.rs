@@ -52,8 +52,9 @@ fn is_safe_path_segment(segment: &str) -> bool {
         && !lower.contains("token")
 }
 
-// Allowlist-only literal import: keep unknown values masked as secrets so
-// unrecognized credentials (e.g. PGPASSWORD) are never exposed as plain text.
+// Allowlist-only literal import: require an explicitly safe variable name
+// before preserving any literal so unknown credentials (e.g. PGPASSWORD, PIN)
+// always remain masked secrets.
 fn is_safe_literal(key: &str, value: &str, http: bool) -> bool {
     if SIMPLE.is_match(value) {
         return true;
@@ -61,91 +62,43 @@ fn is_safe_literal(key: &str, value: &str, http: bool) -> bool {
     if value.is_empty() || value.len() > 256 || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
-    let lower_key = key.to_ascii_lowercase();
     if http {
         return matches!(
-            lower_key.as_str(),
+            key.to_ascii_lowercase().as_str(),
             "accept" | "accept-language" | "content-type" | "user-agent"
         ) && !ARG.is_match(value);
     }
-    const SECRET_NAME_PARTS: &[&str] = &[
-        "pass", "pwd", "secret", "token", "key", "auth", "cred", "cookie", "session", "sign",
-        "priv", "cert", "jwt", "bearer", "oauth", "dsn", "conn", "salt", "hash", "webhook",
-        "license",
-    ];
-    if SECRET_NAME_PARTS.iter().any(|part| lower_key.contains(part)) {
-        return false;
-    }
-    if value.contains("://") || value.contains('@') {
-        return false;
-    }
-    let lower_val = value.to_ascii_lowercase();
     if matches!(
-        lower_val.as_str(),
-        "true"
-            | "false"
-            | "1"
-            | "0"
-            | "yes"
-            | "no"
-            | "on"
-            | "off"
-            | "debug"
-            | "info"
-            | "warn"
-            | "warning"
-            | "error"
-            | "trace"
-            | "fatal"
-            | "silent"
-            | "verbose"
-            | "dev"
-            | "development"
-            | "prod"
-            | "production"
-            | "staging"
-            | "test"
-            | "local"
-            | "auto"
-            | "always"
-            | "never"
-            | "json"
-            | "text"
-            | "plain"
-            | "pretty"
-            | "stdio"
-            | "utf-8"
-            | "utf8"
+        key,
+        "PATH" | "NODE_PATH" | "PYTHONPATH" | "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH"
     ) {
-        return true;
+        return value
+            .split(':')
+            .all(|seg| seg.is_empty() || is_safe_path_segment(seg));
     }
-    // Plain short numeric settings (ports, timeouts, retry counts).
-    if value.len() <= 8 {
-        let digits = value.strip_prefix('-').unwrap_or(value);
-        if !digits.is_empty()
-            && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && digits.matches('.').count() <= 1
-            && digits.chars().any(|c| c.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    // Safe local paths and PATH-like colon-separated lists of local paths.
-    if is_safe_path_segment(value)
-        || (value.contains(':')
-            && matches!(
-                key,
-                "PATH" | "NODE_PATH" | "PYTHONPATH" | "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH"
-            )
-            && value
-                .split(':')
-                .all(|seg| seg.is_empty() || is_safe_path_segment(seg)))
-    {
-        return true;
+    if matches!(
+        key,
+        "HOME"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "GOPATH"
+            | "GOROOT"
+            | "VIRTUAL_ENV"
+            | "UV_CACHE_DIR"
+            | "NPM_CONFIG_CACHE"
+    ) {
+        return is_safe_path_segment(value);
     }
     matches!(
         key,
-        "LANG"
+        "SHELL"
+            | "LANG"
             | "LC_ALL"
             | "LC_CTYPE"
             | "TZ"
@@ -158,19 +111,21 @@ fn is_safe_literal(key: &str, value: &str, http: bool) -> bool {
             | "RUST_BACKTRACE"
             | "LOG_LEVEL"
             | "DEBUG"
+            | "VERBOSE"
             | "PORT"
             | "HOST"
-            | "TMPDIR"
-            | "HOME"
-            | "SHELL"
             | "EDITOR"
             | "VISUAL"
             | "PAGER"
-            | "XDG_CONFIG_HOME"
-            | "XDG_DATA_HOME"
-            | "XDG_CACHE_HOME"
             | "NODE_OPTIONS"
-    ) && !ARG.is_match(value)
+            | "CI"
+            | "BROWSER"
+            | "CONDA_DEFAULT_ENV"
+            | "PYTHONUNBUFFERED"
+            | "PYTHONDONTWRITEBYTECODE"
+    ) && !value.contains("://")
+        && !value.contains('@')
+        && !ARG.is_match(value)
 }
 
 fn file(path: PathBuf, codex: bool) -> Option<Value> {
