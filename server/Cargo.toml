@@ -2,7 +2,7 @@
 name = "g3-server"
 version = "0.1.10"
 edition = "2024"
-license = "MIT"
+license-file = "../LICENSE"
 
 [dependencies]
 anyhow.workspace = true

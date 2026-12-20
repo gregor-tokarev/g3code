@@ -15,7 +15,7 @@ clap = { version = "4", features = ["derive", "env"] }
 name = "g3code"
 version = "0.1.10"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 g3-server = { path = "server" }

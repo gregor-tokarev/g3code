@@ -5,7 +5,7 @@ Name:           g3code
 Version:        %{app_version}
 Release:        1
 Summary:        Native coding workspace and server
-License:        MIT
+License:        LicenseRef-MITNC-1.0 AND MIT
 URL:            https://github.com/gregor-tokarev/g3code
 Requires:       libvulkan.so.1()(64bit)
 Requires:       libgtk-3.so.0()(64bit)
