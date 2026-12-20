@@ -23,10 +23,8 @@ enum PillIcon {
 
 pub(super) struct Updates {
     base: PathBuf,
-    pub track: String,
     pub state: State,
     prepared: Option<updater::Prepared>,
-    generation: u64,
     pub revision: u64,
     spin_key: u64,
     spin_started: Option<Instant>,
@@ -37,16 +35,10 @@ impl Global for Updates {}
 
 impl Updates {
     pub fn start(base: PathBuf, cx: &mut App) {
-        let track = std::fs::read_to_string(base.join("update-track"))
-            .ok()
-            .filter(|s| matches!(s.as_str(), "Stable" | "Nightly" | "Manual"))
-            .unwrap_or_else(|| "Stable".into());
         cx.set_global(Self {
             base,
-            track,
             state: State::Idle,
             prepared: None,
-            generation: 0,
             revision: 0,
             spin_key: 0,
             spin_started: None,
@@ -54,42 +46,13 @@ impl Updates {
         });
         cx.spawn(async move |cx| {
             loop {
-                cx.update(|cx| Self::check(false, cx));
+                cx.update(|cx| Self::check(cx));
                 cx.background_executor()
                     .timer(Duration::from_secs(6 * 3600))
                     .await;
             }
         })
         .detach();
-    }
-
-    pub fn set_track(value: &str, cx: &mut App) {
-        let updates = cx.global_mut::<Self>();
-        if updates.track == value {
-            return;
-        }
-        let save = || -> anyhow::Result<()> {
-            use std::io::Write;
-            let mut file = tempfile::NamedTempFile::new_in(&updates.base)?;
-            file.write_all(value.as_bytes())?;
-            file.persist(updates.base.join("update-track"))?;
-            Ok(())
-        };
-        if let Err(e) = save() {
-            updates.state = State::Error(format!("Cannot save update track. {e}"));
-            updates.bump();
-            Self::notify(cx);
-            return;
-        }
-        updates.track = value.into();
-        updates.generation += 1;
-        updates.state = State::Idle;
-        updates.prepared = None;
-        updates.spin_latched = false;
-        updates.spin_started = None;
-        updates.bump();
-        Self::notify(cx);
-        Self::check(false, cx);
     }
 
     fn bump(&mut self) {
@@ -143,12 +106,9 @@ impl Updates {
         Self::notify(cx);
     }
 
-    pub fn check(manual: bool, cx: &mut App) {
+    pub fn check(cx: &mut App) {
         let reduce_motion = cx.reduce_motion();
         let updates = cx.global_mut::<Self>();
-        if !manual && updates.track == "Manual" {
-            return;
-        }
         if matches!(
             updates.state,
             State::Checking
@@ -159,8 +119,6 @@ impl Updates {
         ) {
             return;
         }
-        let nightly = updates.track == "Nightly";
-        let generation = updates.generation;
         updates.state = State::Checking;
         if reduce_motion {
             updates.spin_latched = false;
@@ -172,15 +130,12 @@ impl Updates {
         }
         updates.bump();
         Self::notify(cx);
-        let task = tokio::spawn(updater::check(nightly));
+        let task = tokio::spawn(updater::check());
         cx.spawn(async move |cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             cx.update(|cx| {
                 let reduce_motion = cx.reduce_motion();
                 let updates = cx.global_mut::<Self>();
-                if generation != updates.generation {
-                    return;
-                }
                 updates.state = result.unwrap_or_else(|e| State::Error(format!("{e:#}")));
                 let unlatch = if updates.spin_latched && !reduce_motion {
                     let elapsed = updates
@@ -218,7 +173,6 @@ impl Updates {
 
     fn download(manifest: updater::Manifest, cx: &mut App) {
         let updates = cx.global_mut::<Self>();
-        let generation = updates.generation;
         let version = manifest.version.clone();
         updates.spin_latched = false;
         updates.spin_started = None;
@@ -234,18 +188,11 @@ impl Updates {
         let task = tokio::spawn(updater::download(manifest, tx));
         cx.spawn(async move |cx| {
             while let Ok(state) = rx.recv().await {
-                if cx.read_global::<Self, _>(|u, _| u.generation) != generation {
-                    task.abort();
-                    return;
-                }
                 cx.update(|cx| Self::show(state, cx));
             }
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             cx.update(|cx| {
                 let updates = cx.global_mut::<Self>();
-                if generation != updates.generation {
-                    return;
-                }
                 let state = match result {
                     Ok(staged) => {
                         updates.prepared = Some(staged);
@@ -493,7 +440,7 @@ impl Workspace {
     }
 
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
-        Updates::check(true, cx);
+        Updates::check(cx);
         cx.notify();
     }
 

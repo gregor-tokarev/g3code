@@ -88,7 +88,6 @@ General	Quit shortcut	confirmation desktop app exit direct hold double click pre
 Threads	Text generation model	generated thread titles source control content default provider
 Threads	Thread title instructions	generated thread titles prompt custom style naming rename regenerate
 About	Version	about check for updates download install upgrade release
-About	Update track	release channel stable latest nightly prerelease
 About	g3 command	cli terminal shell path install command line
 About	Mobile app	phone tablet iPhone iPad iOS Android App Store Google Play QR
 About	Welcome page	onboarding setup first run getting started agents import projects

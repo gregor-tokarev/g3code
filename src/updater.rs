@@ -1,5 +1,5 @@
-//! Release discovery and staging run on Tokio. Only the desktop can choose
-//! the update channel or start an installer, even on a remote workspace.
+//! Release discovery and staging run on Tokio. Only the desktop can start
+//! an installer, even on a remote workspace.
 use anyhow::{Context, Result, ensure};
 use g3_server::http_client::{Client, Response, StatusCode, redirect};
 use serde::Deserialize;
@@ -208,7 +208,6 @@ async fn metadata(client: &Client, url: &str) -> Result<Option<Vec<u8>>> {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
-    draft: bool,
     assets: Vec<Asset>,
 }
 
@@ -218,7 +217,7 @@ struct Asset {
     browser_download_url: String,
 }
 
-async fn discover(client: &Client, nightly: bool) -> Result<Manifest> {
+async fn discover(client: &Client) -> Result<Manifest> {
     if let Ok(url) = env::var("G3CODE_UPDATE_MANIFEST_URL") {
         let bytes = metadata(client, &url)
             .await?
@@ -227,25 +226,13 @@ async fn discover(client: &Client, nightly: bool) -> Result<Manifest> {
     }
     let package = package();
     let name = format!("g3code-update-{}.json", package.target);
-    if !nightly
-        && let Some(bytes) = metadata(client, &format!("{RELEASES}/latest/download/{name}")).await?
-    {
+    if let Some(bytes) = metadata(client, &format!("{RELEASES}/latest/download/{name}")).await? {
         return Ok(serde_json::from_slice(&bytes)?);
     }
-    let release: Release = if nightly {
-        let bytes = metadata(client, &format!("{API}?per_page=20"))
-            .await?
-            .context("No releases found.")?;
-        serde_json::from_slice::<Vec<Release>>(&bytes)?
-            .into_iter()
-            .find(|r| !r.draft)
-            .context("No published release found.")?
-    } else {
-        let bytes = metadata(client, &format!("{API}/latest"))
-            .await?
-            .context("No stable release found.")?;
-        serde_json::from_slice(&bytes)?
-    };
+    let bytes = metadata(client, &format!("{API}/latest"))
+        .await?
+        .context("No published release found.")?;
+    let release: Release = serde_json::from_slice(&bytes)?;
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name);
     if let Some(file) = asset(&name)
         && let Some(bytes) = metadata(client, &file.browser_download_url).await?
@@ -310,8 +297,8 @@ fn version(raw: &str) -> Result<([u64; 3], bool, Vec<Part<'_>>)> {
     Ok((core, pre.is_none(), parts))
 }
 
-pub async fn check(nightly: bool) -> Result<State> {
-    let manifest = discover(&client()?, nightly).await?;
+pub async fn check() -> Result<State> {
+    let manifest = discover(&client()?).await?;
     checked_url(&manifest.url)?;
     ensure!(
         manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|v| v.is_ascii_hexdigit()),

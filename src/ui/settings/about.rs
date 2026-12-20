@@ -224,13 +224,6 @@ impl Workspace {
         );
         use crate::updater::State;
         let updates = cx.global::<Updates>();
-        let track = self.choice(
-            "update-track",
-            &updates.track,
-            &["Stable", "Nightly", "Manual"],
-            160.,
-            cx,
-        );
         let action = match &updates.state {
             State::Available(_) | State::DownloadFailed { .. }
                 if crate::updater::install_path().is_none() =>
@@ -311,11 +304,6 @@ impl Workspace {
                 "Current version of the application.",
                 build,
                 Some(version),
-            ),
-            self.settings_row(
-                "Update track",
-                "Stable checks for releases. Nightly includes prereleases. Manual checks only when you ask.",
-                track,
             ),
             self.settings_row("Updates", updates.state.status(), button),
             self.cli_command_row(cx),
