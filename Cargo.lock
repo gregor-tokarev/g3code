@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "g3-server"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "g3code"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "async-channel",
