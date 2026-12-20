@@ -2,6 +2,7 @@ use super::navigation::TypedPrefix;
 use super::*;
 use std::sync::LazyLock;
 
+#[cfg(target_os = "linux")]
 fn parse_t_fmt_24h(fmt: &str) -> Option<bool> {
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
@@ -52,7 +53,7 @@ fn locale_env_24h(value: &str) -> Option<bool> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn unix_nl_langinfo_24h() -> Option<bool> {
     // Query LC_TIME thread-safely without mutating the process global locale.
     unsafe {
@@ -150,7 +151,7 @@ static SYSTEM_24_HOUR_CLOCK: LazyLock<bool> = LazyLock::new(|| {
             return twenty_four;
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if let Some(twenty_four) = unix_nl_langinfo_24h() {
         return twenty_four;
     }
