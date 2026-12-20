@@ -2192,7 +2192,9 @@ impl Workspace {
                 }
                 for doc in self.docs.values_mut() {
                     doc.saving = None;
+                    doc.autosave.clear_overwriting();
                 }
+                self.clear_pending_file_actions();
                 for draft in self.drafts.values_mut() {
                     draft.saving = None;
                 }

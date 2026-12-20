@@ -140,7 +140,9 @@ impl Workspace {
                 event,
                 api::Event::Error(reason) if reason.contains("File changed on disk")
             );
+            let revision = doc.autosave.revision;
             doc.autosave = Autosave {
+                revision,
                 failed: true,
                 conflict,
                 ..Default::default()
@@ -224,6 +226,14 @@ impl Workspace {
         }
     }
 
+    pub(in crate::ui::panels) fn document_reloading(&self, id: Id, editor: EntityId) -> bool {
+        self.panel_state
+            .navigation
+            .reloading
+            .values()
+            .any(|(owner, _, _, ed, _)| *owner == id && *ed == editor)
+    }
+
     pub(in crate::ui::panels) fn reload_document(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.disconnected || self.closing.is_some() {
             return;
@@ -231,11 +241,19 @@ impl Workspace {
         let Some(doc) = self.docs.get(&id) else {
             return;
         };
-        if doc.saving.is_some() {
+        let editor = doc.editor.entity_id();
+        if doc.saving.is_some()
+            || doc.autosave.overwriting
+            || self.document_reloading(id, editor)
+        {
+            return;
+        }
+        if doc.reviewing(cx) {
+            self.toast = Some("Finish your file comment before reloading.".into());
+            cx.notify();
             return;
         }
         let path = doc.path.clone();
-        let editor = doc.editor.entity_id();
         let revision = doc.autosave.revision();
         let temporary = self.panel_state.files.preview_tab.as_ref() == Some(&path);
         let request = if self.client.local.is_some()
@@ -269,16 +287,26 @@ impl Workspace {
         if self.disconnected || self.closing.is_some() {
             return;
         }
-        let Some(doc) = self.docs.get_mut(&id) else {
+        let Some((path, editor, text)) = self.docs.get(&id).and_then(|doc| {
+            let editor = doc.editor.entity_id();
+            if doc.saving.is_some()
+                || doc.autosave.overwriting
+                || self.document_reloading(id, editor)
+            {
+                return None;
+            }
+            Some((
+                doc.path.clone(),
+                editor,
+                doc.editor.read(cx).value().to_string(),
+            ))
+        }) else {
             return;
         };
-        if doc.saving.is_some() || doc.autosave.overwriting {
-            return;
+        if let Some(doc) = self.docs.get_mut(&id) {
+            doc.autosave.timer = None;
+            doc.autosave.overwriting = true;
         }
-        let path = doc.path.clone();
-        let text = doc.editor.read(cx).value().to_string();
-        doc.autosave.timer = None;
-        doc.autosave.overwriting = true;
         let request = if self.client.local.is_some()
             && let Some(root) = self.panel_state.files.local_documents.get(&path)
         {
@@ -296,10 +324,12 @@ impl Workspace {
                 self.panel_state
                     .navigation
                     .overwrite_reads
-                    .insert(serial, (id, path, text));
+                    .insert(serial, (id, path, text, editor));
             }
             Err(e) => {
-                if let Some(doc) = self.docs.get_mut(&id) {
+                if let Some(doc) = self.docs.get_mut(&id)
+                    && doc.editor.entity_id() == editor
+                {
                     doc.autosave.overwriting = false;
                 }
                 self.toast = Some(e.to_string());
@@ -313,11 +343,23 @@ impl Workspace {
         id: Id,
         path: PathBuf,
         text: String,
+        editor: EntityId,
         fresh_hash: String,
     ) {
+        if self.document_reloading(id, editor) {
+            if let Some(doc) = self.docs.get_mut(&id)
+                && doc.editor.entity_id() == editor
+            {
+                doc.autosave.overwriting = false;
+            }
+            return;
+        }
         let Some(doc) = self.docs.get_mut(&id) else {
             return;
         };
+        if doc.editor.entity_id() != editor {
+            return;
+        }
         if doc.path != path || doc.saving.is_some() {
             doc.autosave.overwriting = false;
             return;
@@ -347,11 +389,11 @@ impl Autosave {
         self.conflict
     }
 
-    pub(super) fn overwriting(&self) -> bool {
+    pub(in crate::ui::panels) fn overwriting(&self) -> bool {
         self.overwriting
     }
 
-    pub(in crate::ui::panels) fn clear_overwriting(&mut self) {
+    pub(in crate::ui) fn clear_overwriting(&mut self) {
         self.overwriting = false;
     }
 }

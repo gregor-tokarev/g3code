@@ -2449,6 +2449,8 @@ impl Workspace {
             return None;
         }
         let overwriting = doc.autosave.overwriting();
+        let reloading = self.document_reloading(id, doc.editor.entity_id());
+        let busy = overwriting || reloading;
         let light = self.state.options.light;
         let accent = if light { rgb(0xb45309) } else { rgb(0xf59e0b) };
         let fill = accent.opacity(if light { 0.1 } else { 0.14 });
@@ -2501,9 +2503,13 @@ impl Workspace {
                                 .bg(self.surface())
                                 .text_color(self.fg())
                                 .font_weight(weight())
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(over))
-                                .child("Reload from disk")
+                                .when(!busy, |s| s.cursor_pointer().hover(move |s| s.bg(over)))
+                                .when(busy, |s| s.opacity(0.6))
+                                .child(if reloading {
+                                    "Reloading…"
+                                } else {
+                                    "Reload from disk"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.reload_document(id, cx);
                                 })),
@@ -2519,10 +2525,10 @@ impl Workspace {
                                 .bg(danger.opacity(if light { 0.08 } else { 0.14 }))
                                 .text_color(danger)
                                 .font_weight(weight())
-                                .when(!overwriting, |s| {
+                                .when(!busy, |s| {
                                     s.cursor_pointer().hover(move |s| s.bg(danger_over))
                                 })
-                                .when(overwriting, |s| s.opacity(0.6))
+                                .when(busy, |s| s.opacity(0.6))
                                 .child(if overwriting {
                                     "Overwriting…"
                                 } else {

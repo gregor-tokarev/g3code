@@ -858,6 +858,8 @@ impl Workspace {
                     if self.docs.get(&id).is_none_or(|doc| {
                         doc.path != path
                             || doc.saving.is_some()
+                            || doc.reviewing(cx)
+                            || doc.autosave.overwriting()
                             || doc.editor.entity_id() != editor
                             || doc.autosave.revision() != revision
                     }) {

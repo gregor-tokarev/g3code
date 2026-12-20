@@ -199,7 +199,7 @@ pub(super) struct Navigation {
     reads: HashSet<u64>,
     pub(super) refreshing: HashMap<u64, (Id, PathBuf)>,
     pub(super) reloading: HashMap<u64, (Id, PathBuf, bool, EntityId, u64)>,
-    pub(super) overwrite_reads: HashMap<u64, (Id, PathBuf, String)>,
+    pub(super) overwrite_reads: HashMap<u64, (Id, PathBuf, String, EntityId)>,
 }
 
 mod closed;
@@ -400,29 +400,42 @@ impl Workspace {
         }
     }
 
+    pub(in crate::ui) fn clear_pending_file_actions(&mut self) {
+        let nav = &mut self.panel_state.navigation;
+        nav.refreshing.clear();
+        nav.reloading.clear();
+        nav.overwrite_reads.clear();
+    }
+
     pub(in crate::ui) fn file_open_reply(
         &mut self,
         serial: Option<u64>,
         event: &mut api::Event,
     ) -> FileOpenReply {
         if let Some(serial) = serial
-            && let Some((owner, path, local_text)) =
+            && let Some((owner, path, local_text, editor)) =
                 self.panel_state.navigation.overwrite_reads.remove(&serial)
         {
             match event {
                 api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, fresh_hash))
                     if *ev_id == owner && *ev_path == path =>
                 {
-                    self.finish_overwrite_save(owner, path, local_text, fresh_hash.clone());
+                    self.finish_overwrite_save(owner, path, local_text, editor, fresh_hash.clone());
                 }
                 api::Event::Error(reason) => {
-                    if let Some(doc) = self.docs.get_mut(&owner) {
+                    if let Some(doc) = self.docs.get_mut(&owner)
+                        && doc.editor.entity_id() == editor
+                    {
                         doc.autosave.clear_overwriting();
+                        if self.selected == Some(owner) {
+                            self.toast = Some(reason.clone());
+                        }
                     }
-                    self.toast = Some(reason.clone());
                 }
                 _ => {
-                    if let Some(doc) = self.docs.get_mut(&owner) {
+                    if let Some(doc) = self.docs.get_mut(&owner)
+                        && doc.editor.entity_id() == editor
+                    {
                         doc.autosave.clear_overwriting();
                     }
                 }
