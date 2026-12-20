@@ -96,12 +96,12 @@ impl ThreadDefaults {
 }
 
 impl ModelTarget {
-    fn key(self) -> String {
+    fn key(self, scope: Option<Id>) -> String {
         match self {
             Self::Default(project) => scoped(MODEL, project),
             Self::Fallback => FALLBACK.into(),
             Self::Title(project) => scoped("thread.title-model", project),
-            Self::Writer(key) => key.to_owned(),
+            Self::Writer(key) => scoped(key, scope),
             Self::GeneratorTask(index) => super::generators::TASKS[index].0.to_owned(),
             Self::Scheduled => unreachable!("Scheduled tasks keep their own draft"),
         }
@@ -269,7 +269,9 @@ impl Workspace {
     fn stored_model(&self, target: ModelTarget) -> Option<Selection> {
         let value = match target {
             ModelTarget::Default(project) => self.thread_value(MODEL, project)?,
-            _ => self.preference(&target.key(), "").to_owned(),
+            _ => self
+                .preference(&target.key(self.preferences.scope), "")
+                .to_owned(),
         };
         self.parse_model(&value)
     }
@@ -502,10 +504,11 @@ impl Workspace {
         {
             self.set_shared_thread_value(MODEL, project, value);
         } else {
+            let key = target.key(self.preferences.scope);
             if let Some(value) = value {
-                self.state.options.preferences.insert(target.key(), value);
+                self.state.options.preferences.insert(key, value);
             } else {
-                self.state.options.preferences.remove(&target.key());
+                self.state.options.preferences.remove(&key);
             }
             self.save_settings();
         }
@@ -606,39 +609,57 @@ impl Workspace {
         }
         let controls = self.model_controls(s);
         if controls.fast || controls.ultrafast {
-            for (label, detail) in [
-                ("Standard", ""),
-                (
-                    "Fast",
-                    controls
-                        .fast_description
-                        .as_deref()
-                        .unwrap_or("2x speed, increased usage"),
-                ),
-                ("Ultrafast", "Even faster, more expensive"),
-            ] {
-                if (label == "Ultrafast" && !controls.ultrafast)
-                    || (label == "Fast" && !controls.fast)
-                {
-                    continue;
-                }
-                choices.push(TraitChoice {
-                    section: "Service Tier".into(),
-                    label: label.to_owned(),
-                    detail: detail.to_owned().into(),
-                    default: label
-                        == if controls.fast_default {
-                            "Fast"
-                        } else {
-                            "Standard"
+            if driver == "Claude" && !controls.ultrafast {
+                let fast_detail = controls.fast_description.as_deref().unwrap_or("");
+                for enabled in [true, false] {
+                    choices.push(TraitChoice {
+                        section: "Fast Mode".into(),
+                        label: if enabled { "On" } else { "Off" }.into(),
+                        detail: if enabled { fast_detail } else { "" }.to_owned().into(),
+                        default: false,
+                        selected: s.fast == enabled,
+                        value: Selection {
+                            fast: enabled,
+                            ultrafast: false,
+                            ..s.clone()
                         },
-                    selected: speed(s) == label,
-                    value: Selection {
-                        fast: label == "Fast",
-                        ultrafast: label == "Ultrafast",
-                        ..s.clone()
-                    },
-                });
+                    });
+                }
+            } else {
+                for (label, detail) in [
+                    ("Standard", ""),
+                    (
+                        "Fast",
+                        controls
+                            .fast_description
+                            .as_deref()
+                            .unwrap_or("2x speed, increased usage"),
+                    ),
+                    ("Ultrafast", "Even faster, more expensive"),
+                ] {
+                    if (label == "Ultrafast" && !controls.ultrafast)
+                        || (label == "Fast" && !controls.fast)
+                    {
+                        continue;
+                    }
+                    choices.push(TraitChoice {
+                        section: "Service Tier".into(),
+                        label: label.to_owned(),
+                        detail: detail.to_owned().into(),
+                        default: label
+                            == if controls.fast_default {
+                                "Fast"
+                            } else {
+                                "Standard"
+                            },
+                        selected: speed(s) == label,
+                        value: Selection {
+                            fast: label == "Fast",
+                            ultrafast: label == "Ultrafast",
+                            ..s.clone()
+                        },
+                    });
+                }
             }
         }
         if controls.standard_access {
@@ -769,38 +790,41 @@ impl Workspace {
     ) -> Div {
         let custom = matches!(target, ModelTarget::Title(_)) && self.saved_custom_model(s);
         let unavailable = !custom && self.unavailable_model(s);
+        let controls = self.model_controls(s);
+        let driver = self.driver_for(&s.provider);
         let opts = self.trait_choices(s);
-        if (unavailable && s.effort.is_empty()) || (!unavailable && opts.is_empty()) {
+        let only_standard_access = opts.len() == 1
+            && controls.standard_access
+            && opts[0].section.as_ref() == "Cyber Access";
+        if (unavailable && s.effort.is_empty())
+            || (!unavailable && (opts.is_empty() || only_standard_access))
+        {
             return div().hidden();
         }
+        let fast_active = (controls.fast && s.fast) || (controls.ultrafast && s.ultrafast);
         let mut labels = Vec::new();
         if !s.effort.is_empty() {
             labels.push(effort_display(&s.effort));
         }
-        let controls = self.model_controls(s);
-        if controls.standard_access {
-            labels.push("Standard".into());
-        }
-        // The standard speed is implicit when reasoning is shown. A faster
-        // tier modifies the reasoning label rather than adding another chip.
-        if (controls.fast || controls.ultrafast) && labels.is_empty() {
+        if fast_active {
             labels.push(speed(s).to_owned());
-        } else if (controls.fast && s.fast) || (controls.ultrafast && s.ultrafast) {
-            if !s.effort.is_empty() {
-                labels[0].push(' ');
-                labels[0].push_str(speed(s));
+        } else if (controls.fast || controls.ultrafast) && labels.is_empty() {
+            labels.push(if driver == "Claude" {
+                "Fast Off".to_owned()
             } else {
-                labels.push(speed(s).to_owned());
-            }
+                speed(s).to_owned()
+            });
         }
-        if s.supports_ultracode(self.driver_for(&s.provider)) && s.ultracode {
+        if s.supports_ultracode(driver) && s.ultracode {
             labels.push("Ultracode".into());
+        }
+        if labels.is_empty() {
+            labels.push("Options".into());
         }
         let custom_options = self.custom_options(s);
         if !custom_options.is_empty() {
-            // Copied service tiers modify the reasoning label just like
+            // Copied service tiers separate from reasoning with a dot just like
             // built-in tiers. Keep any additional custom options separate.
-            let driver = self.driver_for(&s.provider);
             let reasoning = custom_options
                 .iter()
                 .any(|opt| opt.reasoning(driver) && opt.selected(s, driver).is_some());
@@ -820,7 +844,7 @@ impl Workspace {
                     if opt.reasoning(driver)
                         && let Some(tier) = tier.filter(|c| c.id != "default")
                     {
-                        text.push(' ');
+                        text.push_str(" · ");
                         text.push_str(&tier.label);
                     }
                     labels.push(text);
@@ -940,7 +964,19 @@ impl Workspace {
             })
             .px(px(8.))
             .font_weight(FontWeight::NORMAL)
-            .child(icon("gauge").size(px(15.)).text_color(self.dim()))
+            .child(
+                icon(if fast_active { "zap" } else { "gauge" })
+                    .size(px(15.))
+                    .text_color(if fast_active {
+                        if driver == "Claude" {
+                            rgb(0xd97757)
+                        } else {
+                            self.fg()
+                        }
+                    } else {
+                        self.dim()
+                    }),
+            )
             .child(description.clone()),
         );
         if show_hint {
@@ -996,9 +1032,12 @@ impl Workspace {
             let detail = menu
                 .choices
                 .iter()
-                .map(|c| measure(&c.detail, 12.))
+                .map(|c| {
+                    let label_w = measure(&c.label, 14.) + if c.default { 48. } else { 0. };
+                    measure(&c.detail, 12.).max(label_w)
+                })
                 .fold(0., f32::max);
-            let chrome = if scrolls { 32. } else { 26. };
+            let chrome = if scrolls { 54. } else { 48. };
             let menu_width = px((detail.ceil() + chrome).max(160.)).min(screen.width - px(10.));
             // Keep the leading edge when a small shift is enough to fit.
             let align_end = button.left() + menu_width > screen.width;
@@ -1143,6 +1182,7 @@ impl Workspace {
                                     .child("Default"),
                             )
                         });
+                let focused = menu.index == Some(i);
                 pop = pop.child(
                     self.settings_control(format!("trait-{i}"), cx, move |this, _, _| {
                         this.set_trait(i)
@@ -1160,40 +1200,53 @@ impl Workspace {
                     }))
                     .font_weight(FontWeight::NORMAL)
                     .justify_start()
+                    .gap(px(8.))
                     .h(choice.height(compact))
                     .when(compact, |s| s.text_size(px(16.)))
                     .rounded(px(4.))
                     .px(px(8.))
-                    .when(choice.selected || menu.index == Some(i), |s| {
-                        s.bg(if self.state.options.light {
-                            self.scheme_color(
-                                "over",
-                                rgb(if menu.index == Some(i) {
-                                    0xf4f4f5
-                                } else {
-                                    0xededed
-                                }),
-                            )
-                        } else if menu.index == Some(i) {
-                            self.scheme_color("over", rgb(0x1a1a1a))
+                    .when(focused, |s| {
+                        let base = self.scheme_color(
+                            "over",
+                            rgb(if self.state.options.light {
+                                0xe4e4e7
+                            } else {
+                                0x2c2c2c
+                            }),
+                        );
+                        s.bg(base.blend(self.fg().opacity(if self.state.options.light {
+                            0.08
                         } else {
-                            self.scheme_color("over", rgb(0x222222))
-                        })
+                            0.14
+                        })))
                     })
-                    .child(col().child(label).when(
-                        !choice.detail.is_empty(),
-                        |s| {
-                            s.child(
-                                small()
-                                    .text_color(if self.state.options.light {
-                                        self.dim().opacity(0.8)
-                                    } else {
-                                        self.scheme_color("dim", rgb(0x848484))
-                                    })
-                                    .child(choice.detail.clone()),
-                            )
-                        },
-                    )),
+                    .when(!focused && choice.selected, |s| {
+                        s.bg(self.fg().opacity(if self.state.options.light {
+                            0.05
+                        } else {
+                            0.07
+                        }))
+                    })
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(label)
+                            .when(!choice.detail.is_empty(), |s| {
+                                s.child(
+                                    small()
+                                        .text_color(if self.state.options.light {
+                                            self.dim().opacity(0.8)
+                                        } else {
+                                            self.scheme_color("dim", rgb(0x848484))
+                                        })
+                                        .child(choice.detail.clone()),
+                                )
+                            }),
+                    )
+                    .when(choice.selected, |s| {
+                        s.child(icon("check").size(px(14.)).flex_none().text_color(self.fg()))
+                    }),
                 );
             }
             wrap = wrap.child(popup(pop));
@@ -1369,7 +1422,15 @@ impl Workspace {
             .map(|m| m.anchor.clone())
             .unwrap_or_else(|| Rc::new(Cell::new(Bounds::default())));
         let bounds = anchor.clone();
-        let selection = current.clone();
+        let selection = if target == ModelTarget::Fallback && !explicit {
+            Selection {
+                provider: String::new(),
+                model: String::new(),
+                ..Selection::default()
+            }
+        } else {
+            current.clone()
+        };
         let button =
             self.flat_settings_button(format!("model-{target:?}"), cx, move |this, w, cx| {
                 this.preferences.model_return = None;
@@ -2074,7 +2135,7 @@ impl Workspace {
             || self.preferences.default_source == Some(key);
         let mut markers = row().id(format!("markers-{key}")).gap(px(6.));
         if let Some(window) =
-            window.filter(|_| matches!(self.settings, Some("Threads" | "Worktrees")))
+            window.filter(|_| matches!(self.settings, Some("Threads" | "Worktrees" | "Projects")))
         {
             let id: SharedString = format!("thread-reset-{key}").into();
             let handle = self
@@ -2440,7 +2501,7 @@ impl Workspace {
 
     fn thread_reset_focused(&self, key: &str, window: &Window, cx: &App) -> bool {
         window.last_input_was_keyboard()
-            && matches!(self.settings, Some("Threads" | "Worktrees"))
+            && matches!(self.settings, Some("Threads" | "Worktrees" | "Projects"))
             && self
                 .preferences
                 .discovery

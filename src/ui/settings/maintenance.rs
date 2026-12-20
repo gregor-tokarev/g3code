@@ -268,6 +268,7 @@ impl Workspace {
                 .flex_1()
                 .h(px(46.))
                 .px(px(12.))
+                .when(i % 2 == 1, |s| s.border_l_1().border_color(self.settings_line()))
                 .justify_between()
                 .child(label)
                 .child(self.toggle_track(on))
@@ -486,13 +487,35 @@ impl Workspace {
                 .child(spacer())
                 .child(icon("chevron-down").size(px(12.)))
         } else {
-            self.choice(
+            let selector = self.choice(
                 "background-activity",
                 if custom { "Advanced" } else { profile },
                 &["Balanced", "Performance", "Battery saver", "Advanced"],
                 160.,
                 cx,
-            )
+            );
+            if custom {
+                row()
+                    .flex_none()
+                    .gap(px(8.))
+                    .child(selector)
+                    .child(
+                        self.settings_button("power-advanced", cx, |this, _, _| {
+                            this.preferences.picker = None;
+                            this.preferences.dialog = Some(Dialog::Power);
+                        })
+                        .aria_label("Configure advanced background activity")
+                        .size(px(if self.preferences.phone { 32. } else { 28. }))
+                        .px(px(0.))
+                        .justify_center()
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Configure background activity").build(w, cx)
+                        })
+                        .child(icon("settings").size(px(14.))),
+                    )
+            } else {
+                selector
+            }
         };
         let info = row()
             .id("power-tip")

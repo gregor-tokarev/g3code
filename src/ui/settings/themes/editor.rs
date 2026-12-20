@@ -229,14 +229,6 @@ impl Workspace {
             );
         let mut panel = col()
             .id("theme-editor")
-            .when(self.settings.is_none(), |s| {
-                s.capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                    if s.theme_key(&e.keystroke.key, w, cx) {
-                        cx.stop_propagation();
-                        w.prevent_default();
-                    }
-                }))
-            })
             .absolute()
             .left(px(x))
             .top(px(y))
@@ -411,6 +403,7 @@ pub(super) struct Draft {
     pub(super) palettes: [Colors; 2],
     pub(super) mode: usize,
     advanced: bool,
+    should_regenerate_guided: bool,
     expanded: bool,
     minimized: bool,
     pub(super) inspecting: bool,
@@ -431,7 +424,9 @@ impl Draft {
             return;
         }
         c.insert(role.into(), value);
-        if !self.advanced && matches!(role, "canvas" | "accent") {
+        if self.advanced {
+            self.should_regenerate_guided = true;
+        } else if matches!(role, "canvas" | "accent") {
             *c = derived(self.mode, c["canvas"], c["accent"]);
         }
         self.error = None;
@@ -553,7 +548,7 @@ impl Draft {
     }
 }
 impl Workspace {
-    pub(in crate::ui::settings) fn new_theme(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn new_theme(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let key = self.theme_for_mode(self.state.options.light).to_owned();
         self.open_theme(&key, false, false, w, cx);
     }
@@ -664,8 +659,10 @@ impl Workspace {
             .detach();
             colors.insert(role, field);
         }
+        self.hint = None;
         self.preferences.themes.trigger = w.focused(cx);
         self.preferences.themes.notice = None;
+        let advanced = saved.map_or(index != 0, |t| !t.managed);
         self.preferences.themes.draft = Some(Draft {
             old: saved.filter(|_| editing).cloned(),
             name: name.clone(),
@@ -675,7 +672,8 @@ impl Workspace {
             mode,
             palettes,
             expanded,
-            advanced: saved.map_or(index != 0, |t| !t.managed),
+            advanced,
+            should_regenerate_guided: advanced,
             minimized: false,
             inspecting: false,
             from_inspector: false,
@@ -705,9 +703,13 @@ impl Workspace {
         let Some(d) = &mut self.preferences.themes.draft else {
             return;
         };
-        if d.name.read(cx).value().trim().is_empty() {
+        let raw_name = d.name.read(cx).value().trim().to_owned();
+        if raw_name.is_empty() {
             return;
         }
+        let merged = d.matches(&raw_name, &library).is_some();
+        let edited_mode = d.mode;
+        let created = d.old.is_none();
         match d.saved(&library, cx) {
             Err(e) => {
                 d.error = Some(e);
@@ -719,12 +721,56 @@ impl Workspace {
                     .as_ref()
                     .filter(|t| t.id != theme.id)
                     .map(|t| t.id.clone());
-                let activate = d.old.is_none() || retired.is_some();
+                let activate = created || retired.is_some() || merged;
                 self.dismiss_theme_layer(w, cx);
                 let key = format!("user:{}", theme.id);
-                self.save_theme(theme, false, retired.as_deref());
-                if activate {
-                    self.apply_theme(&key);
+                let was_active =
+                    self.theme_for_mode(true) == key || self.theme_for_mode(false) == key;
+                self.save_theme(theme.clone(), activate, retired.as_deref());
+                if activate
+                    && let Some(only) = theme.single()
+                    && only != self.state.options.light
+                {
+                    self.apply_setting("scheme", if only { "Light" } else { "Dark" }, w, cx);
+                }
+                let (title, detail) = if merged {
+                    let appearance = if edited_mode == 0 { "light" } else { "dark" };
+                    (
+                        format!("{} updated", theme.name),
+                        format!("Its {appearance} palette was added."),
+                    )
+                } else if !created {
+                    (
+                        format!("{} saved", theme.name),
+                        if was_active {
+                            "Your changes are now active.".to_owned()
+                        } else {
+                            "Your changes are saved.".to_owned()
+                        },
+                    )
+                } else {
+                    (
+                        format!("{} created", theme.name),
+                        match theme.single() {
+                            Some(true) => "It’s now your light theme.",
+                            Some(false) => "It’s now your dark theme.",
+                            None => "It’s now active.",
+                        }
+                        .to_owned(),
+                    )
+                };
+                if self.settings.is_none() {
+                    self.temporary_notice(format!("{title} — {detail}"), cx);
+                } else {
+                    self.preferences.themes.notice =
+                        Some((title, detail, std::time::Instant::now()));
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(5))
+                            .await;
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
                 }
             }
         }
@@ -922,9 +968,18 @@ impl Workspace {
                     self.editor_control("theme-advanced", cx, |d, w, cx| {
                         d.advanced = !d.advanced;
                         d.selected = None;
-                        if !d.advanced {
-                            let c = &d.palettes[d.mode];
-                            d.palettes[d.mode] = derived(d.mode, c["canvas"], c["accent"]);
+                        if !d.advanced && d.should_regenerate_guided {
+                            let both = d.old.as_ref().is_some_and(|t| t.single().is_none());
+                            if both {
+                                for mode in 0..2 {
+                                    let c = &d.palettes[mode];
+                                    d.palettes[mode] = derived(mode, c["canvas"], c["accent"]);
+                                }
+                            } else {
+                                let c = &d.palettes[d.mode];
+                                d.palettes[d.mode] = derived(d.mode, c["canvas"], c["accent"]);
+                            }
+                            d.should_regenerate_guided = false;
                         }
                         d.sync(w, cx);
                     })

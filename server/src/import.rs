@@ -204,7 +204,7 @@ struct Location {
 
 // Agent histories stay local. Extract the session directory only; the importer
 // reads the conversation only after the user confirms a selection.
-fn session_folder(file: &Path) -> Option<PathBuf> {
+fn session_folder_paths(file: &Path) -> Option<(PathBuf, PathBuf)> {
     let input = BufReader::new(std::fs::File::open(file).ok()?.take(256 * 1024));
     for line in input.split(b'\n').take(16).flatten() {
         let Ok(meta) = serde_json::from_slice::<Metadata>(&line) else {
@@ -214,10 +214,15 @@ fn session_folder(file: &Path) -> Option<PathBuf> {
             && path.is_absolute()
             && path.is_dir()
         {
-            return path.canonicalize().ok();
+            let canonical = path.canonicalize().ok()?;
+            return Some((path, canonical));
         }
     }
     None
+}
+
+fn session_folder(file: &Path) -> Option<PathBuf> {
+    session_folder_paths(file).map(|(_, canonical)| canonical)
 }
 
 impl Engine {
@@ -279,6 +284,7 @@ impl Engine {
 
 struct Session {
     id: Id,
+    raw_folder: PathBuf,
     folder: PathBuf,
     source: &'static str,
     file: PathBuf,
@@ -353,7 +359,7 @@ fn sessions(inner: &Arc<Mutex<Engine>>, sources: &[String]) -> Result<(Vec<Sessi
     truncated |= files.len() > 4096;
     let mut result = Vec::new();
     for (modified, source, file) in files.into_iter().take(4096) {
-        let Some(folder) = session_folder(&file) else {
+        let Some((raw_folder, folder)) = session_folder_paths(&file) else {
             continue;
         };
         let mut hasher = Sha256::new();
@@ -369,6 +375,7 @@ fn sessions(inner: &Arc<Mutex<Engine>>, sources: &[String]) -> Result<(Vec<Sessi
         id.copy_from_slice(&hasher.finalize()[..16]);
         result.push(Session {
             id: Id::from_bytes(id),
+            raw_folder,
             folder,
             source,
             file,
@@ -378,32 +385,216 @@ fn sessions(inner: &Arc<Mutex<Engine>>, sources: &[String]) -> Result<(Vec<Sessi
     Ok((result, truncated))
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn normalize_exact(path: &Path) -> String {
+    let mut text = normalize_lexical(path).to_string_lossy().replace('\\', "/");
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if cfg!(windows) {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
+fn normalize_prefix(path: &Path) -> String {
+    let mut text = normalize_exact(path);
+    if !text.ends_with('/') {
+        text.push('/');
+    }
+    text
+}
+
+struct ScannerExclusions {
+    exact_roots: std::collections::HashSet<String>,
+    ancestors: Vec<String>,
+}
+
+impl ScannerExclusions {
+    fn new(inner: &Arc<Mutex<Engine>>) -> Self {
+        let mut exact_roots = std::collections::HashSet::new();
+        let mut ancestors = Vec::new();
+        let mut add_exact = |path: PathBuf| {
+            exact_roots.insert(normalize_exact(&path));
+            if let Ok(canonical) = path.canonicalize() {
+                exact_roots.insert(normalize_exact(&canonical));
+            }
+        };
+        let mut add_ancestor = |path: PathBuf| {
+            let prefix = normalize_prefix(&path);
+            if !ancestors.contains(&prefix) {
+                ancestors.push(prefix);
+            }
+            if let Ok(canonical) = path.canonicalize() {
+                let prefix = normalize_prefix(&canonical);
+                if !ancestors.contains(&prefix) {
+                    ancestors.push(prefix);
+                }
+            }
+        };
+
+        let home = dirs::home_dir();
+        if let Some(ref home) = home {
+            add_exact(home.clone());
+            add_ancestor(home.join("Downloads"));
+            add_ancestor(home.join("Documents").join("Codex"));
+            add_ancestor(home.join(".t3"));
+            add_ancestor(home.join(".g3"));
+            add_ancestor(home.join(".g3code"));
+        }
+        add_exact(std::env::temp_dir());
+        add_exact(PathBuf::from("/tmp"));
+        add_exact(PathBuf::from("/private/tmp"));
+
+        let (base_dir, custom_worktrees) = {
+            let engine = inner.lock().unwrap();
+            let custom = engine
+                .state
+                .options
+                .preferences
+                .get("worktree-directory")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            (engine.root.clone(), custom)
+        };
+        add_ancestor(base_dir.join("worktrees"));
+        add_ancestor(base_dir);
+        if let Some(custom) = custom_worktrees {
+            let path = if let Some(rest) = custom.strip_prefix("~/") {
+                home.as_ref().map(|h| h.join(rest))
+            } else {
+                Some(PathBuf::from(custom))
+            };
+            if let Some(path) = path.filter(|p| {
+                p.is_absolute() && !exact_roots.contains(&normalize_exact(p))
+            }) {
+                add_ancestor(path);
+            }
+        }
+
+        Self {
+            exact_roots,
+            ancestors,
+        }
+    }
+
+    fn is_excluded(&self, path: &Path) -> bool {
+        if self.exact_roots.contains(&normalize_exact(path)) {
+            return true;
+        }
+        let prefix = normalize_prefix(path);
+        self.ancestors.iter().any(|root| prefix.starts_with(root))
+            || prefix.contains("/.t3/worktrees/")
+            || prefix.contains("/.g3/worktrees/")
+            || prefix.contains("/.g3code/worktrees/")
+    }
+}
+
+enum GitKind {
+    Repository,
+    Worktree,
+    NotGit,
+}
+
+fn is_linked_worktree_gitdir(path: &Path) -> bool {
+    path.file_name().is_some()
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case("worktrees"))
+}
+
+fn git_kind(folder: &Path) -> GitKind {
+    let git_path = folder.join(".git");
+    let Ok(meta) = std::fs::metadata(&git_path) else {
+        return GitKind::NotGit;
+    };
+    if meta.is_dir() {
+        return if git_path.join("HEAD").is_file() && git_path.join("objects").is_dir() {
+            GitKind::Repository
+        } else {
+            GitKind::NotGit
+        };
+    }
+    let mut bytes = Vec::new();
+    if std::fs::File::open(&git_path)
+        .and_then(|file| file.take(4096).read_to_end(&mut bytes))
+        .is_err()
+    {
+        return GitKind::NotGit;
+    }
+    let pointer = String::from_utf8_lossy(&bytes);
+    let Some(target) = pointer
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))
+        .filter(|target| !target.is_empty())
+    else {
+        return GitKind::NotGit;
+    };
+    let raw_target = Path::new(target);
+    let git_dir = normalize_lexical(&if raw_target.is_absolute() {
+        raw_target.to_path_buf()
+    } else {
+        folder.join(raw_target)
+    });
+    if is_linked_worktree_gitdir(&git_dir)
+        || git_dir
+            .canonicalize()
+            .ok()
+            .is_some_and(|canonical| is_linked_worktree_gitdir(&canonical))
+    {
+        return GitKind::Worktree;
+    }
+    if git_dir.join("HEAD").is_file() {
+        GitKind::Repository
+    } else {
+        GitKind::NotGit
+    }
+}
+
 pub(super) fn scan(inner: &Arc<Mutex<Engine>>, sources: &[String]) -> Result<Event> {
     let (found, mut truncated) = sessions(inner, sources)?;
+    let exclusions = ScannerExclusions::new(inner);
     let mut projects = Vec::<HistoryProject>::new();
     let mut index = HashMap::new();
+    let mut skipped = std::collections::HashSet::new();
     for item in found {
+        if exclusions.is_excluded(&item.raw_folder) || exclusions.is_excluded(&item.folder) {
+            continue;
+        }
         let folder = item.folder;
+        if skipped.contains(&folder) {
+            continue;
+        }
         let at = if let Some(&i) = index.get(&folder) {
             i
         } else {
+            let git = match git_kind(&folder) {
+                GitKind::Worktree => {
+                    skipped.insert(folder);
+                    continue;
+                }
+                GitKind::Repository => true,
+                GitKind::NotGit => false,
+            };
             if projects.len() == 512 {
                 truncated = true;
                 continue;
             }
-            // An empty .git directory is not a checkout, and a worktree's
-            // .git can be a file. Let Git validate the working directory.
-            let git = folder.ancestors().any(|p| p.join(".git").exists())
-                && workspace::run_with_timeout(
-                    &folder,
-                    "git",
-                    &["rev-parse", "--is-inside-work-tree"],
-                    Some(1024),
-                    3,
-                )
-                .ok()
-                .flatten()
-                .is_some_and(|out| out.trim() == "true");
             let repository = if git {
                 repositories::identity(&folder)
             } else {

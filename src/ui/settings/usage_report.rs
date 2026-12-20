@@ -11,7 +11,8 @@ struct Totals {
     write: u64,
     usd: f64,
     savings: f64,
-    unpriced: bool,
+    records: u64,
+    unpriced_records: u64,
     unknown_savings: bool,
 }
 
@@ -35,6 +36,9 @@ impl Totals {
             write,
             ..Default::default()
         };
+        if totals.tokens() > 0 {
+            totals.records = 1;
+        }
         if let Some([i, o, r, w]) = rates {
             totals.usd =
                 (i * input as f64 + o * output as f64 + r * cached as f64 + w * write as f64)
@@ -42,7 +46,9 @@ impl Totals {
             totals.savings = (i - r) * cached as f64 / 1_000_000.;
         } else {
             totals.usd = item.cost_usd.unwrap_or_default();
-            totals.unpriced = item.cost_usd.is_none() && totals.tokens() > 0;
+            if item.cost_usd.is_none() && totals.tokens() > 0 {
+                totals.unpriced_records = 1;
+            }
             totals.unknown_savings = cached > 0;
         }
         totals
@@ -54,8 +60,22 @@ impl Totals {
         self.write = self.write.saturating_add(other.write);
         self.usd += other.usd;
         self.savings += other.savings;
-        self.unpriced |= other.unpriced;
+        self.records = self.records.saturating_add(other.records);
+        self.unpriced_records = self.unpriced_records.saturating_add(other.unpriced_records);
         self.unknown_savings |= other.unknown_savings;
+    }
+    fn is_all_unpriced(&self) -> bool {
+        self.records > 0 && self.unpriced_records >= self.records
+    }
+    fn has_unpriced(&self) -> bool {
+        self.unpriced_records > 0
+    }
+    fn unpriced_share(&self) -> f64 {
+        if self.records == 0 {
+            0.
+        } else {
+            self.unpriced_records as f64 / self.records as f64
+        }
     }
     fn tokens(&self) -> u64 {
         self.input
@@ -64,7 +84,7 @@ impl Totals {
             .saturating_add(self.output)
     }
     fn cost(&self) -> String {
-        if self.unpriced {
+        if self.is_all_unpriced() {
             "—".into()
         } else {
             format!("${:.2}", self.usd)
@@ -79,7 +99,7 @@ impl Totals {
     }
     fn amount(&self, metric: Metric) -> f64 {
         if metric == Metric::Cost {
-            if self.unpriced { 0. } else { self.usd }
+            self.usd
         } else {
             self.tokens() as f64
         }
@@ -334,7 +354,7 @@ impl Workspace {
             ("Output", count(totals.output)),
             (
                 "Cache savings",
-                if totals.unknown_savings {
+                if totals.unknown_savings && totals.savings == 0. {
                     "—".to_string()
                 } else {
                     format!("${:.2}", totals.savings)
@@ -416,13 +436,18 @@ impl Workspace {
                 .collect::<Vec<_>>()
         } else {
             let mut items = r.models.iter().collect::<Vec<_>>();
-            items.sort_by(|(_, a), (_, b)| b.amount(u.metric).total_cmp(&a.amount(u.metric)));
+            items.sort_by(|(_, a), (_, b)| {
+                b.amount(u.metric)
+                    .total_cmp(&a.amount(u.metric))
+                    .then_with(|| b.tokens().cmp(&a.tokens()))
+            });
             items
         };
         let total = r.totals.amount(u.metric);
         for (i, (name, value)) in data.into_iter().enumerate() {
             let key = name.clone();
-            let share = if total > 0. {
+            let unpriced_cost = u.metric == Metric::Cost && value.is_all_unpriced();
+            let share = if total > 0. && !unpriced_cost {
                 format!("{:.1}%", 100. * value.amount(u.metric) / total)
             } else {
                 "—".into()
@@ -458,14 +483,22 @@ impl Workspace {
                     s.child(div().w(relative(0.35)).child(value.cost()))
                 })
                 .when(!u.by_date, |s| {
-                    s.child(div().w(px(84.)).text_right().child(value.cost()))
-                        .child(
-                            small()
-                                .w(px(58.))
-                                .text_right()
-                                .text_color(self.dim())
-                                .child(share),
-                        )
+                    s.child(if value.is_all_unpriced() {
+                        div()
+                            .w(px(84.))
+                            .text_right()
+                            .text_color(self.dim())
+                            .child("Unpriced")
+                    } else {
+                        div().w(px(84.)).text_right().child(value.cost())
+                    })
+                    .child(
+                        small()
+                            .w(px(58.))
+                            .text_right()
+                            .text_color(self.dim())
+                            .child(share),
+                    )
                 })
                 .child(div().w(px(70.)).text_right().child(count(value.tokens())));
             body = body.child(item);
@@ -493,23 +526,38 @@ impl Workspace {
                     .line_height(px(40.))
                     .child(r.totals.value(metric)),
             )
-            .child(small().text_color(self.dim()).child(format!(
-                "{} session{}{}",
-                r.sessions,
-                if r.sessions == 1 { "" } else { "s" },
-                if metric == Metric::Cost {
-                    " · API estimate"
+            .child(small().text_color(self.dim()).child(if metric != Metric::Cost {
+                format!(
+                    "{} session{}",
+                    r.sessions,
+                    if r.sessions == 1 { "" } else { "s" }
+                )
+            } else if r.totals.has_unpriced() {
+                let pct = r.totals.unpriced_share() * 100.;
+                let share = if pct > 0. && pct < 1. {
+                    "<1%".to_owned()
                 } else {
-                    ""
-                }
-            )));
+                    format!("{pct:.0}%")
+                };
+                format!(
+                    "{} session{} · API estimate excludes {share} unpriced records",
+                    r.sessions,
+                    if r.sessions == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{} session{} · API estimate",
+                    r.sessions,
+                    if r.sessions == 1 { "" } else { "s" }
+                )
+            }));
         for (name, amount) in &r.providers {
             summary = summary.child(
                 row()
                     .gap(px(8.))
                     .mt(px(12.))
                     .child(self.logo(name, 16.))
-                    .child(name.clone())
+                    .child(usage::provider_label(name).to_owned())
                     .child(spacer())
                     .child(amount.value(metric)),
             );
@@ -530,13 +578,17 @@ impl Workspace {
             .child(top.flex_none())
             .child(self.usage_totals(&r.totals))
             .child(self.usage_breakdown(&r, cx));
-        if r.totals.unpriced || r.totals.unknown_savings {
+        if r.totals.has_unpriced() || r.totals.unknown_savings {
             body = body.child(
                 row()
+                    .flex_wrap()
                     .gap(px(8.))
-                    .child(muted_label(
-                        "— means costs or savings are unavailable for one or more models.",
-                    ))
+                    .child(
+                        muted_label(
+                            "— means costs or savings are unavailable for one or more models.",
+                        )
+                        .whitespace_normal(),
+                    )
                     .child(
                         self.settings_button("edit-prices", cx, |this, w, cx| {
                             this.edit_prices(w, cx)

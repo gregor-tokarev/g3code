@@ -1,5 +1,5 @@
-// The sidebar filters conversations in place. Its query must survive opening
-// an unrelated palette, a conversation, or the in-thread Find bar.
+// The sidebar filters conversations in place and clears when opening a result.
+// Its query survives opening an unrelated palette or the in-thread Find bar.
 use super::*;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
@@ -186,6 +186,14 @@ impl ThreadSearch {
         save_json(&self.history_file, &self.history)
     }
 
+    fn clear_query(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
+        self.cached_value = SharedString::default();
+        self.changed(String::new(), cx);
+        self.input.update(cx, |i, cx| {
+            i.set_value("", w, cx);
+        });
+    }
+
     fn replace(&mut self, value: String, w: &mut Window, cx: &mut Context<Workspace>) {
         // Programmatic input changes need the same reset as typed queries.
         self.cached_value = value.clone().into();
@@ -326,7 +334,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.thread_search.remember(cx);
-        self.thread_search.selected = Some(id);
+        self.thread_search.clear_query(w, cx);
         if let Some((message, query)) = hit {
             self.open_message_match(id, message, query, w, cx);
         } else {

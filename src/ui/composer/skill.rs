@@ -308,7 +308,7 @@ impl Workspace {
                 div()
                     .font_weight(weight())
                     .truncate()
-                    .child(skill.label.clone()),
+                    .child(super::format_skill_label(skill)),
             )
             .child(
                 div()

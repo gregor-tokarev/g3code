@@ -1,6 +1,149 @@
 use super::*;
+use ::image::{
+    AnimationDecoder as _, DynamicImage, ImageDecoder, ImageFormat as ImgFormat, ImageReader,
+    Limits, codecs, imageops::FilterType, metadata::Orientation,
+};
 use kit::component::input::InlineTokenContext;
-use std::path::Path;
+use std::{
+    fs,
+    io::{BufReader, Cursor, Write as _},
+    path::Path,
+};
+
+const MAX_IMAGE_EDGE: u32 = 2000;
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_DECODE_SOURCE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_DECODE_PIXELS: u64 = 64_000_000;
+
+fn image_format_for_extension(path: &Path) -> Option<ImgFormat> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some(ImgFormat::Png),
+        "jpg" | "jpeg" => Some(ImgFormat::Jpeg),
+        "webp" => Some(ImgFormat::WebP),
+        "gif" => Some(ImgFormat::Gif),
+        _ => None,
+    }
+}
+
+fn extension_for_format(format: ImgFormat) -> &'static str {
+    match format {
+        ImgFormat::Jpeg => "jpg",
+        ImgFormat::WebP => "webp",
+        ImgFormat::Gif => "gif",
+        _ => "png",
+    }
+}
+
+fn is_animated_gif(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(decoder) = codecs::gif::GifDecoder::new(BufReader::new(file)) else {
+        return false;
+    };
+    let mut frames = decoder.into_frames();
+    frames.next().is_some() && frames.next().is_some()
+}
+
+fn encode_with_format(
+    image: &DynamicImage,
+    format: ImgFormat,
+    jpeg_quality: u8,
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    match format {
+        ImgFormat::Jpeg => {
+            let rgb = image.to_rgb8();
+            let mut encoder = codecs::jpeg::JpegEncoder::new_with_quality(&mut out, jpeg_quality);
+            encoder.encode_image(&rgb)?;
+        }
+        ImgFormat::Png => {
+            image.write_to(&mut Cursor::new(&mut out), ImgFormat::Png)?;
+        }
+        ImgFormat::WebP => {
+            image.write_to(&mut Cursor::new(&mut out), ImgFormat::WebP)?;
+        }
+        ImgFormat::Gif => {
+            image.write_to(&mut Cursor::new(&mut out), ImgFormat::Gif)?;
+        }
+        _ => {
+            image.write_to(&mut Cursor::new(&mut out), ImgFormat::Png)?;
+        }
+    }
+    Ok(out)
+}
+
+fn encode_within_cap(
+    mut image: DynamicImage,
+    preferred: ImgFormat,
+    keep_format: bool,
+) -> anyhow::Result<(Vec<u8>, ImgFormat)> {
+    let mut format = preferred;
+    let qualities: &[u8] = if format == ImgFormat::Jpeg {
+        &[88, 80, 72]
+    } else {
+        &[88]
+    };
+    for &q in qualities {
+        let bytes = encode_with_format(&image, format, q)?;
+        if bytes.len() as u64 <= MAX_IMAGE_BYTES {
+            return Ok((bytes, format));
+        }
+    }
+    if !keep_format && format != ImgFormat::Jpeg {
+        format = ImgFormat::Jpeg;
+        for &q in &[88, 80, 72] {
+            let bytes = encode_with_format(&image, format, q)?;
+            if bytes.len() as u64 <= MAX_IMAGE_BYTES {
+                return Ok((bytes, format));
+            }
+        }
+    }
+    for scale in [0.75_f32, 0.55_f32] {
+        let next_w = ((image.width() as f32) * scale).round().max(1.) as u32;
+        let next_h = ((image.height() as f32) * scale).round().max(1.) as u32;
+        image = image.resize(next_w, next_h, FilterType::Lanczos3);
+        let bytes = encode_with_format(&image, format, 72)?;
+        if bytes.len() as u64 <= MAX_IMAGE_BYTES {
+            return Ok((bytes, format));
+        }
+    }
+    anyhow::bail!("Image still exceeds the 10 MB limit after resizing.")
+}
+
+fn ensure_attachments_dir(root: &Path) -> anyhow::Result<PathBuf> {
+    let dir = root.join("attachments");
+    let mut folder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        folder.mode(0o700);
+    }
+    folder.recursive(true).create(&dir)?;
+    Ok(dir.canonicalize()?)
+}
+
+fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let tmp = dir.join(format!(".resize-{}.tmp", Id::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 
 pub(in crate::ui) struct ImageRemoval {
     owner: Id,
@@ -127,6 +270,113 @@ impl Workspace {
         true
     }
 
+    fn process_image_attachment(&self, path: &Path, in_place: bool) -> Result<PathBuf, String> {
+        if !self.image_attachment(path) {
+            return Ok(path.to_path_buf());
+        }
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(path.to_path_buf());
+        };
+        let len = meta.len();
+        if !self.pref_on("resize-image-attachments", true) {
+            if len > MAX_IMAGE_BYTES {
+                return Err(
+                    "Image exceeds the 10 MB limit. Turn on \"Resize image attachments\" in Settings to scale it automatically."
+                        .into(),
+                );
+            }
+            return Ok(path.to_path_buf());
+        }
+        if len > MAX_DECODE_SOURCE_BYTES {
+            return Err("Image is too large to resize (over 50 MB).".into());
+        }
+        let Ok(reader) = ImageReader::open(path) else {
+            return Ok(path.to_path_buf());
+        };
+        let Ok(mut reader) = reader.with_guessed_format() else {
+            return Ok(path.to_path_buf());
+        };
+        let Some(detected_format) = reader
+            .format()
+            .or_else(|| image_format_for_extension(path))
+        else {
+            return Ok(path.to_path_buf());
+        };
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        reader.limits(limits);
+        let Ok(mut decoder) = reader.into_decoder() else {
+            return Ok(path.to_path_buf());
+        };
+        let (w, h) = decoder.dimensions();
+        if w.max(h) <= MAX_IMAGE_EDGE && len <= MAX_IMAGE_BYTES {
+            return Ok(path.to_path_buf());
+        }
+        if detected_format == ImgFormat::Gif && is_animated_gif(path) {
+            if len <= MAX_IMAGE_BYTES {
+                return Ok(path.to_path_buf());
+            }
+            return Err("Animated GIF exceeds the 10 MB limit.".into());
+        }
+        if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+            return Err("Image resolution is too large to resize.".into());
+        }
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut decoded = DynamicImage::from_decoder(decoder)
+            .map_err(|e| format!("Could not decode image attachment: {e}"))?;
+        decoded.apply_orientation(orientation);
+        if decoded.width().max(decoded.height()) > MAX_IMAGE_EDGE {
+            decoded = decoded.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::Lanczos3);
+        }
+        let Some(root) = self.client.recovery_dir.parent() else {
+            return Ok(path.to_path_buf());
+        };
+        let dir = ensure_attachments_dir(root)
+            .map_err(|e| format!("Could not prepare attachment directory: {e}"))?;
+        let can_replace = in_place
+            && path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p == dir);
+        let target_format = if can_replace {
+            image_format_for_extension(path).unwrap_or(detected_format)
+        } else {
+            detected_format
+        };
+        let (bytes, out_format) = encode_within_cap(decoded, target_format, can_replace)
+            .map_err(|e| e.to_string())?;
+        if can_replace {
+            write_atomic(&dir, path, &bytes)
+                .map_err(|e| format!("Could not save resized image: {e}"))?;
+            Ok(path.to_path_buf())
+        } else {
+            let out = dir.join(format!(
+                "{}.{}",
+                Id::new_v4(),
+                extension_for_format(out_format)
+            ));
+            write_atomic(&dir, &out, &bytes)
+                .map_err(|e| format!("Could not save resized image: {e}"))?;
+            Ok(out)
+        }
+    }
+
+    pub(in crate::ui) fn prepare_image_attachment(&self, path: PathBuf) -> Result<PathBuf, String> {
+        self.process_image_attachment(&path, false)
+    }
+
+    pub(in crate::ui) fn prepare_image_attachments(
+        &self,
+        files: Vec<PathBuf>,
+    ) -> Result<Vec<PathBuf>, String> {
+        files
+            .into_iter()
+            .map(|path| self.prepare_image_attachment(path))
+            .collect()
+    }
+
     pub(super) fn insert_image_link(
         &mut self,
         owner: Id,
@@ -134,6 +384,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Err(error) = self.process_image_attachment(path, true) {
+            self.toast = Some(error);
+        }
         let Some(text) = link(path) else { return };
         let Some((_, _, input)) = self.reply_context(owner) else {
             return;

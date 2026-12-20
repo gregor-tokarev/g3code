@@ -28,6 +28,12 @@ impl BrowserSettings {
     pub(in crate::ui::settings) fn close_menu(&mut self) -> bool {
         self.menu.take().is_some()
     }
+
+    pub(in crate::ui::settings) fn input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.names
+            .values()
+            .any(|field| field.read(cx).focus_handle(cx).is_focused(window))
+    }
 }
 
 impl Profiles {
@@ -358,6 +364,49 @@ impl Workspace {
         )
     }
 
+    pub(in crate::ui::settings) fn cancel_browser_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((id, field)) = self
+            .preferences
+            .browser
+            .names
+            .iter()
+            .find(|(_, field)| field.read(cx).focus_handle(cx).is_focused(window))
+            .map(|(&id, field)| (id, field.clone()))
+        {
+            let saved = self
+                .profiles()
+                .map_or_else(|_| String::new(), |p| p.name(id).to_owned());
+            field.update(cx, |s, cx| s.set_value(saved, window, cx));
+            self.focus.focus(window, cx);
+            return true;
+        }
+        if let Some(field) = self.preferences.inputs.get("search-template").cloned()
+            && field.read(cx).focus_handle(cx).is_focused(window)
+        {
+            let saved = self.preference("search-template", "").to_owned();
+            field.update(cx, |s, cx| s.set_value(saved, window, cx));
+            self.focus.focus(window, cx);
+            return true;
+        }
+        for key in ["browser-width", "browser-height"] {
+            if let Some(field) = self.preferences.inputs.get(key).cloned()
+                && field.read(cx).focus_handle(cx).is_focused(window)
+            {
+                if let Some((w, h)) = self.browser_viewport() {
+                    let saved = if key == "browser-width" { w } else { h }.to_string();
+                    field.update(cx, |s, cx| s.set_value(saved, window, cx));
+                }
+                self.focus.focus(window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
     fn profile_name_field(
         &mut self,
         id: Id,
@@ -568,7 +617,7 @@ impl Workspace {
         let engine = self.preference("engine", "DuckDuckGo");
         let mut browsing = vec![list,
             self.settings_row_with_reset("Open links in","Where links in the chat and terminal open. Hold ⌘ or Ctrl while clicking a link to open it in your default browser either way.",
-                self.choice("link-target",target,&["Your default browser","G3 Code"],160.,cx),
+                self.choice("link-target",target,&["Your default browser","G3 Code"],190.,cx),
                 self.reset_general("link-target",target!="Your default browser","link target",cx)),
             self.general_switch("auto-show-preview","Auto-show floating preview","Show the floating preview when an agent opens a browser or device unless the agent says otherwise, and when you close the right panel.",true,cx),
             self.settings_row_with_reset("Search engine","What the address bar searches when you type something that isn't a URL.",

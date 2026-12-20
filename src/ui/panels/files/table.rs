@@ -6,9 +6,11 @@ use std::cell::Cell;
 static TABULAR: std::sync::LazyLock<FontFeatures> =
     std::sync::LazyLock::new(|| FontFeatures(vec![("tnum".into(), 1)].into()));
 
-const GUTTER: f32 = 56.;
+const MIN_GUTTER: f32 = 32.;
 const MAX_COLUMNS: usize = 1024;
-const MIN_WIDTH: f32 = 128.;
+const MIN_COL_WIDTH: f32 = 48.;
+const MAX_COL_MIN: f32 = 128.;
+const WIDE_COL_MIN: f32 = 88.;
 
 pub(in crate::ui::panels) fn supported(path: &Path) -> bool {
     path.extension()
@@ -168,12 +170,24 @@ impl Records {
         self.starts.len().saturating_sub(2)
     }
 
-    fn widths(&self, window: &Window) -> Vec<f32> {
-        let mut widths = vec![MIN_WIDTH; self.columns.min(MAX_COLUMNS)];
+    fn gutter(&self) -> f32 {
+        let rows = self.count().max(1);
+        let digits = rows.ilog10() as usize + 1;
+        match digits {
+            0..=2 => MIN_GUTTER,
+            3 => 40.,
+            4 => 48.,
+            _ => (digits as f32 * 8. + 16.).max(56.),
+        }
+    }
+
+    fn widths(&self, window: &Window) -> (Vec<f32>, Vec<f32>) {
+        let count = self.columns.min(MAX_COLUMNS);
+        let mut widths = vec![MIN_COL_WIDTH; count];
+        let mut mins = vec![MIN_COL_WIDTH; count];
         if self.columns <= 30 {
-            let header = self.starts.get(1).copied().unwrap_or(0) as usize;
-            widths[header..].fill(25.);
-            for row in 0..self.starts.len().saturating_sub(1).min(20) {
+            let header = (self.starts.get(1).copied().unwrap_or(0) as usize).min(count);
+            for row in 0..self.starts.len().saturating_sub(1).min(50) {
                 for (column, width) in widths.iter_mut().enumerate() {
                     let Some(text) = self.cell(row, column) else {
                         break;
@@ -181,6 +195,9 @@ impl Records {
                     for line in text.lines() {
                         if line.len() > 256 {
                             *width = 320.;
+                            if row == 0 {
+                                mins[column] = MAX_COL_MIN;
+                            }
                             break;
                         }
                         let mut run = window.text_style().to_run(line.len());
@@ -193,12 +210,19 @@ impl Records {
                             &[run],
                             None,
                         );
-                        *width = width.max((unscale_px(shape.width) + 25.).min(320.));
+                        let measured = (unscale_px(shape.width) + 28.).min(320.);
+                        *width = width.max(measured);
+                        if row == 0 {
+                            mins[column] = mins[column].max(measured.min(MAX_COL_MIN));
+                        }
                     }
                 }
             }
+            for column in header..count {
+                mins[column] = widths[column].clamp(MIN_COL_WIDTH, 96.);
+            }
         }
-        widths
+        (widths, mins)
     }
 
     fn summary(&self) -> String {
@@ -306,6 +330,7 @@ impl Selection {
 pub(super) struct Preview {
     records: Rc<Records>,
     widths: Vec<f32>,
+    min_widths: Vec<f32>,
     path: PathBuf,
     selected: Rc<Cell<Selection>>,
     scroll: ListState,
@@ -327,43 +352,40 @@ impl Preview {
     }
 
     fn columns(&self, space: f32) -> Vec<f32> {
-        let header = self.records.starts.get(1).copied().unwrap_or(0) as usize;
         let mut widths = self.widths.clone();
-        if header == 0 {
+        if widths.is_empty() {
             return widths;
         }
         if widths.len() > 30 {
-            widths.fill((space / 6.).clamp(MIN_WIDTH, 320.));
+            widths.fill((space / 6.).clamp(WIDE_COL_MIN, 320.));
             return widths;
         }
-        // The hidden sizing table uses min-width on the headings. Short
-        // words in a long sentence wrap before growing the entire table.
-        let available = space.max(MIN_WIDTH * widths.len() as f32);
+        let required: f32 = self.min_widths.iter().sum();
+        let available = space.max(required);
         let natural: f32 = widths.iter().sum();
-        let mut min = vec![MIN_WIDTH; widths.len()];
-        for (width, tail) in min[header..].iter_mut().zip(&widths[header..]) {
-            *width = *tail;
-        }
-        let required: f32 = min.iter().sum();
         if natural > available && natural > required {
-            let ratio = ((available - required) / (natural - required)).max(0.);
-            for (col, minimum) in widths.iter_mut().zip(min) {
+            let ratio = ((available - required) / (natural - required)).clamp(0., 1.);
+            for (col, &minimum) in widths.iter_mut().zip(&self.min_widths) {
                 *col = minimum + (*col - minimum) * ratio;
             }
+        } else if natural > available {
+            widths = self.min_widths.clone();
         } else if natural > 0. {
+            let scale = (available / natural).max(1.);
             for col in &mut widths {
-                *col *= (available / natural).max(1.);
+                *col *= scale;
             }
         }
-        widths[header..].fill(MIN_WIDTH);
         widths
     }
 
     fn new(path: &Path, source: SharedString, window: &Window) -> Self {
         let records = Rc::new(Records::parse(path, source));
         let group = records.count().div_ceil(32_768).max(1);
+        let (widths, min_widths) = records.widths(window);
         Self {
-            widths: records.widths(window),
+            widths,
+            min_widths,
             scroll: ListState::new(
                 records.count().div_ceil(group),
                 ListAlignment::Top,
@@ -450,6 +472,7 @@ impl Workspace {
 struct Grid {
     records: Rc<Records>,
     columns: Vec<(usize, f32)>,
+    gutter: f32,
     offset: f32,
     edge: Rgba,
     dim: Rgba,
@@ -577,7 +600,7 @@ impl Grid {
             .child(
                 div()
                     .flex_none()
-                    .w(px(GUTTER))
+                    .w(px(self.gutter))
                     .text_right()
                     .px(px(8.))
                     .py(px(6.))
@@ -621,7 +644,8 @@ impl Workspace {
             *cache = Some(next);
         }
         let t = cache.as_mut().unwrap();
-        let space = (width - GUTTER).max(0.);
+        let gutter = t.records.gutter();
+        let space = (width - gutter).max(0.);
         let widths = t.columns(space);
         let total = widths.iter().sum::<f32>();
         let limit = (total - space).max(0.);
@@ -649,6 +673,7 @@ impl Workspace {
         let grid = Grid {
             records: t.records.clone(),
             columns,
+            gutter,
             offset,
             edge: self.edge(),
             dim: self.dim(),
@@ -757,7 +782,7 @@ impl Workspace {
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
-                                    .left(px(GUTTER))
+                                    .left(px(gutter))
                                     .right_0()
                                     .border_t_2()
                                     .border_b_2()
@@ -780,7 +805,7 @@ impl Workspace {
                                 .track_scroll(&t.horizontal)
                                 .size_full()
                                 .overflow_x_scroll()
-                                .child(div().w(px(total + GUTTER)).h(px(1.))),
+                                .child(div().w(px(total + gutter)).h(px(1.))),
                         )
                         .child(
                             Scrollbar::horizontal(&t.horizontal)

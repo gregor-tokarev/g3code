@@ -4,6 +4,20 @@ const APPEARANCES: [&str; 3] = ["System", "Light", "Dark"];
 const ZOOM_STEPS: [u16; 17] = [
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
 ];
+pub(super) const DEVICE_RESPONSIVE: &str = "Responsive";
+pub(super) const DEVICE_PRESETS: &[(&str, u32, u32)] = &[
+    ("Desktop", 1280, 800),
+    ("iPad", 768, 1024),
+    ("iPhone 15", 390, 844),
+    ("Pixel 8", 412, 915),
+    ("iPhone SE", 375, 667),
+    ("iPhone 14 Pro Max", 430, 932),
+    ("iPad Air", 820, 1180),
+    ("iPad Pro", 1024, 1366),
+    ("Surface Duo", 540, 720),
+    ("Nest Hub", 1024, 600),
+    ("Laptop", 1440, 900),
+];
 
 impl Workspace {
     pub(in crate::ui::panels) fn preview_choices_width(&self) -> f32 {
@@ -20,11 +34,64 @@ impl Workspace {
             .unwrap_or_else(|| (self.browser_zoom() * 100.).round() as u16)
     }
     pub(super) fn active_preview_size(&self) -> Option<(u32, u32)> {
-        match self.panel_state.browser.device_toolbar {
-            None => self.browser_viewport(),
-            Some(true) => Some(self.browser_viewport().unwrap_or((1280, 800))),
+        let b = &self.panel_state.browser;
+        match b.device_toolbar {
+            None => self
+                .browser_viewport()
+                .map(|size| b.device_size.unwrap_or(size)),
+            Some(true) => Some(
+                b.device_size
+                    .or_else(|| self.browser_viewport())
+                    .unwrap_or((1280, 800)),
+            ),
             Some(false) => None,
         }
+    }
+    pub(super) fn active_device_preset(&self) -> &'static str {
+        let b = &self.panel_state.browser;
+        if let Some(name) = b.device_preset {
+            return name;
+        }
+        if let Some(size) = self.active_preview_size()
+            && let Some(&(name, _, _)) = DEVICE_PRESETS
+                .iter()
+                .find(|&&(_, w, h)| (w, h) == size || (h, w) == size)
+        {
+            return name;
+        }
+        DEVICE_RESPONSIVE
+    }
+    pub(super) fn select_device_preset(
+        &mut self,
+        label: &'static str,
+        size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let fallback = self.active_preview_size().unwrap_or((1280, 800));
+        let b = &mut self.panel_state.browser;
+        b.device_preset = Some(label);
+        b.device_size = Some(size.unwrap_or(fallback));
+        b.device_toolbar = Some(true);
+        b.device_menu_open = false;
+        b.force_refresh = true;
+        cx.notify();
+    }
+    pub(super) fn rotate_preview_device(&mut self, cx: &mut Context<Self>) {
+        if let Some((w, h)) = self.active_preview_size() {
+            let b = &mut self.panel_state.browser;
+            b.device_size = Some((h, w));
+            b.device_toolbar = Some(true);
+            b.device_menu_open = false;
+            b.force_refresh = true;
+            cx.notify();
+        }
+    }
+    pub(super) fn close_device_toolbar(&mut self, cx: &mut Context<Self>) {
+        let b = &mut self.panel_state.browser;
+        b.device_toolbar = Some(false);
+        b.device_menu_open = false;
+        b.force_refresh = true;
+        cx.notify();
     }
     pub(super) fn active_preview_appearance(&self) -> &str {
         self.panel_state
@@ -46,6 +113,14 @@ impl Workspace {
         let tab = self.panel_state.browser_id;
         let b = &mut self.panel_state.browser;
         b.zoom = Some(next);
+        b.force_refresh = true;
+        if next == level
+            && !b.url.is_empty()
+            && b.error.is_none()
+            && let Some(sender) = &b.channel
+        {
+            let _ = sender.try_send(Action::RefreshFrame);
+        }
         b.zoom_hint = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(1250))
@@ -83,7 +158,11 @@ impl Workspace {
             1 => self.open_preview_tools(window, cx),
             2 => self.detach_preview(cx),
             3 => {
-                self.panel_state.browser.device_toolbar = Some(self.active_preview_size().is_none())
+                let show = self.active_preview_size().is_none();
+                let b = &mut self.panel_state.browser;
+                b.device_toolbar = Some(show);
+                b.device_menu_open = false;
+                b.force_refresh = true;
             }
             4 => {
                 self.panel_state.popup = Some(Popup::Appearance);
@@ -146,6 +225,7 @@ impl Workspace {
                 if let Some(i) = *cursor {
                     if choosing {
                         b.appearance = Some(APPEARANCES[i]);
+                        b.force_refresh = true;
                         self.panel_state.popup = None;
                     } else {
                         self.preview_option(i, w, cx);
@@ -214,6 +294,7 @@ impl Workspace {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.panel_state.browser.appearance = Some(label);
+                        this.panel_state.browser.force_refresh = true;
                         this.panel_state.popup = None;
                         cx.notify();
                     }))

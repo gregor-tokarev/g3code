@@ -145,6 +145,7 @@ pub(super) struct FileState {
     picture: Option<picture::Picture>,
     finder: Option<find::Finder>,
     pub(super) directories: Vec<PathBuf>,
+    pub(super) ignored: HashSet<PathBuf>,
     copied: Option<Task<()>>,
     pub(super) prefer_preview: bool,
     search: Option<Entity<InputState>>,
@@ -197,6 +198,7 @@ struct Entry {
     depth: usize,
     folder: bool,
     open: bool,
+    ignored: bool,
 }
 
 // A selection in the tree can contain several paths, or be empty after a
@@ -282,6 +284,7 @@ impl Folder {
                 depth,
                 folder: true,
                 open,
+                ignored: false,
             });
             if open {
                 folder.flatten(expanded, visited, filtered, search, depth + 1, rows);
@@ -293,6 +296,7 @@ impl Folder {
             depth,
             folder: false,
             open: false,
+            ignored: false,
         }));
     }
 }
@@ -478,6 +482,15 @@ impl FileState {
                     0,
                     &mut rows,
                 );
+                if !self.ignored.is_empty() {
+                    let is_ignored = |path: &Path| {
+                        path.ancestors()
+                            .any(|p| !p.as_os_str().is_empty() && self.ignored.contains(p))
+                    };
+                    for row in &mut rows {
+                        row.ignored = is_ignored(&row.path) || is_ignored(&row.last);
+                    }
+                }
                 if search {
                     self.active = rows.iter().position(|entry| {
                         entry
@@ -616,17 +629,9 @@ impl Workspace {
             cx.subscribe_in(
                 &search,
                 window,
-                |this, entity, event: &InputEvent, window, cx| {
+                |this, entity, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) && !entity.read(cx).is_composing() {
-                        // The released desktop displays the tree's normalized
-                        // search text. Unchanged input keeps its selection.
-                        let value = entity.read(cx).value();
-                        let query = value.trim().to_lowercase();
-                        if value.as_ref() != query.as_str() {
-                            entity.update(cx, |search, cx| {
-                                search.set_value(query.clone(), window, cx)
-                            });
-                        }
+                        let query = entity.read(cx).value().trim().to_lowercase();
                         let s = &mut this.panel_state.files;
                         if s.query != query {
                             s.query = query;
@@ -823,6 +828,10 @@ impl Workspace {
                 self.panel_state.remove_root_explorer();
             }
             self.panel = Some(Panel::Document);
+            if let Some(id) = self.selected {
+                self.refresh_clean_document(id, cx);
+            }
+            self.remember_panels();
         } else if !self.flush_document(AfterSave::Open(path.clone(), temporary, from_tab), cx)
             && let Some(id) = self.selected
         {
@@ -845,6 +854,15 @@ impl Workspace {
         }
         cx.notify();
     }
+    fn refresh_explorer(&mut self, cx: &mut Context<Self>) {
+        self.workspace(WorkspaceAction::Files(String::new()));
+        self.retry_missing_file();
+        if let Some(id) = self.selected {
+            self.refresh_clean_document(id, cx);
+        }
+        cx.notify();
+    }
+
     fn tree_menu(&mut self, cx: &mut Context<Self>) -> bool {
         let state = &mut self.panel_state.files;
         let rows = state.entries(&self.files);
@@ -1290,7 +1308,9 @@ impl Workspace {
                         )
                     } else {
                         file_icon(&path, 16., dark)
-                    };
+                    }
+                    .when(entry.ignored, |s| s.opacity(0.6));
+                    let ignored = entry.ignored;
                     let weak = weak.clone();
                     let menu = weak.clone();
                     let hover = weak.clone();
@@ -1310,6 +1330,7 @@ impl Workspace {
                         .pl(px(padding + indent))
                         .pr(px(padding))
                         .text_size(px(12.))
+                        .when(ignored, |s| s.text_color(dim.opacity(0.65)))
                         .when(selected, |s| s.bg(selected_fill))
                         .when(dragging && Some(i) == active, |s| {
                             s.bg(selected_fill).opacity(0.5)
@@ -1493,17 +1514,19 @@ impl Workspace {
                     .pr(px(8.))
                     .child(
                         self.with_hint(
-                            self.button(
-                                "refresh-files",
-                                Act::Work(WorkspaceAction::Files(String::new())),
-                                cx,
-                            )
-                            .track_focus(&self.area_focus.navigation["refresh-files"])
-                            .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
-                            .p_0()
-                            .child(icon("refresh-cw").size(px(14.)).text_color(dim))
-                            .aria_label("Refresh files")
-                            .size(tool_size),
+                            row()
+                                .id("refresh-files")
+                                .cursor_pointer()
+                                .justify_center()
+                                .flex_none()
+                                .rounded(px(7.))
+                                .hover(move |s| s.bg(over))
+                                .track_focus(&self.area_focus.navigation["refresh-files"])
+                                .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                                .child(icon("refresh-cw").size(px(14.)).text_color(dim))
+                                .aria_label("Refresh files")
+                                .size(tool_size)
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_explorer(cx))),
                             "refresh-files",
                             "Refresh files".into(),
                             self.panel == Some(Panel::Document),
@@ -1775,12 +1798,16 @@ impl Workspace {
                 self.with_hint(s, trigger, tip.into(), sheet, cx)
             })
         };
-        if doc.is_some_and(|doc| doc.autosave.failed() && doc.dirty(cx)) {
+        if doc.is_some_and(|doc| {
+            doc.autosave.failed() && !doc.autosave.conflict() && doc.dirty(cx)
+        }) {
             bar = bar.child(
                 self.tool("save", Act::Save, cx)
                     .tooltip(|window, cx| Tooltip::new("Save file").build(window, cx)),
             );
         }
+        let preferred_editor = self.preferred_editor();
+        let open_editor_label = format!("Open in {}", preferred_editor.label);
         bar = bar.child(
             row()
                 .id("file-editor-group")
@@ -1811,17 +1838,21 @@ impl Workspace {
                             .id("open-file-in-editor")
                             .track_focus(&self.area_focus.navigation["file-open"])
                             .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
-                            .aria_label("Open file in preferred editor")
+                            .aria_label(open_editor_label.clone())
                             .size(editor_button)
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(over))
-                            .child(icon("folder-closed").size(px(14.)).text_color(self.dim()))
+                            .child(
+                                icon(preferred_editor.icon)
+                                    .size(px(14.))
+                                    .text_color(self.dim()),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_in_files(window, cx)),
                             ),
                         "file-open",
-                        "Open file in preferred editor".into(),
+                        open_editor_label,
                         sheet,
                         cx,
                     ),
@@ -1901,6 +1932,7 @@ impl Workspace {
                     if matches!(event, ClickEvent::Mouse(_)) {
                         this.area_focus.navigation["file-markdown"].focus(window, cx);
                     }
+                    this.remember_panels();
                     cx.notify();
                 },
             )));
@@ -1974,6 +2006,7 @@ impl Workspace {
                 {
                     this.toast = Some(format!("Could not save the file explorer setting. {error}"));
                 }
+                this.remember_panels();
                 cx.notify();
             })),
         )
@@ -2082,6 +2115,7 @@ impl Workspace {
             self.panel_state.files.listed_expansions = None;
             self.files.clear();
             self.panel_state.files.directories.clear();
+            self.panel_state.files.ignored.clear();
             self.panel_state.files.refresh();
             self.workspace(WorkspaceAction::Files(String::new()));
         } else if self
@@ -2221,9 +2255,7 @@ impl Workspace {
                 .text_color(self.fg().opacity(0.92))
                 .text_size(px(14.))
                 .line_height(px(23.))
-                .when(doc.path.is_absolute(), |s| {
-                    s.px(px(31.0_f32.max((editor_width - 848.) * 0.5)))
-                })
+                .px(px(31.0_f32.max((editor_width - 848.) * 0.5)))
                 .child(markdown::preview(
                     doc,
                     content,
@@ -2403,7 +2435,111 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .child(self.file_bar(window, cx))
+            .children(self.conflict_banner(cx))
             .child(region)
+    }
+
+    fn conflict_banner(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if self.panel != Some(Panel::Document) {
+            return None;
+        }
+        let id = self.selected?;
+        let doc = self.docs.get(&id)?;
+        if !doc.autosave.conflict() || !doc.dirty(cx) {
+            return None;
+        }
+        let overwriting = doc.autosave.overwriting();
+        let reloading = self.document_reloading(id, doc.editor.entity_id());
+        let busy = overwriting || reloading;
+        let light = self.state.options.light;
+        let accent = if light { rgb(0xb45309) } else { rgb(0xf59e0b) };
+        let fill = accent.opacity(if light { 0.1 } else { 0.14 });
+        let border = accent.opacity(if light { 0.35 } else { 0.4 });
+        let over = self.over();
+        let danger = if light { rgb(0xb91c1c) } else { rgb(0xef4444) };
+        let danger_over = danger.opacity(if light { 0.16 } else { 0.22 });
+        Some(
+            row()
+                .id("file-conflict-banner")
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .mx(px(12.))
+                .mb(px(8.))
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(7.))
+                .bg(fill)
+                .border_1()
+                .border_color(border)
+                .text_size(px(12.))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .gap(px(6.))
+                        .items_center()
+                        .child(icon("circle-alert").size(px(14.)).text_color(accent).flex_none())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_color(self.fg())
+                                .child("File changed on disk. Your edits have not been saved."),
+                        ),
+                )
+                .child(
+                    row()
+                        .flex_none()
+                        .gap(px(6.))
+                        .child(
+                            row()
+                                .id("conflict-reload")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(self.edge())
+                                .bg(self.surface())
+                                .text_color(self.fg())
+                                .font_weight(weight())
+                                .when(!busy, |s| s.cursor_pointer().hover(move |s| s.bg(over)))
+                                .when(busy, |s| s.opacity(0.6))
+                                .child(if reloading {
+                                    "Reloading…"
+                                } else {
+                                    "Reload from disk"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reload_document(id, cx);
+                                })),
+                        )
+                        .child(
+                            row()
+                                .id("conflict-overwrite")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(danger.opacity(0.45))
+                                .bg(danger.opacity(if light { 0.08 } else { 0.14 }))
+                                .text_color(danger)
+                                .font_weight(weight())
+                                .when(!busy, |s| {
+                                    s.cursor_pointer().hover(move |s| s.bg(danger_over))
+                                })
+                                .when(busy, |s| s.opacity(0.6))
+                                .child(if overwriting {
+                                    "Overwriting…"
+                                } else {
+                                    "Overwrite"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.overwrite_document(id, cx);
+                                })),
+                        ),
+                ),
+        )
     }
 }
 

@@ -5,7 +5,7 @@ pub(in crate::ui) use desktop::DesktopMenu;
 fn separator(title: &str) -> bool {
     matches!(
         title,
-        "Rename thread" | "Copy" | "Archive thread" | "Discard draft" | "Custom…"
+        "Rename thread" | "Copy" | "Copy link" | "Archive thread" | "Discard draft" | "Custom…"
     ) || title.starts_with("Delete (")
 }
 
@@ -165,7 +165,7 @@ impl Workspace {
                         self.flyout = Some((child, self.cursor));
                         self.cursor = 0;
                     } else if key != "right" {
-                        self.act(item.action.clone(), window, cx);
+                        self.activate_item(&item.title, item.action.clone(), window, cx);
                         return true;
                     }
                 }
@@ -197,7 +197,12 @@ impl Workspace {
                             self.flyout = Some((child, *index));
                             self.cursor = usize::MAX;
                         } else {
-                            self.act(items[*index].action.clone(), window, cx);
+                            self.activate_item(
+                                &items[*index].title,
+                                items[*index].action.clone(),
+                                window,
+                                cx,
+                            );
                             return true;
                         }
                     }
@@ -326,6 +331,7 @@ impl Workspace {
             }])
             .occlude()
             .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation());
         for (i, item) in entries.into_iter().enumerate() {
             if item.title == "Custom…" {
@@ -414,6 +420,7 @@ impl Workspace {
             .unwrap_or(16.)
             .clamp(11., 24.);
         let foreground = rgb(if light { 0x3d3d3d } else { 0xffffff });
+        let destructive_fg = rgb(if light { 0xe7000b } else { 0xf87171 });
         let divider = rgb(if light { 0xe1e1e1 } else { 0x464646 });
         let bg = if light { rgb(0xfafafa) } else { rgb(0x1d1d1d) };
         let hovered = if light { rgb(0xdddddd) } else { rgb(0x3d3d3d) };
@@ -441,12 +448,23 @@ impl Workspace {
             .on_mouse_move(move |_, _, cx| {
                 let _ = gap_owner.update(cx, Self::clear_thread_option);
             })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation());
         for (index, item) in panel.items.iter().enumerate() {
             if index > 0 && separator(&item.title) {
                 block = block.child(div().my(px(8.)).h(px(1.)).flex_none().bg(divider));
             }
             let enabled = self.thread_option_enabled(item);
+            let destructive = matches!(
+                item.action,
+                Act::Menu(Menu::ConfirmDelete(_))
+                    | Act::Request(Request::Edit(_, Edit::Delete))
+                    | Act::DiscardDraft(_)
+                    | Act::Menu(Menu::ConfirmSelection(
+                        sidebar::selection::Operation::Delete
+                    ))
+                    | Act::ApplySelection(sidebar::selection::Operation::Delete)
+            );
             let has_submenu = submenu(item).is_some();
             let submenu = submenu(item).filter(|_| enabled).map(|m| (m, index));
             let label = label(current, item);
@@ -455,6 +473,7 @@ impl Workspace {
                 && self.cursor == index
                 && (level == 1 || self.flyout.is_none());
             let action = item.action.clone();
+            let item_title = item.title.clone();
             let hover_owner = owner.clone();
             let click_owner = owner.clone();
             block = block.child(
@@ -476,6 +495,7 @@ impl Workspace {
                     } else {
                         6.
                     }))
+                    .when(destructive, |r| r.text_color(destructive_fg))
                     .when(!enabled, |r| r.opacity(0.5).cursor_default())
                     .when(enabled && !self.menu_navigated, |r| {
                         r.hover(move |s| s.bg(hovered))
@@ -512,7 +532,7 @@ impl Workspace {
                                     this.cursor = usize::MAX;
                                     cx.notify();
                                 } else if enabled {
-                                    this.act(action.clone(), w, cx);
+                                    this.activate_item(&item_title, action.clone(), w, cx);
                                 }
                             });
                         };

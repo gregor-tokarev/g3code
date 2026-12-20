@@ -56,8 +56,39 @@ pub(super) fn involved(item: &Value, role: &str) -> bool {
         _ => true,
     }
 }
+pub(super) fn project_host(project: &Project) -> Option<String> {
+    let target = project.repository.as_ref()?.prompt_link_target()?;
+    if let Some(rest) = target.strip_prefix("https://") {
+        rest.split('/').next().map(|h| h.to_ascii_lowercase())
+    } else {
+        Some("github.com".to_owned())
+    }
+}
+
+fn row_host(item: &Value) -> Option<String> {
+    let url = item["url"].as_str()?;
+    url::Url::parse(url)
+        .ok()?
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+}
+
+pub(super) fn host_label(host: &str) -> String {
+    match host.to_ascii_lowercase().as_str() {
+        "github.com" => "GitHub".to_owned(),
+        "gitlab.com" => "GitLab".to_owned(),
+        "bitbucket.org" => "Bitbucket".to_owned(),
+        _ => host.to_owned(),
+    }
+}
+
 impl View {
     fn matches(&self, row: &Value, project: &str, query: &str) -> bool {
+        if let Some(host) = &self.host
+            && !row_host(row).is_some_and(|h| h.eq_ignore_ascii_case(host))
+        {
+            return false;
+        }
         if !self
             .labels
             .iter()
@@ -163,6 +194,38 @@ impl View {
     }
 }
 impl Workspace {
+    pub(super) fn has_issue_tracker(&self, page: &Inbox) -> bool {
+        !page.rows.is_empty()
+            || self
+                .state
+                .projects
+                .iter()
+                .any(|p| project_host(p).as_deref() == Some("github.com"))
+            || (!self.state.projects.is_empty() && self.status.github.is_some())
+    }
+
+    pub(super) fn inbox_hosts(&self, page: &Inbox) -> Vec<String> {
+        let mut hosts = BTreeSet::new();
+        for project in &self.state.projects {
+            if let Some(host) = project_host(project) {
+                hosts.insert(host);
+            }
+        }
+        for (_, item) in &page.rows {
+            if let Some(host) = row_host(item) {
+                hosts.insert(host);
+            }
+        }
+        if let Some(selected) = &page.view.host {
+            hosts.insert(selected.to_ascii_lowercase());
+        }
+        hosts.into_iter().collect()
+    }
+
+    pub(super) fn show_inbox_host(&self, page: &Inbox) -> bool {
+        page.pulls && (self.inbox_hosts(page).len() >= 2 || page.view.host.is_some())
+    }
+
     pub(super) fn popup_row(
         &self,
         id: impl Into<SharedString>,
@@ -539,7 +602,7 @@ impl Workspace {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let host = if page.pulls { 69. } else { 0. };
+        let host = if self.show_inbox_host(page) { 69. } else { 0. };
         let (width, mut right) = match name {
             "Filters" if page.pulls => (184., 179. + host),
             "Filters" => (208., 179.),
@@ -731,10 +794,36 @@ impl Workspace {
                         }
                     })),
             );
+        } else if name == "All" {
+            let mut choices: Vec<(Option<String>, String)> = vec![(None, "All".to_owned())];
+            for host in self.inbox_hosts(page) {
+                let label = host_label(&host);
+                choices.push((Some(host), label));
+            }
+            for (index, (value, label)) in choices.into_iter().enumerate() {
+                let active = page.view.host.as_deref().map(str::to_ascii_lowercase)
+                    == value.as_deref().map(str::to_ascii_lowercase);
+                popup = popup.child(
+                    self.popup_row(format!("host-{index}"), cx)
+                        .child(icon("plug").size(px(14.)).text_color(self.fg()))
+                        .child(div().min_w_0().truncate().child(label))
+                        .when(active, |s| {
+                            s.bg(self.over())
+                                .child(spacer())
+                                .child(icon("check").size(px(14.)).text_color(self.fg()))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = &mut this.inbox {
+                                p.view.host = value.clone();
+                                p.selected = None;
+                                p.popup = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
         } else {
-            let options: &[Choice] = if name == "All" {
-                &[("All", "plug")]
-            } else if page.pulls {
+            let options: &[Choice] = if page.pulls {
                 SORTS
             } else {
                 &[
@@ -743,9 +832,7 @@ impl Workspace {
                 ]
             };
             for (index, &(label, glyph)) in options.iter().enumerate() {
-                let active = name == "All"
-                    || page.view.sort == label
-                    || index == 0 && page.view.sort.is_empty();
+                let active = page.view.sort == label || index == 0 && page.view.sort.is_empty();
                 popup = popup.child(
                     self.popup_row(format!("order-{index}"), cx)
                         .child(icon(glyph).size(px(14.)).text_color(self.fg()))

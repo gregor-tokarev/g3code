@@ -9,12 +9,14 @@ pub(super) struct ProviderState {
     pub(super) focus: Option<FocusHandle>,
     pub(super) reveal: bool,
     pub(super) removing: Option<String>,
-    name: String,
+    pub(super) name: String,
     fields: BTreeMap<String, String>,
     keys: Vec<String>,
     loaded: bool,
     pending: HashSet<u64>,
-    error: Option<String>,
+    runtime_pending: HashSet<u64>,
+    runtime_error: Option<String>,
+    variable_error: Option<String>,
     inputs: HashMap<&'static str, Entity<InputState>>,
     variable: Option<(Entity<InputState>, Entity<InputState>)>,
     saving: Option<u64>,
@@ -63,23 +65,83 @@ impl Workspace {
             return;
         }
         self.preferences.update_result = None;
+        for field in ["provider-label", "provider-color", "provider-modified"] {
+            self.state
+                .options
+                .preferences
+                .remove(&format!("{field}.{name}"));
+        }
         self.preferences.runtime.inputs.clear();
         self.preferences.runtime.loaded = false;
         self.preferences.runtime.variable = None;
         self.preferences.runtime.saving =
-            self.server_field(Request::ResetProvider(name.to_owned()));
+            self.server_field(Request::ResetProvider(name.to_owned()), false);
     }
 
-    fn server_field(&mut self, req: Request) -> Option<u64> {
+    pub(super) fn commit_runtime_fields(&mut self, cx: &App) {
+        let name = self.preferences.runtime.name.clone();
+        if name.is_empty() {
+            return;
+        }
+        let entries: Vec<(&'static str, String)> = self
+            .preferences
+            .runtime
+            .inputs
+            .iter()
+            .map(|(&key, field)| (key, field.read(cx).value().trim().to_string()))
+            .collect();
+        for (key, value) in entries {
+            if key == "label" {
+                let pref = format!("provider-label.{name}");
+                let label: String = value.chars().take(80).collect();
+                let label = if label == name { String::new() } else { label };
+                if self.preference(&pref, "") != label {
+                    if label.is_empty() {
+                        self.state.options.preferences.remove(&pref);
+                    } else {
+                        self.state.options.preferences.insert(pref, label);
+                    }
+                    self.save_settings();
+                }
+            } else if self.preferences.runtime.loaded
+                && self
+                    .preferences
+                    .runtime
+                    .fields
+                    .get(key)
+                    .map_or("", String::as_str)
+                    != value
+            {
+                let _ = self.client.send(Request::SetProviderRuntime {
+                    name: name.clone(),
+                    key: key.into(),
+                    value,
+                });
+            }
+        }
+    }
+
+    fn server_field(&mut self, req: Request, is_variable: bool) -> Option<u64> {
         let state = &mut self.preferences.runtime;
-        state.error = None;
+        if is_variable {
+            state.variable_error = None;
+        } else {
+            state.runtime_error = None;
+        }
         match self.client.send(req) {
             Ok(serial) => {
                 state.pending.insert(serial);
+                if !is_variable {
+                    state.runtime_pending.insert(serial);
+                }
                 Some(serial)
             }
             Err(e) => {
-                state.error = Some(e.to_string());
+                if is_variable {
+                    state.variable_error = Some(e.to_string());
+                } else {
+                    state.runtime_error = Some(e.to_string());
+                }
                 None
             }
         }
@@ -89,9 +151,11 @@ impl Workspace {
         if self.preferences.runtime.name == name {
             return;
         }
+        let editor_scroll = self.preferences.runtime.editor_scroll.clone();
+        editor_scroll.set_offset(Point::default());
         self.preferences.runtime = ProviderState {
             list_scroll: self.preferences.runtime.list_scroll.clone(),
-            editor_scroll: self.preferences.runtime.editor_scroll.clone(),
+            editor_scroll,
             name: name.into(),
             auth: "Provider default".into(),
             ..Default::default()
@@ -99,7 +163,7 @@ impl Workspace {
         self.preferences.models = Default::default();
         self.preferences.inputs.remove("filter-models");
         if self.state.client_scopes.is_none() {
-            self.server_field(Request::ProviderEnvironment(name.into()));
+            self.server_field(Request::ProviderEnvironment(name.into()), false);
         }
     }
 
@@ -113,6 +177,7 @@ impl Workspace {
         if !state.pending.remove(&serial) {
             return false;
         }
+        let is_runtime = state.runtime_pending.remove(&serial);
         let loading = !state.loaded;
         let saved = state.saving == Some(serial);
         if saved {
@@ -127,13 +192,22 @@ impl Workspace {
                 state.loaded = true;
                 state.keys = keys.clone();
                 state.fields = runtime.clone();
+                if is_runtime {
+                    state.runtime_error = None;
+                } else {
+                    state.variable_error = None;
+                }
                 if saved {
                     state.variable = None;
                 }
             }
             api::Event::Error(e) => {
                 state.loaded = true;
-                state.error = Some(e.clone());
+                if is_runtime {
+                    state.runtime_error = Some(e.clone());
+                } else {
+                    state.variable_error = Some(e.clone());
+                }
             }
             _ => {}
         }
@@ -172,6 +246,7 @@ impl Workspace {
                 state.fields.get(*key).cloned().unwrap_or_default()
             };
             field.update(cx, |f, cx| f.set_value(value, w, cx));
+            state.runtime_error = None;
             self.focus.focus(w, cx);
             return true;
         }
@@ -179,7 +254,7 @@ impl Workspace {
             return false;
         }
         state.login = false;
-        state.error = None;
+        state.variable_error = None;
         self.focus.focus(w, cx);
         cx.notify();
         true
@@ -276,7 +351,11 @@ impl Workspace {
                 if this.preferences.runtime.inputs.get(key) != Some(field) {
                     return;
                 }
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                if matches!(event, InputEvent::Change) {
+                    if key != "label" && this.preferences.runtime.runtime_error.is_some() {
+                        this.preferences.runtime.runtime_error = None;
+                    }
+                } else if matches!(event, InputEvent::PressEnter { .. }) {
                     this.focus.focus(w, cx);
                 } else if matches!(event, InputEvent::Blur) {
                     let value = field.read(cx).value().trim().to_string();
@@ -303,11 +382,16 @@ impl Workspace {
                         .map_or("", String::as_str)
                         != value
                     {
-                        this.server_field(Request::SetProviderRuntime {
-                            name: name.clone(),
-                            key: key.into(),
-                            value,
-                        });
+                        this.server_field(
+                            Request::SetProviderRuntime {
+                                name: name.clone(),
+                                key: key.into(),
+                                value,
+                            },
+                            false,
+                        );
+                    } else {
+                        this.preferences.runtime.runtime_error = None;
                     }
                 }
                 cx.notify();
@@ -385,16 +469,19 @@ impl Workspace {
         };
         let key = k.read(cx).value().trim().to_owned();
         if !api::valid_provider_variable(&key) {
-            state.error = Some("Use a valid environment variable name.".into());
+            state.variable_error = Some("Use a valid environment variable name.".into());
             return;
         }
         let name = state.name.clone();
         let value = v.read(cx).value().to_string();
-        let pending = self.server_field(Request::SetProviderVariable {
-            name,
-            key,
-            value: Some(value),
-        });
+        let pending = self.server_field(
+            Request::SetProviderVariable {
+                name,
+                key,
+                value: Some(value),
+            },
+            true,
+        );
         self.preferences.runtime.saving = pending;
         self.focus.focus(w, cx);
     }
@@ -413,7 +500,10 @@ impl Workspace {
         };
         focus.update(cx, |s, cx| s.focus(w, cx));
         cx.subscribe_in(&key, w, |this, _, e: &InputEvent, w, cx| {
-            if matches!(e, InputEvent::PressEnter { .. })
+            if matches!(e, InputEvent::Change) && this.preferences.runtime.variable_error.is_some() {
+                this.preferences.runtime.variable_error = None;
+                cx.notify();
+            } else if matches!(e, InputEvent::PressEnter { .. })
                 && let Some((_, value)) = &this.preferences.runtime.variable
             {
                 value.update(cx, |s, cx| s.focus(w, cx));
@@ -421,14 +511,17 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(&secret, w, |this, _, e: &InputEvent, w, cx| {
-            if matches!(e, InputEvent::PressEnter { .. }) {
+            if matches!(e, InputEvent::Change) && this.preferences.runtime.variable_error.is_some() {
+                this.preferences.runtime.variable_error = None;
+                cx.notify();
+            } else if matches!(e, InputEvent::PressEnter { .. }) {
                 this.save_variable(w, cx);
                 cx.notify();
             }
         })
         .detach();
         self.preferences.runtime.variable = Some((key, secret));
-        self.preferences.runtime.error = None;
+        self.preferences.runtime.variable_error = None;
     }
 
     pub(super) fn add_variable_focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -506,11 +599,14 @@ impl Workspace {
                     )
                     .child(
                         self.settings_click(format!("remove-var-{i}"), cx, move |this, _, _| {
-                            this.server_field(Request::SetProviderVariable {
-                                name: name.clone(),
-                                key: key.clone(),
-                                value: None,
-                            });
+                            this.server_field(
+                                Request::SetProviderVariable {
+                                    name: name.clone(),
+                                    key: key.clone(),
+                                    value: None,
+                                },
+                                true,
+                            );
                         })
                         .size(px(28.))
                         .aria_label("Remove environment variable")
@@ -563,6 +659,14 @@ impl Workspace {
                     "Sensitive values are stored separately and never returned to the app.",
                 ));
         }
+        if let Some(error) = &state.variable_error {
+            block = block.child(
+                small()
+                    .mt(px(6.))
+                    .text_color(rgb(0xf87171))
+                    .child(error.clone()),
+            );
+        }
         block
     }
     pub(super) fn process_preferences(
@@ -596,12 +700,12 @@ impl Workspace {
                             "Not installed."
                         }),
                 )
-                .child(
-                    row()
-                        .h(px(height))
-                        .when(stacked, |s| s.w_full().pl(px(36.)))
-                        .when(!p.installed && !p.custom, |s| {
-                            s.child(
+                .when(!p.installed && !p.custom, |s| {
+                    s.child(
+                        row()
+                            .h(px(height))
+                            .when(stacked, |s| s.w_full().pl(px(36.)))
+                            .child(
                                 self.settings_button("provider-install", cx, move |_, _, cx| {
                                     cx.open_url(docs)
                                 })
@@ -612,9 +716,9 @@ impl Workspace {
                                 .when(stacked, |s| s.w_full())
                                 .when(self.preferences.phone, |s| s.text_size(px(16.)))
                                 .child(format!("Install {driver}")),
-                            )
-                        }),
-                );
+                            ),
+                    )
+                });
             let environment = col()
                 .gap(px(8.))
                 .items_end()
@@ -743,7 +847,7 @@ impl Workspace {
                 },
             )];
             if claude {
-                fields.push(("home","CLAUDE_CONFIG_DIR path","Custom Claude home and config directory. Keeps .claude.json and Claude separate.".into(),"~/.claude"));
+                fields.push(("home","CLAUDE_CONFIG_DIR path","Custom Claude home and config directory. Keeps .claude.json and .claude separate.".into(),"~/.claude"));
                 fields.push(("compact","Auto-compact after","Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude’s default.".into(),"e.g. 300000"));
             } else if pi {
                 fields.push((
@@ -794,8 +898,55 @@ impl Workspace {
                     .border_color(self.settings_line()),
                 );
             }
-        }
-        if p.custom && !matches!(p.driver_name(), "Codex" | "Claude" | "Pi") {
+            if let Some(error) = &state.runtime_error {
+                detail = detail.child(
+                    small()
+                        .mt(px(6.))
+                        .text_color(rgb(0xf87171))
+                        .child(error.clone()),
+                );
+            }
+        } else if !p.custom {
+            let docs = welcome::provider_url(driver);
+            let runtime = col()
+                .items_end()
+                .when(stacked, |s| s.w_full().items_start().pt(px(4.)))
+                .gap(px(12.))
+                .child(
+                    small()
+                        .line_height(px(16.))
+                        .text_color(self.dim())
+                        .child(if p.installed {
+                            "Installed."
+                        } else {
+                            "Not installed."
+                        }),
+                )
+                .when(!p.installed, |s| {
+                    s.child(
+                        self.settings_button("provider-install", cx, move |_, _, cx| {
+                            cx.open_url(docs)
+                        })
+                        .aria_label(format!("Open {driver} installation instructions"))
+                        .map(|s| self.provider_button(s, "provider-install", cx))
+                        .h(px(height))
+                        .when(self.preferences.phone, |s| s.text_size(px(16.)))
+                        .child(format!("Install {driver}")),
+                    )
+                });
+            detail = detail.child(
+                self.settings_row("Runtime", format!("Install and manage {driver}."), runtime)
+                    .px_0(),
+            );
+            if let Some(error) = &state.runtime_error {
+                detail = detail.child(
+                    small()
+                        .mt(px(6.))
+                        .text_color(rgb(0xf87171))
+                        .child(error.clone()),
+                );
+            }
+        } else {
             detail = detail.child(
                 self.settings_row(
                     if p.driver.is_none() {
@@ -808,11 +959,16 @@ impl Workspace {
                 )
                 .px_0(),
             );
+            if let Some(error) = &state.runtime_error {
+                detail = detail.child(
+                    small()
+                        .mt(px(6.))
+                        .text_color(rgb(0xf87171))
+                        .child(error.clone()),
+                );
+            }
         }
         detail = detail.child(self.provider_variables(cx));
-        if let Some(error) = &state.error {
-            detail = detail.child(small().text_color(rgb(0xf87171)).child(error.clone()));
-        }
         detail
     }
 }

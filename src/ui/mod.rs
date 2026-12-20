@@ -520,6 +520,7 @@ struct Workspace {
     picker_projects: Vec<Option<Id>>,
     composer_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     compact_composer: std::cell::Cell<Option<chat::CompactComposer>>,
+    composer_scroll_collapsed: std::cell::Cell<Option<Id>>,
     model_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     permissions_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     host_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -605,7 +606,7 @@ impl Workspace {
             &rename_input.read(cx).focus_handle(cx),
             window,
             |this, window, cx| {
-                // Activating a different button cancels a header edit.
+                // Activating a different button or sidebar row cancels a header edit.
                 // Sidebar edits commit on blur, even when changing threads.
                 let cancel = matches!(this.renaming, Some((_, true)))
                     && (this
@@ -613,7 +614,8 @@ impl Workspace {
                         .navigation
                         .values()
                         .any(|h| h.is_focused(window))
-                        || this.area_focus.project_filter.is_focused(window));
+                        || this.area_focus.project_filter.is_focused(window)
+                        || this.area_focus.rows.focused_handle(window).is_some());
                 this.finish_rename(!cancel, cx);
             },
         )
@@ -706,8 +708,6 @@ impl Workspace {
                     let value = query.read(cx).value().to_string();
                     this.cursor = match this.menu {
                         Some(Menu::Projects) => this.draft_picker_cursor(&value),
-                        Some(Menu::NewThread) => usize::MAX,
-                        Some(Menu::Palette) if value.is_empty() => usize::MAX,
                         _ => 0,
                     };
                     this.find_offset = 0;
@@ -771,6 +771,7 @@ impl Workspace {
                         && this.review_preview.is_none()
                         && this.model_preview.is_none()
                         && this.skill_preview.is_none()
+                        && this.stash_drawer.open.is_none()
                         && !value.contains(['@', '#', '/'])
                         && !composer::trigger::has_symbol(&value)
                         && !(this.sidebar
@@ -785,6 +786,7 @@ impl Workspace {
                     }
                     let prev_recall = this.recall;
                     let had_completion = this.completion.is_some();
+                    let had_stash = this.stash_drawer.open.is_some();
                     let had_preview = this.review_preview.is_some()
                         || this.model_preview.is_some()
                         || this.skill_preview.is_some();
@@ -828,6 +830,7 @@ impl Workspace {
                     if prev != this.composer_text_state
                         || had_completion
                         || this.completion.is_some()
+                        || had_stash
                         || had_preview
                         || this.recall != prev_recall
                         || unsent_preview_changed
@@ -968,6 +971,7 @@ impl Workspace {
         })
         .detach();
         let device_theme = cx.global::<settings::DeviceTheme>().clone();
+        let sidebar_width = Self::load_sidebar_width(&client).unwrap_or(256.);
         let state = api::Snapshot::default();
         let mut ws = Self {
             host_id: cx.entity_id(),
@@ -1075,7 +1079,7 @@ impl Workspace {
             welcome: false,
             sidebar: true,
             sidebar_drawer: false,
-            sidebar_width: 256.,
+            sidebar_width,
             title_press: None,
             resizing: false,
             folded: HashSet::new(),
@@ -1084,6 +1088,7 @@ impl Workspace {
             picker_projects: Vec::new(),
             composer_bounds: Default::default(),
             compact_composer: Default::default(),
+            composer_scroll_collapsed: Default::default(),
             side_choices: Default::default(),
             model_bounds: Default::default(),
             permissions_bounds: Default::default(),
@@ -1220,6 +1225,7 @@ impl Workspace {
         self.review_preview = None;
         self.model_preview = None;
         self.skill_preview = None;
+        self.stash_drawer.open = None;
         self.draft_generation += 1;
         if let Some(id) = self.selected {
             self.retire_drafts.remove(&id);
@@ -1487,7 +1493,10 @@ impl Workspace {
         // folder is open. Do not replace either the rows or their actions.
         if matches!(
             event,
-            api::Event::Workspace(_, WorkspaceResult::Paths { .. })
+            api::Event::Workspace(
+                _,
+                WorkspaceResult::Paths { .. } | WorkspaceResult::ExplorerPaths { .. }
+            )
         ) && self.tree_request_serial != reply.serial
         {
             return false;
@@ -1502,8 +1511,10 @@ impl Workspace {
         if restoring == Some(false) {
             return false;
         }
-        let Some(file_preview) = self.file_open_reply(reply.serial, &mut event) else {
-            return false;
+        let file_mode = match self.file_open_reply(reply.serial, &mut event) {
+            panels::FileOpenReply::Proceed(mode) => mode,
+            panels::FileOpenReply::Handled => return true,
+            panels::FileOpenReply::Ignore => return false,
         };
         if self.detail_git_reply(reply.serial, &event, cx)
             || self.change_reply(reply.serial, &event, window, cx)
@@ -1826,6 +1837,20 @@ impl Workspace {
                 let restored =
                     previous.is_some_and(|t| t.last_file_rewind != thread.last_file_rewind);
                 let finished = previous.is_some_and(|t| t.running && !thread.running);
+                let was_active_subagent = previous.is_some_and(|t| {
+                    t.side_chat
+                        && t.running
+                        && t.delegation
+                            .as_ref()
+                            .is_some_and(|d| d.status == DelegationStatus::Running)
+                });
+                let now_active_subagent = thread.side_chat
+                    && thread.running
+                    && thread
+                        .delegation
+                        .as_ref()
+                        .is_some_and(|d| d.status == DelegationStatus::Running);
+                let started_subagent = !was_active_subagent && now_active_subagent;
                 let linked = previous.is_some_and(|old| {
                     thread.linked_pulls.iter().any(|p| {
                         !old.linked_pulls
@@ -1917,25 +1942,47 @@ impl Workspace {
                 if finished {
                     self.notification(id, "Turn ended", window);
                 }
+                let proactive = self.pref_on("proactive-diff", false)
+                    && self.inbox.is_none()
+                    && self.settings.is_none();
+                if started_subagent
+                    && self.state.threads[idx].parent == self.selected
+                    && proactive
+                    && matches!(
+                        self.panel,
+                        None | Some(Panel::Diff | Panel::PullRequest | Panel::Linked)
+                    )
+                {
+                    self.open_panel(Panel::Agents);
+                    self.panel_state.request_focus = false;
+                }
                 if linked
                     && self.selected == Some(id)
-                    && self.pref_on("proactive-diff", false)
+                    && proactive
                     && matches!(self.panel, None | Some(Panel::Diff | Panel::PullRequest))
-                    && self.inbox.is_none()
-                    && self.settings.is_none()
                 {
-                    let links = &self.state.threads[idx].linked_pulls;
-                    if links.len() > 1 {
-                        self.open_panel(Panel::Linked);
-                    } else if let Some(p) = links.first() {
-                        self.inspect_pull(p.url.clone());
+                    if self.has_active_subagents(id) {
+                        self.open_panel(Panel::Agents);
+                        self.panel_state.request_focus = false;
+                    } else {
+                        let links = &self.state.threads[idx].linked_pulls;
+                        if links.len() > 1 {
+                            self.open_panel(Panel::Linked);
+                        } else if let Some(p) = links.first() {
+                            self.inspect_pull(p.url.clone());
+                        }
                     }
                 }
                 if finished && self.selected == Some(id) {
                     self.branch_pull = None;
                     self.workspace(WorkspaceAction::Status);
-                    if review && self.pref_on("proactive-diff", false) && self.panel.is_none() {
-                        self.open_turn_review();
+                    if proactive && self.panel.is_none() {
+                        if self.has_active_subagents(id) {
+                            self.open_panel(Panel::Agents);
+                            self.panel_state.request_focus = false;
+                        } else if review {
+                            self.open_turn_review();
+                        }
                     }
                 }
             }
@@ -1947,12 +1994,17 @@ impl Workspace {
                 self.detach_workspace(id, true, cx);
             }
             E::History(id, messages) if self.selected == Some(id) => {
+                let opening = self.messages.is_empty();
                 self.messages = messages;
                 if self.finding_thread() {
                     self.find_in_thread(&self.query.read(cx).value(), false);
                     return true;
                 }
-                self.timeline.scroll_to_bottom();
+                if opening {
+                    self.scroll_opened_thread();
+                } else {
+                    self.timeline.scroll_to_bottom();
+                }
             }
             E::Message(message) if self.selected == Some(message.thread) => {
                 let follow = self.near_bottom() || matches!(message.role, api::Role::User);
@@ -2027,7 +2079,7 @@ impl Workspace {
                     }
                 }
                 if self.selected == Some(id) {
-                    self.result(id, result, file_preview, restoring.is_some(), window, cx)
+                    self.result(id, result, file_mode, restoring.is_some(), window, cx)
                 }
             }
             E::ActionStarted {
@@ -2084,6 +2136,7 @@ impl Workspace {
                     }
                     self.request(Request::Scrollback(thread, id));
                 }
+                self.reconcile_panel_terminals(thread);
             }
             E::Terminal(thread, id, start, bytes) => {
                 if let Some(term) = self
@@ -2139,7 +2192,9 @@ impl Workspace {
                 }
                 for doc in self.docs.values_mut() {
                     doc.saving = None;
+                    doc.autosave.clear_overwriting();
                 }
+                self.clear_pending_file_actions();
                 for draft in self.drafts.values_mut() {
                     draft.saving = None;
                 }
@@ -2411,11 +2466,10 @@ impl Workspace {
                         .docs
                         .get(&id)
                         .is_none_or(|d| !d.dirty(cx) && !d.reviewing(cx))
-                        && self
-                            .model_history
-                            .draft_permission(id)
-                            .map_or(&t.selection.permission, |saved| &saved.permission)
-                            == &seed.permission
+                        && self.model_history.draft_permission(id).map_or(
+                            t.selection.permission == seed.permission,
+                            |saved| saved.explicit || saved.permission == seed.permission,
+                        )
                         && t.selection.plan == seed.plan
                         && t.planned_worktree == self.default_draft_workspace(project)
                         && project.is_none_or(|project| {
@@ -2664,7 +2718,103 @@ impl Workspace {
             }
         }
     }
+    fn has_active_subagents(&self, parent: Id) -> bool {
+        self.state.threads.iter().any(|t| {
+            t.parent == Some(parent)
+                && t.side_chat
+                && t.running
+                && t.delegation
+                    .as_ref()
+                    .is_some_and(|d| d.status == DelegationStatus::Running)
+        })
+    }
+
+    fn scroll_opened_thread(&self) {
+        if self.pref_on("open-threads-at-last-user-message", false) {
+            let first_child = usize::from(self.current().is_some_and(|t| t.side_chat))
+                + usize::from(
+                    self.selected
+                        .is_some_and(|id| self.workflow_thread_marker(id).is_some()),
+                );
+            let mut last_own = None;
+            let mut last_any_user = None;
+            let mut row_index = first_child;
+            for m in &self.messages {
+                if self.state.options.hide_activity && matches!(m.role, api::Role::Activity) {
+                    continue;
+                }
+                if matches!(m.role, api::Role::User) && m.resumed_from.is_none() {
+                    last_any_user = Some(row_index);
+                    if !m.agent_origin {
+                        last_own = Some(row_index);
+                    }
+                }
+                row_index += 1;
+            }
+            if let Some(row) = last_own.or(last_any_user) {
+                self.timeline.scroll_to_top_of_item(row);
+                return;
+            }
+        }
+        self.timeline.scroll_to_bottom();
+    }
+
+    fn reconcile_panel_terminals(&mut self, thread: Id) {
+        if !self
+            .consoles
+            .iter()
+            .any(|c| c.thread == thread && !c.in_panel)
+        {
+            return;
+        }
+        let Some(cwd) = self
+            .state
+            .threads
+            .iter()
+            .find(|t| t.id == thread)
+            .map(|t| &t.cwd)
+        else {
+            return;
+        };
+        #[derive(serde::Deserialize)]
+        struct SavedTerminal {
+            group: Id,
+            #[serde(default)]
+            shells: Vec<Id>,
+        }
+        #[derive(serde::Deserialize)]
+        struct SavedLayout {
+            cwd: PathBuf,
+            #[serde(default)]
+            terminals: Vec<SavedTerminal>,
+        }
+        let path = self
+            .client
+            .local_state_path("panels")
+            .join(format!("{thread}.json"));
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(layout) = serde_json::from_slice::<SavedLayout>(&data) else {
+            return;
+        };
+        if layout.cwd != *cwd {
+            return;
+        }
+        for saved in layout.terminals {
+            for console in self.consoles.iter_mut() {
+                if console.thread == thread && saved.shells.contains(&console.id) {
+                    console.in_panel = true;
+                    console.group = saved.group;
+                }
+            }
+        }
+    }
+
     fn leave_conversation(&mut self, remember: bool) {
+        if matches!(self.renaming, Some((_, true))) {
+            self.renaming = None;
+        }
         self.remember_panels();
         self.pull_preview = None;
         self.branch_pull = None;
@@ -2674,11 +2824,47 @@ impl Workspace {
         self.reply_details = None;
         self.save_draft();
         self.draft_generation += 1;
+        let mut close_unused_side = None;
+        if let Some(id) = self.selected
+            && let Some(t) = self
+                .state
+                .threads
+                .iter()
+                .find(|t| t.id == id && t.side_chat)
+        {
+            self.side_choices.insert(id, self.selection.clone());
+            let draft_empty = self
+                .drafts
+                .get(&id)
+                .map_or(t.draft.is_empty(), |d| d.text.is_empty());
+            let files_empty = self
+                .attachments
+                .get(&id)
+                .map_or(t.draft_files.is_empty(), Vec::is_empty);
+            if t.delegation.is_none()
+                && t.unsent
+                && !t.running
+                && draft_empty
+                && files_empty
+                && t.tasks.is_empty()
+                && t.queue.is_empty()
+                && !self.consoles.iter().any(|c| c.thread == id)
+                && !self.submissions.values().any(|s| s.0 == id)
+                && !self.disconnected
+            {
+                close_unused_side = Some(id);
+            }
+        }
         if remember {
-            if self.selected.is_some() || self.state.projects.is_empty() {
+            if close_unused_side.is_none()
+                && (self.selected.is_some() || self.state.projects.is_empty())
+            {
                 self.back.push(self.selected);
             }
             self.forward.clear();
+        }
+        if let Some(id) = close_unused_side {
+            self.request(Request::Edit(id, Edit::CloseUnusedSideChat));
         }
         self.media = None;
         self.review_preview = None;
@@ -2688,6 +2874,7 @@ impl Workspace {
         self.html_expanded = None;
         self.reset_side_panel();
         self.selected_draft_preview = None;
+        self.composer_scroll_collapsed.set(None);
         self.selected = None;
         self.catalogs.clear();
         self.pending_paths = None;
@@ -2783,17 +2970,25 @@ impl Workspace {
             self.load_project_actions(cached_scripts);
         }
         self.restore_panels(id);
+        if self.panel.is_none()
+            && self.pref_on("proactive-diff", false)
+            && self.inbox.is_none()
+            && self.settings.is_none()
+            && self.has_active_subagents(id)
+        {
+            self.open_panel(Panel::Agents);
+            self.panel_state.request_focus = false;
+        }
         if !self.drafts.contains_key(&id) && !self.submissions.values().any(|s| s.0 == id) {
             self.attachments.insert(id, t.draft_files);
         }
-        self.selection = self
-            .side_choices
-            .remove(&id)
-            .unwrap_or_else(|| self.model_history.restore(id, t.selection));
-        if t.unsent
-            && let Some(saved) = self.model_history.draft_permission(id)
-        {
-            self.selection.permission = saved.permission.clone();
+        if let Some(side_choice) = self.side_choices.get(&id).cloned() {
+            self.selection = side_choice;
+        } else {
+            self.selection = self.model_history.restore(id, t.selection);
+            if let Some(saved) = self.model_history.draft_permission(id) {
+                self.selection.permission = saved.permission.clone();
+            }
         }
         self.selection.resolve_model(&self.state.providers);
         self.refresh_draft_model(false);
@@ -2847,7 +3042,7 @@ impl Workspace {
             if self.finding_thread() {
                 self.find_in_thread(&self.query.read(cx).value(), false);
             } else {
-                self.timeline.scroll_to_bottom();
+                self.scroll_opened_thread();
             }
         } else {
             self.request(Request::History(id));

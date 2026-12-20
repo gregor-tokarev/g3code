@@ -1,4 +1,6 @@
 use super::*;
+use kit::component::tooltip::Tooltip;
+use std::{cell::RefCell, rc::Rc};
 mod identity;
 pub(super) use identity::IconPicker;
 
@@ -9,28 +11,16 @@ impl Workspace {
             && self.preferences.targets("Project overview")
     }
 
-    pub(super) fn project_import(&self, padding: f32, cx: &Context<Self>) -> Div {
-        div()
-            .px(px(padding))
-            .flex_none()
-            .pt(px(24.))
-            .line_height(px(20.))
-            .child(
-                self.settings_row(
-                    "Import projects and their threads",
-                    self.machine().to_string(),
-                    self.border_button("import", Act::ReviewProjects, cx)
-                        .tab_index(0)
-                        .focus_visible(|s| s.border_color(self.settings_accent()))
-                        .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
-                        .child("Open"),
-                )
-                .pt_0()
-                .px(px(10.))
-                .pb(px(24.))
-                .border_b_1()
-                .border_color(self.settings_line()),
-            )
+    pub(super) fn project_import_card(&self, cx: &Context<Self>) -> Div {
+        self.group(vec![self.settings_row(
+            "Import projects and their threads",
+            self.machine().to_string(),
+            self.border_button("import", Act::ReviewProjects, cx)
+                .tab_index(0)
+                .focus_visible(|s| s.border_color(self.settings_accent()))
+                .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
+                .child("Open"),
+        )])
     }
 
     pub(super) fn project_action_source(scope: Option<Id>) -> String {
@@ -52,14 +42,70 @@ impl Workspace {
             .and_then(|id| self.settings_project(id));
         // A G3 window has one server. Both environment choices target that server.
         let key = Self::project_action_source(scoped.as_ref().map(|p| p.id));
-        let actions = self.settings_actions(&key);
+        let own = self.settings_actions(&key);
+        let default_actions = scoped.is_none();
+        let inherits_defaults = scoped.as_ref().is_some_and(|p| !p.id.is_nil());
+        let overridden = inherits_defaults && !own.is_empty();
+        let inherited = inherits_defaults && !overridden;
+        let actions = if inherited {
+            self.settings_actions("project-scripts.all")
+        } else {
+            own
+        };
         let source = key.clone();
+        let reset_key = key.clone();
+        let reset = overridden.then(|| {
+            self.settings_click("reset-project-scripts", cx, move |this, _, _| {
+                if this.disconnected {
+                    this.toast = Some("Reconnect before changing project actions.".into());
+                    return;
+                }
+                let previous = this.state.options.preferences.get(&reset_key).cloned();
+                let empty = "[]".to_owned();
+                match this.client.send(Request::SetActions {
+                    previous,
+                    key: reset_key.clone(),
+                    actions: empty.clone(),
+                }) {
+                    Ok(_) => {
+                        this.state
+                            .options
+                            .preferences
+                            .insert(reset_key.clone(), empty);
+                        this.load_project_actions(Vec::new());
+                    }
+                    Err(e) => this.toast = Some(e.to_string()),
+                }
+            })
+            .size(px(18.))
+            .aria_label("Reset actions to inherited defaults")
+            .tooltip(|w, cx| Tooltip::new("Reset to inherited default actions").build(w, cx))
+            .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
+        });
         let mut rows = vec![self.thread_row(
-            ("project-scripts", "Actions"), "Commands that run in this project's checkout or its worktree, with optional shortcuts.",
+            (
+                "project-scripts",
+                if default_actions { "Add action" } else { "Actions" },
+            ),
+            if default_actions {
+                "Runs in each project's checkout or worktree, with an optional shortcut."
+            } else {
+                "Commands that run in this project's checkout or its worktree, with optional shortcuts."
+            },
             self.settings_button("project-actions", cx, move |this, window, cx| {
                 this.edit_settings_action(source.clone(), None, window, cx)
-            }).tab_index(0).focus_visible(|s|s.border_2().border_color(self.settings_accent()))
-                .text_size(px(12.)).h(px(24.)).px(px(7.)).gap(px(4.)).child(icon("plus").size(px(12.))).child("Add action"),None,window, cx,
+            })
+            .tab_index(0)
+            .focus_visible(|s| s.border_2().border_color(self.settings_accent()))
+            .text_size(px(12.))
+            .h(px(24.))
+            .px(px(7.))
+            .gap(px(4.))
+            .child(icon("plus").size(px(12.)))
+            .child(if default_actions { "Add" } else { "Add action" }),
+            reset,
+            window,
+            cx,
         )];
         if actions.is_empty() {
             rows.push(
@@ -72,7 +118,7 @@ impl Workspace {
         }
         for (index, action) in actions.into_iter().enumerate() {
             let image = action.icon_name();
-            let badges = action.badges().map(|label| {
+            let badge = |label: &'static str| {
                 div()
                     .flex_none()
                     .rounded(px(4.))
@@ -84,9 +130,17 @@ impl Workspace {
                     .font_weight(FontWeight::NORMAL)
                     .text_color(self.dim())
                     .child(label)
-            });
+            };
+            let badges = action
+                .badges()
+                .chain(inherited.then_some("inherited"))
+                .map(badge);
             let name = action.name.clone();
-            let source = key.clone();
+            let source = if inherited {
+                "project-scripts.all".to_owned()
+            } else {
+                key.clone()
+            };
             rows.push(
                 row()
                     .group("settings-action")
@@ -173,82 +227,146 @@ impl Workspace {
             projects.push(self.remove_section(id, cx));
         } else {
             let overview = self.needs_overview_scope();
-            if !overview {
-                projects.push(self.section("Actions", rows).mt(px(-8.)));
-            }
             let entries = self
                 .project_scopes()
                 .into_iter()
                 .filter_map(|(id, _)| self.settings_project(id?))
                 .collect::<Vec<_>>();
-            let mut chooser = col().flex_none().w_full().when(!overview, |s| s.mt(px(-10.))).gap(px(12.)).child(
-                div()
-                    .px(self.settings_inset())
-                    .text_color(self.dim())
-                    .child(if overview {
-                        "Project overview is not available for the selected target. Choose its owning scope to continue."
-                    } else {
-                        "Choose a project to manage its name, icon, checkouts and actions."
-                    }),
-            );
-            if entries.is_empty() {
-                chooser = chooser
-                    .pb(px(12.))
-                    .border_b_1()
-                    .border_color(self.settings_line());
+            if overview {
+                let chooser = col().flex_none().w_full().gap(px(12.)).child(
+                    div()
+                        .px(self.settings_inset())
+                        .text_color(self.dim())
+                        .child("Project overview is not available for the selected target. Choose its owning scope to continue."),
+                );
+                projects.push(self.settings_destination(chooser, "Repositories"));
             } else {
-                let rows = entries
-                    .into_iter()
-                    .map(|p| {
-                        let id = p.id;
-                        let open = self
-                            .settings_control(
-                                format!("project-row-{id}"),
-                                cx,
-                                move |this, win, cx| {
-                                    this.preferences.picker = None;
-                                    this.select_scope(Some(id));
-                                    this.preferences.scroll.set_offset(Point::default());
-                                    this.focus.focus(win, cx);
-                                },
-                            )
-                            .aria_label(format!("Manage {}", p.name))
+                if entries.is_empty() {
+                    let empty = col()
+                        .flex_none()
+                        .w_full()
+                        .items_center()
+                        .py(px(36.))
+                        .gap(px(12.))
+                        .child(
+                            row()
+                                .size(px(44.))
+                                .justify_center()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(self.settings_line())
+                                .bg(self.surface())
+                                .child(icon("folder").size(px(20.)).text_color(self.fg())),
+                        )
+                        .child(
+                            col()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Choose a project"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(self.dim())
+                                        .text_center()
+                                        .child("Choose a project to manage its name, icon, checkouts and actions."),
+                                ),
+                        )
+                        .child(
+                            self.settings_button("settings-add-project", cx, |this, win, cx| {
+                                this.settings = None;
+                                this.act(Act::Menu(Menu::AddProject), win, cx);
+                            })
                             .tab_index(0)
-                            .hover(|s| s.bg(self.fg().opacity(0.025)))
                             .focus_visible(|s| s.border_2().border_color(self.settings_accent()))
-                            .w_full()
-                            .h(px(60.))
-                            .px(self.settings_inset())
-                            .gap(px(12.))
-                            .child(self.project_badge_at(Some(id), 16.))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().truncate().child(p.name.clone()))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .truncate()
-                                            .text_color(self.dim())
-                                            .child(if self.project_archived(id) {
-                                                format!("Archived · {}", p.path.display())
-                                            } else {
-                                                p.path.display().to_string()
-                                            }),
-                                    ),
-                            )
-                            .child(icon("chevron-right").size(px(16.)).text_color(self.dim()));
-                        div().w_full().flex_none().child(open)
-                    })
-                    .collect();
-                chooser = chooser
-                    .when(!overview, |s| s.mt(px(-8.)))
-                    .child(self.group(rows));
+                            .gap(px(6.))
+                            .child(icon("folder-plus").size(px(14.)))
+                            .child("Add project"),
+                        );
+                    projects.push(self.settings_destination(empty, "Repositories"));
+                } else {
+                    let project_rows = entries
+                        .into_iter()
+                        .map(|p| {
+                            let id = p.id;
+                            let open = self
+                                .settings_control(
+                                    format!("project-row-{id}"),
+                                    cx,
+                                    move |this, win, cx| {
+                                        this.preferences.picker = None;
+                                        this.select_scope(Some(id));
+                                        this.preferences.scroll.set_offset(Point::default());
+                                        this.focus.focus(win, cx);
+                                    },
+                                )
+                                .aria_label(format!("Manage {}", p.name))
+                                .tab_index(0)
+                                .hover(|s| s.bg(self.fg().opacity(0.025)))
+                                .focus_visible(|s| s.border_2().border_color(self.settings_accent()))
+                                .w_full()
+                                .h(px(60.))
+                                .px(self.settings_inset())
+                                .gap(px(12.))
+                                .child(self.project_badge_at(Some(id), 16.))
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().truncate().child(p.name.clone()))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .truncate()
+                                                .text_color(self.dim())
+                                                .child(if self.project_archived(id) {
+                                                    format!("Archived · {}", p.path.display())
+                                                } else {
+                                                    p.path.display().to_string()
+                                                }),
+                                        ),
+                                )
+                                .child(icon("chevron-right").size(px(16.)).text_color(self.dim()));
+                            div().w_full().flex_none().child(open)
+                        })
+                        .collect();
+                    let chooser = col()
+                        .flex_none()
+                        .w_full()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .px(self.settings_inset())
+                                .text_color(self.dim())
+                                .child("Choose a project to manage its name, icon, checkouts and actions."),
+                        )
+                        .child(self.group(project_rows));
+                    projects.push(self.settings_destination(chooser, "Repositories"));
+                }
+                projects.push(self.project_import_card(cx));
+                projects.push(
+                    col()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(
+                            col()
+                                .px(self.settings_inset())
+                                .gap(px(2.))
+                                .child(self.settings_title("Default actions"))
+                                .child(
+                                    small()
+                                        .text_color(self.dim())
+                                        .child("Inherited by every project on this environment unless overridden."),
+                                ),
+                        )
+                        .child(self.group(rows)),
+                );
             }
-            projects.push(self.settings_destination(chooser, "Repositories"));
         }
         projects
     }
@@ -288,7 +406,7 @@ impl Workspace {
 
     fn auto_settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let enabled = self.thread_preference("auto-settle", "false") == "true";
-        let saved = self.thread_preference("settle-days", "14").to_owned();
+        let saved = self.thread_preference("settle-days", SETTLE_DAYS).to_owned();
         let scoped = self.preferences.scope.is_some();
         let overridden = ["auto-settle", "settle-days"].iter().any(|key| {
             self.state
@@ -352,12 +470,36 @@ impl Workspace {
             let input = if let Some(state) = self.preferences.inputs.get("settle-days") {
                 state.clone()
             } else {
+                let scope = self.preferences.scope;
                 self.preferences.settle_days_dirty = false;
+                let last = Rc::new(RefCell::new(saved.clone()));
+                let last_sub = last.clone();
+                let last_obs = last;
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(saved));
+                let commit_settle_days = move |this: &mut Self, next: &str| {
+                    let saved_key = scope.map_or_else(
+                        || "settle-days".to_owned(),
+                        |id| format!("settle-days.{id}"),
+                    );
+                    if this
+                        .state
+                        .options
+                        .preferences
+                        .get(&saved_key)
+                        .map(String::as_str)
+                        != Some(next)
+                    {
+                        this.state
+                            .options
+                            .preferences
+                            .insert(saved_key, next.to_owned());
+                        this.save_settings();
+                    }
+                };
                 cx.subscribe_in(
                     &input,
                     window,
-                    |this, field, event: &InputEvent, window, cx| {
+                    move |this, field, event: &InputEvent, window, cx| {
                         if this.preferences.inputs.get("settle-days") != Some(field) {
                             return;
                         }
@@ -367,8 +509,23 @@ impl Workspace {
                                     field.update(cx, |s, cx| s.select_all(window, cx));
                                 }
                                 cx.notify();
+                                return;
                             }
-                            InputEvent::Change => this.preferences.settle_days_dirty = true,
+                            InputEvent::Change => {
+                                this.preferences.settle_days_dirty = true;
+                                let value = field.read(cx).value();
+                                *last_sub.borrow_mut() = value.to_string();
+                                if let Some(days) = value
+                                    .trim()
+                                    .parse::<u16>()
+                                    .ok()
+                                    .filter(|n| (1..=90).contains(n))
+                                {
+                                    commit_settle_days(this, &days.to_string());
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             _ => {}
                         }
                         if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -383,7 +540,10 @@ impl Workspace {
                             .filter(|n| (1..=90).contains(n));
                         let next = valid.map_or_else(
                             || {
-                                this.thread_preference("settle-days", SETTLE_DAYS)
+                                this.state
+                                    .options
+                                    .project_setting(scope, "settle-days")
+                                    .unwrap_or(SETTLE_DAYS)
                                     .to_owned()
                             },
                             |days| days.to_string(),
@@ -391,13 +551,37 @@ impl Workspace {
                         if value.as_ref() != next {
                             field.update(cx, |s, cx| s.set_value(next.clone(), window, cx));
                         }
+                        *last_sub.borrow_mut() = next.clone();
                         // Re-entering the inherited value still creates a project override.
                         if dirty && valid.is_some() {
-                            this.apply_setting("settle-days", &next, window, cx);
+                            commit_settle_days(this, &next);
                         }
                         cx.notify();
                     },
                 )
+                .detach();
+                cx.observe_in(&input, window, move |this, field, _, cx| {
+                    if this.preferences.inputs.get("settle-days") != Some(&field) {
+                        return;
+                    }
+                    let value = field.read(cx).value().to_string();
+                    let prev = last_obs.borrow().clone();
+                    if value == prev {
+                        return;
+                    }
+                    *last_obs.borrow_mut() = value.clone();
+                    if this.preferences.settle_days_dirty
+                        && prev.trim().parse::<i32>().is_ok()
+                        && let Some(days) = value
+                            .trim()
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|n| (1..=90).contains(n))
+                    {
+                        commit_settle_days(this, &days.to_string());
+                        cx.notify();
+                    }
+                })
                 .detach();
                 self.preferences.inputs.insert("settle-days", input.clone());
                 input
@@ -437,7 +621,7 @@ impl Workspace {
                     cx,
                 ),
             );
-            let keep = self.thread_preference("keep-pr", "true") == "true";
+            let keep = self.thread_preference("keep-pr", "false") == "true";
             rows.push(
                 self.thread_row(
                     ("keep-pr", "Keep threads with a PR"),
@@ -451,7 +635,7 @@ impl Workspace {
                     .h(px(if self.preferences.phone { 22. } else { 18. }))
                     .rounded_full()
                     .child(self.toggle_track(keep)),
-                    if scoped {
+                    if scoped || keep {
                         self.thread_reset("keep-pr", cx)
                     } else {
                         None

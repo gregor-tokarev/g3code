@@ -24,25 +24,29 @@ fn section(block: &'static str) -> &'static str {
 }
 
 #[derive(Clone, Copy)]
-struct Moving(&'static str);
+struct Moving {
+    key: &'static str,
+    label: &'static str,
+    bg: Rgba,
+    fg: Rgba,
+    edge: Rgba,
+}
 
 impl Render for Moving {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let name = BLOCKS
-            .iter()
-            .find(|(k, _)| *k == self.0)
-            .map_or(self.0, |(_, label)| *label);
         row()
             .h(px(32.))
             .px(px(10.))
             .rounded(px(8.))
             .gap(px(8.))
             .shadow_md()
-            .bg(rgb(0x171717))
-            .text_color(rgb(0xf5f5f5))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.edge)
+            .text_color(self.fg)
             .text_size(px(13.))
             .child(icon("grip-vertical").size(px(12.)))
-            .child(name)
+            .child(self.label)
     }
 }
 
@@ -125,19 +129,31 @@ impl Workspace {
                 );
             }
             previous = Some(group);
-            let compact = matches!(key, "usage" | "context" | "machineLoad");
             let hover = self.over();
-            let label = BLOCKS
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map_or(key, |(_, label)| *label);
+            let accent = self.scheme_color("accent", rgb(0x3265f5));
+            let label = match key {
+                "git" if !self.detail_enabled("gitActions") => "Changes",
+                "relationships" if !self.detail_enabled("lineage") => "Side chats",
+                "relationships" if !self.detail_enabled("sideChats") => "Lineage",
+                _ => BLOCKS
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(key, |(_, label)| *label),
+            };
+            let drag_payload = Moving {
+                key,
+                label,
+                bg: self.surface(),
+                fg: self.fg(),
+                edge: self.edge(),
+            };
             let grip = row()
                 .id(format!("move-{key}"))
                 .absolute()
                 .left_0()
                 .top_0()
-                .w(px(10.))
-                .h(px(if compact { 24. } else { 32. }))
+                .bottom_0()
+                .w(px(12.))
                 .justify_center()
                 .cursor(CursorStyle::OpenHand)
                 .aria_label(format!("Move {label}"))
@@ -147,14 +163,15 @@ impl Workspace {
                 .when(focused && kb.highlighted(Stop::Grip(key)), |s| {
                     s.opacity(1.)
                         .border_2()
-                        .border_color(self.scheme_color("accent", rgb(0x3265f5)))
+                        .border_color(accent)
                         .rounded(px(4.))
                 })
                 .when(dragged.is_some_and(|(from, _)| from == key), |s| {
                     s.opacity(0.35)
                 })
                 .child(icon("grip-vertical").size(px(10.)))
-                .on_drag(Moving(key), |drag, _, _, cx| cx.new(|_| *drag));
+                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| *drag));
+            let order_for_drag = order.clone();
             rows.push(
                 col()
                     .mx(px(-8.))
@@ -168,11 +185,21 @@ impl Workspace {
                     .relative()
                     .flex_none()
                     .group("detail-block")
-                    .drag_over::<Moving>(
-                        move |s, drag, _, _| if drag.0 != key { s.bg(hover) } else { s },
-                    )
+                    .drag_over::<Moving>(move |s, drag, _, _| {
+                        if drag.key != key {
+                            let after = order_for_drag.iter().position(|v| *v == drag.key)
+                                < order_for_drag.iter().position(|v| *v == key);
+                            if after {
+                                s.bg(hover).border_b_2().border_color(accent)
+                            } else {
+                                s.bg(hover).border_t_2().border_color(accent)
+                            }
+                        } else {
+                            s
+                        }
+                    })
                     .on_drop(cx.listener(move |this, drag: &Moving, _, cx| {
-                        this.move_detail(drag.0, key);
+                        this.move_detail(drag.key, key);
                         cx.notify();
                         cx.stop_propagation();
                     }))
@@ -182,10 +209,15 @@ impl Workspace {
                         |s, (from, target)| {
                             let after = order.iter().position(|v| *v == from)
                                 < order.iter().position(|v| *v == target);
-                            let label = BLOCKS
-                                .iter()
-                                .find(|(k, _)| *k == from)
-                                .map_or(from, |(_, title)| *title);
+                            let drag_label = match from {
+                                "git" if !self.detail_enabled("gitActions") => "Changes",
+                                "relationships" if !self.detail_enabled("lineage") => "Side chats",
+                                "relationships" if !self.detail_enabled("sideChats") => "Lineage",
+                                _ => BLOCKS
+                                    .iter()
+                                    .find(|(k, _)| *k == from)
+                                    .map_or(from, |(_, title)| *title),
+                            };
                             s.when(from != target, |s| {
                                 s.child(
                                     div()
@@ -193,7 +225,7 @@ impl Workspace {
                                         .left(px(8.))
                                         .right(px(8.))
                                         .h(px(2.))
-                                        .bg(rgb(0x3265f5))
+                                        .bg(accent)
                                         .when(after, |s| s.bottom_0())
                                         .when(!after, |s| s.top_0()),
                                 )
@@ -212,7 +244,7 @@ impl Workspace {
                                     .border_color(self.edge())
                                     .shadow_lg()
                                     .child(icon("grip-vertical").size(px(12.)))
-                                    .child(label),
+                                    .child(drag_label),
                             )
                         },
                     )
@@ -222,8 +254,38 @@ impl Workspace {
         rows
     }
 
+    pub(super) fn detail_relationships(&self) -> (bool, Vec<(Id, bool)>) {
+        let Some(thread) = self.current() else {
+            return (false, Vec::new());
+        };
+        let mut subagents = false;
+        let mut rows = Vec::new();
+        for (side, key) in [(false, "lineage"), (true, "sideChats")] {
+            if !self.detail_enabled(key) {
+                continue;
+            }
+            let mut first = true;
+            for item in self.state.threads.iter().filter(|t| {
+                t.section != Section::Archived
+                    && (Some(t.id) == thread.parent && !side
+                        || t.parent == Some(thread.id)
+                            && (t.side_chat && t.delegation.is_none()) == side)
+            }) {
+                if first && !side && self.has_subagents() {
+                    subagents = true;
+                }
+                first = false;
+                let parent = Some(item.id) == thread.parent;
+                let agent = !parent && item.delegation.is_some();
+                rows.push((item.id, side || agent));
+            }
+        }
+        (subagents, rows)
+    }
+
     pub(super) fn relationships_row(&self, cx: &Context<Self>) -> Option<Div> {
         let thread = self.current()?;
+        let kb = &self.panel_state.details.keyboard;
         let mut body = col();
         let mut empty = true;
         for (side, key, title) in [
@@ -252,6 +314,7 @@ impl Workspace {
                                 s.child(spacer()).child(
                                     row()
                                         .id("detail-subagents")
+                                        .relative()
                                         .tab_index(0)
                                         .aria_label("Open subagents in panel")
                                         .cursor_pointer()
@@ -260,6 +323,9 @@ impl Workspace {
                                         .rounded(px(6.))
                                         .hover(|s| s.bg(self.over()).text_color(self.fg()))
                                         .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
+                                        .when(kb.highlighted(Stop::Subagents), |s| {
+                                            s.child(self.detail_ring(0., false))
+                                        })
                                         .child(icon("panel-right").size(px(14.)))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.detail_action(
@@ -286,8 +352,8 @@ impl Workspace {
                 } else {
                     "git-fork"
                 };
-                let title = if item.side_chat && item.unsent {
-                    "Side chat".into()
+                let title = if side || item.side_chat {
+                    self.side_title(id)
                 } else {
                     item.title.clone()
                 };
@@ -295,6 +361,10 @@ impl Workspace {
                 body = body.child(
                     row()
                         .id(format!("relation-{id}"))
+                        .relative()
+                        .when(kb.highlighted(Stop::Relation(id)), |s| {
+                            s.child(self.detail_ring(0., false))
+                        })
                         .cursor_pointer()
                         .h(px(32.))
                         .px(px(10.))
@@ -335,7 +405,17 @@ impl Workspace {
                                 window,
                                 cx,
                             )
-                        })),
+                        }))
+                        .when(side || agent, |s| {
+                            s.on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.panel_state.details = Default::default();
+                                    this.open_alternate_side(id, window, cx);
+                                }),
+                            )
+                        }),
                 );
             }
         }
@@ -396,6 +476,14 @@ impl Workspace {
             body = body.child(
                 row()
                     .id(("server", index))
+                    .relative()
+                    .when(
+                        self.panel_state
+                            .details
+                            .keyboard
+                            .highlighted(Stop::Server(index)),
+                        |s| s.child(self.detail_ring(0., false)),
+                    )
                     .gap(px(9.))
                     .px(px(10.))
                     .h(px(32.))

@@ -7,8 +7,19 @@ pub(in crate::ui::panels) fn html_supported(path: &Path) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("html") || v.eq_ignore_ascii_case("htm"))
 }
 
+fn local_html_document(source: &str) -> String {
+    const MAX_FILE_HTML: usize = 2 * 1024 * 1024;
+    let marker = g3_server::browser::LOCAL_HTML_FORM_MARKER;
+    if source.len() + marker.len() <= MAX_FILE_HTML {
+        format!("{marker}{source}")
+    } else {
+        source.to_owned()
+    }
+}
+
 pub(super) struct Preview {
     id: Id,
+    raw: SharedString,
     document: Arc<HtmlRender>,
 }
 
@@ -43,7 +54,7 @@ impl Workspace {
         let page = Arc::new(HtmlRender {
             title,
             height: 480,
-            html: source.to_string(),
+            html: local_html_document(&source),
         });
         self.new_browser(
             browser::Bookmark {
@@ -70,16 +81,14 @@ impl Workspace {
         content: SharedString,
     ) -> impl IntoElement + use<> {
         let mut cache = self.panel_state.files.web.borrow_mut();
-        if cache
-            .as_ref()
-            .is_none_or(|p| p.document.html != content.as_ref())
-        {
+        if cache.as_ref().is_none_or(|p| p.raw != content) {
             *cache = Some(Preview {
                 id: Id::new_v4(),
+                raw: content.clone(),
                 document: Arc::new(HtmlRender {
                     title: path.display().to_string(),
                     height: 480,
-                    html: content.to_string(),
+                    html: local_html_document(&content),
                 }),
             });
         }

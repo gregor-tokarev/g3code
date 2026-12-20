@@ -1,27 +1,57 @@
 use super::*;
-use kit::base::text::{CaretAffinity, RangeHighlight, TextView, TextViewState};
+use kit::base::text::{CaretAffinity, RangeHighlight, TextViewState};
 use regex::RegexBuilder;
 use std::ops::Range;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FindMark {
+    pub(super) range: Range<usize>,
+    pub(super) active: bool,
+    pub(super) plain: bool,
+    pub(super) html_marked: bool,
+}
 
 struct MarkedMessage {
     source: String,
     view: Entity<TextViewState>,
-    marks: Vec<(Range<usize>, bool)>,
+    marks: Vec<FindMark>,
+    dark: bool,
 }
 
 pub(super) struct FindMessage {
-    id: Id,
-    source: String,
-    marks: Vec<(Range<usize>, bool)>,
+    pub(super) id: Id,
+    pub(super) source: String,
+    pub(super) marks: Vec<FindMark>,
     active_source: Option<usize>,
-    timeline: ScrollHandle,
+    pub(super) timeline: ScrollHandle,
     owner: WeakEntity<Workspace>,
-    font: f32,
-    foreground: Rgba,
-    background: Rgba,
+    pub(super) background: Rgba,
     folded: bool,
     pub(super) inserted: Vec<usize>,
     pub(super) code: Vec<(Range<usize>, bool)>,
+}
+
+fn shift_byte(offset: usize, inserted: &[usize]) -> usize {
+    let mut lo = 0;
+    let mut hi = inserted.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if inserted[mid] - mid <= offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    offset + lo
+}
+
+fn shift_range(range: Range<usize>, inserted: &[usize]) -> Range<usize> {
+    if inserted.is_empty() || range.is_empty() {
+        return range;
+    }
+    let start = shift_byte(range.start, inserted);
+    let end = shift_byte(range.end - 1, inserted) + 1;
+    start..end
 }
 
 // The quote background replaces the gold mark behind the letters. Painting
@@ -52,12 +82,46 @@ pub(super) fn mark_overlay(
     quote: Option<Range<usize>>,
     prose_selection: Option<Rgba>,
 ) -> impl IntoElement {
+    let spans = spans
+        .into_iter()
+        .map(|(range, active)| FindMark {
+            range,
+            active,
+            plain: false,
+            html_marked: true,
+        })
+        .collect();
+    paint_mark_overlay(view, spans, background, font, quote, prose_selection, false)
+}
+
+pub(super) fn find_mark_overlay(
+    view: &Entity<TextViewState>,
+    spans: Vec<FindMark>,
+    background: Rgba,
+    font: Pixels,
+    quote: Option<Range<usize>>,
+    prose_selection: Option<Rgba>,
+) -> impl IntoElement {
+    paint_mark_overlay(view, spans, background, font, quote, prose_selection, true)
+}
+
+fn paint_mark_overlay(
+    view: &Entity<TextViewState>,
+    spans: Vec<FindMark>,
+    background: Rgba,
+    font: Pixels,
+    quote: Option<Range<usize>>,
+    prose_selection: Option<Rgba>,
+    repaint_unmarked: bool,
+) -> impl IntoElement {
     let view = view.clone();
     canvas(
         |_, _, _| (),
         move |_, _, window, cx| {
             let selection = view.read(cx).selected_source_range();
-            for (span, active) in &spans {
+            for mark in &spans {
+                let span = &mark.range;
+                let active = mark.active;
                 let view = view.read(cx);
                 let Some(start) =
                     view.bounds_for_source_offset(span.start, CaretAffinity::Downstream)
@@ -88,42 +152,66 @@ pub(super) fn mark_overlay(
                 let quoted = quote
                     .as_ref()
                     .is_some_and(|q| q.start <= span.start && q.end >= span.end);
+                let needs_unmarked_repaint =
+                    repaint_unmarked && selected.is_none() && !mark.html_marked && mark.plain;
+                let mut repainted = false;
                 // Repaint only complete plain runs with the same measured
                 // width. Code blocks paint their own selected glyphs.
                 if let Some(color) = prose_selection
                     && (selected.is_some_and(|s| s.start <= span.start && s.end >= span.end)
-                        || selected.is_none() && quoted)
-                    && let Some(word) = view.rendered_text().source().get(span.clone())
-                    && !word.contains(['\n', '<', '>'])
+                        || selected.is_none() && (quoted || needs_unmarked_repaint))
                 {
-                    let (foreground, fill_color) = if selected.is_some() {
-                        (rgb(0xffffff), color)
+                    let rendered = view.rendered_text();
+                    let word = if needs_unmarked_repaint {
+                        rendered
+                            .source()
+                            .get(span.clone())
+                            .filter(|raw| {
+                                !raw.contains('\n')
+                                    && rendered
+                                        .range_for_source(span.clone())
+                                        .and_then(|r| rendered.as_str().get(r))
+                                        == Some(*raw)
+                            })
                     } else {
-                        mark_colors(*active, true)
+                        rendered
+                            .source()
+                            .get(span.clone())
+                            .filter(|word| !word.contains(['\n', '<', '>']))
                     };
-                    let mut style = window.text_style();
-                    style.color = foreground.into();
-                    let run = style.to_run(word.len());
-                    let line =
-                        window
-                            .text_system()
-                            .shape_line(word.to_owned().into(), font, &[run], None);
-                    if (line.width - width).abs() <= px(1.) {
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, y), size(width, height)),
-                            fill_color,
-                        ));
-                        let _ = line.paint(
-                            start.origin,
-                            start.size.height,
-                            TextAlign::Left,
+                    if let Some(word) = word {
+                        let (foreground, fill_color) = if selected.is_some() {
+                            (rgb(0xffffff), color)
+                        } else {
+                            mark_colors(active, quoted)
+                        };
+                        let mut style = window.text_style();
+                        style.color = foreground.into();
+                        let run = style.to_run(word.len());
+                        let line = window.text_system().shape_line(
+                            word.to_owned().into(),
+                            font,
+                            &[run],
                             None,
-                            window,
-                            cx,
                         );
+                        if (line.width - width).abs() <= px(1.) {
+                            window.paint_quad(fill(
+                                Bounds::new(point(x, y), size(width, height)),
+                                fill_color,
+                            ));
+                            let _ = line.paint(
+                                start.origin,
+                                start.size.height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            repainted = true;
+                        }
                     }
                 }
-                if selected.is_some() {
+                if selected.is_some() || (repaint_unmarked && !mark.html_marked && !repainted) {
                     continue;
                 }
                 for (offset, h) in [(px(0.), top), (top + ink, leading - top)] {
@@ -162,24 +250,43 @@ pub(super) fn reveal_match(scroll: &ScrollHandle, line: Bounds<Pixels>, window: 
 }
 
 impl FindMessage {
-    pub(super) fn render(
-        self,
-        examples: Option<chat::CodeExamples>,
-        quote: Option<Range<usize>>,
+    pub(super) fn shift(&mut self, added: &[usize]) {
+        if added.is_empty() {
+            return;
+        }
+        for mark in &mut self.marks {
+            mark.range = shift_range(mark.range.clone(), added);
+        }
+        for (range, _) in &mut self.code {
+            *range = shift_range(range.clone(), added);
+        }
+        for offset in &mut self.inserted {
+            *offset = shift_byte(*offset, added);
+        }
+        self.inserted.extend_from_slice(added);
+        self.inserted.sort_unstable();
+    }
+
+    pub(super) fn sync_view(
+        &mut self,
+        source: &str,
         window: &mut Window,
         cx: &mut App,
-    ) -> (Entity<TextViewState>, Div) {
+    ) -> (Entity<TextViewState>, Vec<FindMark>) {
+        let dark = Theme::global(cx).is_dark();
         let state = window.use_keyed_state(format!("find-markdown-{}", self.id), cx, |_, cx| {
             MarkedMessage {
-                view: cx.new(|cx| TextViewState::markdown(&self.source, cx).hit_testable(true)),
-                source: self.source.clone(),
+                view: cx.new(|cx| TextViewState::markdown(source, cx).hit_testable(true)),
+                source: source.to_owned(),
                 marks: Vec::new(),
+                dark,
             }
         });
         let view = state.read(cx).view.clone();
-        if state.read(cx).source != self.source {
+        if state.read(cx).source != source {
             state.update(cx, |state, cx| {
-                state.source = self.source;
+                state.source.clear();
+                state.source.push_str(source);
                 state.marks.clear();
                 state.view.update(cx, |view, cx| {
                     view.clear_range_highlights(cx);
@@ -191,19 +298,30 @@ impl FindMessage {
         // after GPUI has the matching rendered text for these source ranges.
         let current = state.read(cx);
         let text = view.read(cx).rendered_text();
-        if current.marks != self.marks && text.source() == current.source {
+        if (current.marks != self.marks || current.dark != dark) && text.source() == current.source
+        {
             let mut target = None;
+            let active_bg = if dark {
+                rgba(0xb86800cc)
+            } else {
+                rgba(0xffa500a8)
+            };
+            let inactive_bg = if dark {
+                rgba(0x9a7b1f88)
+            } else {
+                rgba(0xffde846b)
+            };
             let marks = self
                 .marks
                 .iter()
-                .filter_map(|(source, active)| {
-                    let range = text.range_for_source(source.clone())?;
-                    if *active {
+                .filter_map(|mark| {
+                    let range = text.range_for_source(mark.range.clone())?;
+                    if mark.active {
                         target = Some(range.clone());
                     }
                     Some(RangeHighlight::new(
                         range,
-                        rgba(if *active { 0xffa500a8 } else { 0xffde846b }),
+                        if mark.active { active_bg } else { inactive_bg },
                     ))
                 })
                 .collect::<Vec<_>>();
@@ -212,12 +330,14 @@ impl FindMessage {
             });
             // A match can be visible in the viewport but sit behind Find or
             // touch the composer. Check its painted line once layout settles.
-            if let Some((span, _)) = self.marks.iter().find(|(_, active)| *active) {
+            if let Some(mark) = self.marks.iter().find(|mark| mark.active) {
                 let view = view.downgrade();
-                let start = span.start;
+                let start = mark.range.start;
                 let scroll = self.timeline.clone();
                 let owner = self.owner.clone();
                 let message = self.id;
+                let active_source = self.active_source;
+                let folded = self.folded;
                 let marked = state.downgrade();
                 window.on_next_frame(move |window, cx| {
                     let Some(workspace) = owner.upgrade() else {
@@ -230,7 +350,7 @@ impl FindMessage {
                             .hits
                             .get(current.find.index)
                             .is_some_and(|(id, span)| {
-                                *id == message && Some(span.start) == self.active_source
+                                *id == message && Some(span.start) == active_source
                             })
                     {
                         return;
@@ -238,7 +358,7 @@ impl FindMessage {
                     let Some(entity) = view.upgrade() else { return };
                     let view = entity.read(cx);
                     let line = view.bounds_for_source_offset(start, CaretAffinity::Downstream);
-                    if self.folded
+                    if folded
                         && line
                             .zip(view.bounds_for_source_offset(0, CaretAffinity::Downstream))
                             .is_none_or(|(hit, first)| hit.bottom() > first.top() + px(176.))
@@ -261,52 +381,14 @@ impl FindMessage {
                     }
                 });
             }
-            state.update(cx, |state, _| state.marks = self.marks);
+            let updated = std::mem::take(&mut self.marks);
+            state.update(cx, |state, _| {
+                state.marks = updated;
+                state.dark = dark;
+            });
         }
-        let scroll = self.timeline;
-        let weak = self.owner;
-        let text = TextView::new(&view)
-            .selectable(true)
-            .when_some(examples, |view, examples| {
-                let gap = rems(self.font * 0.75 / unscale_px(window.rem_size()));
-                let theme = Theme::global(cx);
-                let body = window.text_style().color;
-                view.style(kit::base::TextViewStyle::default()
-                    .with_dark(theme.is_dark())
-                    .with_foreground(body)
-                    .with_muted_foreground(body)
-                    .with_selection(theme.selection)
-                    .with_paragraph_gap(gap))
-                    .markdown_extensions(kit::component::text::MarkdownExtensions::default().plugin(examples))
-            })
-            .list_style(StyleRefinement::default().text_color(self.foreground))
-            .inline_code_style(
-                StyleRefinement::default()
-                    .bg(rgba(0x88888833))
-                    .px(px(5.))
-                    .py(px(2.))
-                    .rounded(px(3.))
-                    .text_size(px(self.font * 0.85)),
-            )
-            .on_link_click(move |url, event, window, cx| {
-                if !matches!(event, ClickEvent::Mouse(click) if click.up.button == MouseButton::Right) {
-                    let _ = weak.update(cx, |this, cx| this.open_content_url(url, window, cx));
-                }
-            })
-            .on_reveal(move |line, window, _| reveal_match(&scroll, line, window));
-        let mut body = div().relative().min_w_0().child(text);
-        let marked = state.read(cx);
-        if !marked.marks.is_empty() && marked.marks.len() <= 256 {
-            body = body.child(mark_overlay(
-                &view,
-                marked.marks.clone(),
-                self.background,
-                px(self.font),
-                quote,
-                Some(selected_mark_color()),
-            ));
-        }
-        (view, body)
+        let marks = state.read(cx).marks.clone();
+        (view, marks)
     }
 }
 
@@ -328,7 +410,7 @@ struct SearchBody {
     shown: String,
     runs: Vec<(Range<usize>, usize)>,
     plain: Vec<Range<usize>>,
-    code: Vec<Range<usize>>,
+    code: Vec<(Range<usize>, bool)>,
 }
 
 impl SearchBody {
@@ -345,8 +427,8 @@ impl SearchBody {
             body.push(source, 0);
             return body;
         };
-        let mut stack = vec![&tree];
-        while let Some(node) = stack.pop() {
+        let mut stack = vec![(&tree, false)];
+        while let Some((node, in_link)) = stack.pop() {
             if matches!(
                 node,
                 Node::Paragraph(_)
@@ -358,7 +440,8 @@ impl SearchBody {
                 body.shown.push('\n');
             }
             if let Some(children) = node.children() {
-                stack.extend(children.iter().rev());
+                let in_link = in_link || matches!(node, Node::Link(_) | Node::Image(_));
+                stack.extend(children.iter().rev().map(|child| (child, in_link)));
                 continue;
             }
             let value = match node {
@@ -372,11 +455,12 @@ impl SearchBody {
                 continue;
             };
             let offset = pos.start.offset;
-            if matches!(node, Node::Code(_)) {
-                body.code.push(offset..pos.end.offset);
+            if let Node::Code(code) = node {
+                body.code
+                    .push((offset..pos.end.offset, code.lang.as_deref() == Some("math")));
             }
             if let Some(at) = raw.rfind(value.as_str()) {
-                if matches!(node, Node::Text(_)) && raw == value {
+                if !in_link && matches!(node, Node::Text(_)) && raw == value {
                     body.plain.push(offset..offset + value.len());
                 }
                 body.push(value, offset + at);
@@ -423,62 +507,178 @@ impl SearchBody {
     }
 }
 
+fn math_spans(source: &str, math_enabled: bool) -> Vec<Range<usize>> {
+    use markdown::mdast::Node;
+    if !math_enabled
+        || !(source.contains('$') || source.contains(r"\(") || source.contains(r"\["))
+    {
+        return Vec::new();
+    }
+    let Ok(Ok(tree)) = std::panic::catch_unwind(|| {
+        let mut opts = markdown::ParseOptions::gfm();
+        opts.constructs.math_text = true;
+        opts.constructs.math_flow = true;
+        markdown::to_mdast(source, &opts)
+    }) else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        if let Some(children) = node.children() {
+            nodes.extend(children);
+            continue;
+        }
+        let Some(pos) = node.position() else { continue };
+        let start = pos.start.offset;
+        let end = pos.end.offset;
+        let Some(raw) = source.get(start..end) else {
+            continue;
+        };
+        match node {
+            Node::Math(_) => spans.push(start..end),
+            Node::InlineMath(_) => {
+                if raw.starts_with("$$") {
+                    spans.push(start..end);
+                } else if let Some(inner) = raw.strip_prefix('$').and_then(|s| s.strip_suffix('$'))
+                    && inner.trim() == inner
+                    && !inner.contains(['\n', '\r', '`'])
+                    && !inner.contains("://")
+                    && !inner.starts_with(',')
+                {
+                    spans.push(start..end);
+                }
+            }
+            Node::Text(_) if raw.contains(r"\(") || raw.contains(r"\[") => {
+                let mut open = None;
+                let mut chars = raw.char_indices().peekable();
+                while let Some((index, ch)) = chars.next() {
+                    if ch != '\\' {
+                        continue;
+                    }
+                    let Some((_, delimiter)) = chars.next() else {
+                        break;
+                    };
+                    match delimiter {
+                        '(' | '[' if open.is_none() => {
+                            open = Some((index, if delimiter == '(' { ')' } else { ']' }));
+                        }
+                        ')' | ']' if open.is_some_and(|(_, close)| close == delimiter) => {
+                            let (at, _) = open.take().unwrap();
+                            let tex = &raw[at + 2..index];
+                            let citation = delimiter == ']'
+                                && tex.chars().all(|c| c.is_ascii_digit() || ", ".contains(c));
+                            if !tex.trim().is_empty() && !tex.contains('$') && !citation {
+                                spans.push(start + at..start + index + 2);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
 // GPUI range highlights keep the original foreground, which is often white.
 // Inline marks also supply a contrasting text color. Decorate a display copy
-// only, and only within plain Markdown leaves so links, code and punctuation
-// retain their original meaning. Source offsets for scrolling follow the copy.
+// only, and only within plain Markdown leaves so links, code, math and
+// punctuation retain their original meaning. Source offsets follow the copy.
 fn mark_text(
     source: &str,
-    marks: &mut [(Range<usize>, bool)],
+    marks: &mut [FindMark],
     body: Option<&SearchBody>,
+    math_enabled: bool,
     inserted: &mut Vec<usize>,
 ) -> String {
-    if marks.len() > 256
-        || source.len() > 65536
-        || source.contains(['<', '>', '&', '\\'])
-        || body.is_some_and(|body| body.source != source)
-    {
-        return source.to_owned();
-    }
     let plain = 0..source.len();
     let runs = body.map_or(std::slice::from_ref(&plain), |b| b.plain.as_slice());
+    if marks.len() > 256 || source.len() > 65536 || body.is_some_and(|body| body.source != source) {
+        for mark in marks {
+            let first = runs.partition_point(|r| r.end <= mark.range.start);
+            mark.plain = runs
+                .get(first)
+                .is_some_and(|r| r.start <= mark.range.start && r.end >= mark.range.end);
+        }
+        return source.to_owned();
+    }
+    let skip_math = math_spans(source, math_enabled);
     let mut rendered = String::with_capacity(source.len() + marks.len() * 32);
     let mut pos = 0;
-    for (span, active) in marks {
-        let original = span.clone();
+    for mark in marks {
+        let original = mark.range.clone();
         rendered.push_str(&source[pos..original.start]);
         pos = original.start;
-        span.start = rendered.len();
+        mark.range.start = rendered.len();
         let first = runs.partition_point(|r| r.end <= original.start);
+        mark.plain = runs
+            .get(first)
+            .is_some_and(|r| r.start <= original.start && r.end >= original.end)
+            && !skip_math
+                .iter()
+                .any(|m| m.start < original.end && m.end > original.start);
+        let mut wrapped = 0;
         for run in runs[first..].iter().take_while(|r| r.start < original.end) {
             let start = original.start.max(run.start);
             let end = original.end.min(run.end);
             let chunk = &source[start..end];
-            if chunk.is_empty() || chunk.contains(['\n', '\r']) {
+            if chunk.is_empty()
+                || chunk.contains(['\n', '\r', '<', '>', '&', '\\', '$'])
+                || source[run.start..start].contains('<')
+                || source[..start].ends_with('\\')
+                || skip_math.iter().any(|m| m.start < end && m.end > start)
+            {
+                continue;
+            }
+            let breaks_emphasis = (start == run.start
+                && source[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, '*' | '_' | '~'))
+                && source[..start]
+                    .trim_end_matches(['*', '_', '~'])
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace() && !c.is_ascii_punctuation()))
+                || (end == run.end
+                    && source[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| matches!(c, '*' | '_' | '~'))
+                    && source[end..]
+                        .trim_start_matches(['*', '_', '~'])
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_whitespace() && !c.is_ascii_punctuation()));
+            if breaks_emphasis {
                 continue;
             }
             rendered.push_str(&source[pos..start]);
             let tag = rendered.len();
-            rendered.push_str(if *active {
+            rendered.push_str(if mark.active {
                 "<mark color=\"#eea52b\">"
             } else {
                 "<mark color=\"#ffde8b\">"
             });
             inserted.extend(tag..rendered.len());
             if start == original.start {
-                span.start = rendered.len();
+                mark.range.start = rendered.len();
             }
             rendered.push_str(chunk);
             inserted.extend(rendered.len()..rendered.len() + "</mark>".len());
             rendered.push_str("</mark>");
+            wrapped += chunk.len();
             pos = end;
         }
         rendered.push_str(&source[pos..original.end]);
         pos = original.end;
-        span.end = rendered.len();
+        mark.range.end = rendered.len();
         if rendered.ends_with("</mark>") {
-            span.end -= "</mark>".len();
+            mark.range.end -= "</mark>".len();
         }
+        mark.html_marked = wrapped == original.len() && wrapped > 0;
     }
     rendered.push_str(&source[pos..]);
     rendered
@@ -760,7 +960,7 @@ impl Workspace {
     pub(super) fn highlighted_text(
         &self,
         m: &Message,
-        font: f32,
+        _font: f32,
         cx: &Context<Self>,
     ) -> Option<FindMessage> {
         if !self.finding_thread() || linked_prompt(m).is_some() {
@@ -775,13 +975,18 @@ impl Workspace {
             .filter(|(_, (id, _))| *id == m.id)
             .filter_map(|(i, (_, span))| {
                 text.get(span.clone())?;
-                Some((span.clone(), i == self.find.index))
+                Some(FindMark {
+                    range: span.clone(),
+                    active: i == self.find.index,
+                    plain: false,
+                    html_marked: false,
+                })
             })
             .collect::<Vec<_>>();
         let active_source = marks
             .iter()
-            .find(|(_, active)| *active)
-            .map(|(span, _)| span.start);
+            .find(|mark| mark.active)
+            .map(|mark| mark.range.start);
         if marks.is_empty() {
             return None;
         }
@@ -790,22 +995,27 @@ impl Workspace {
             .bodies
             .get(&m.id)
             .filter(|body| body.source == text);
+        let math_enabled = self
+            .math(matches!(m.role, api::Role::Assistant | api::Role::Plan))
+            .enabled();
         // Find decorates a display copy of the prose. A fenced example is a
         // separate selectable text view with its own syntax, controls and
         // scrolling, so give it just the matches in its original source.
         let mut inserted = Vec::new();
-        let source = mark_text(&text, &mut marks, body, &mut inserted);
+        let source = mark_text(&text, &mut marks, body, math_enabled, &mut inserted);
         let mut code = Vec::new();
         if let Some(body) = body.filter(|body| !body.code.is_empty()) {
-            marks.retain(|(range, active)| {
-                let at = range.start - inserted.partition_point(|&i| i < range.start);
-                let index = body.code.partition_point(|block| block.end <= at);
+            marks.retain(|mark| {
+                let at = mark.range.start - inserted.partition_point(|&i| i < mark.range.start);
+                let index = body.code.partition_point(|(block, _)| block.end <= at);
                 if body
                     .code
                     .get(index)
-                    .is_some_and(|block| block.contains(&at))
+                    .is_some_and(|(block, is_math)| {
+                        block.contains(&at) && !(*is_math && math_enabled)
+                    })
                 {
-                    code.push((range.clone(), *active));
+                    code.push((mark.range.clone(), mark.active));
                     false
                 } else {
                     true
@@ -821,8 +1031,6 @@ impl Workspace {
             inserted,
             timeline: self.timeline.clone(),
             owner: cx.weak_entity(),
-            font,
-            foreground: self.fg(),
             background: if matches!(m.role, api::Role::User) {
                 self.prompt_color()
             } else {
@@ -832,12 +1040,21 @@ impl Workspace {
         })
     }
     pub(super) fn find_bar(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
-        let right = 12.
-            + if self.panel.is_some() && !self.panel_sheet(window) {
-                self.panel_width(window)
-            } else {
-                0.
-            };
+        if self.panel.is_some() && (self.panel_sheet(window) || self.panel_maximized()) {
+            return div().id("find-in-thread-hidden");
+        }
+        let docked_panel = if self.panel.is_some() {
+            self.panel_width(window)
+        } else {
+            0.
+        };
+        let inline_details = self.details_open()
+            && !self.floating_details(window)
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && self.settings.is_none();
+        let right = 12. + docked_panel + if inline_details { 280. + 12. } else { 0. };
+        let width = px(280.).min((window.viewport_size().width - px(24.)).max(px(180.)));
         let count = self.find.hits.len();
         let mut strip = row()
             .id("find-in-thread")
@@ -845,7 +1062,7 @@ impl Workspace {
             .top(px(64.))
             .right(px(right))
             .h(px(36.))
-            .w(px(280.))
+            .w(width)
             .px(px(4.))
             .rounded_full()
             .occlude()

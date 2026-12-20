@@ -28,9 +28,30 @@ pub(super) fn store_instance_idle(prefs: &mut BTreeMap<String, String>, id: &str
 }
 
 impl Workspace {
+    fn default_provider_interval(&self) -> u64 {
+        match self.preference("background-activity", "Balanced") {
+            "Battery saver" => 900,
+            "Performance" => 60,
+            _ => 300,
+        }
+    }
+
     fn save_interval(&mut self, value: u64) {
         let value = value.min(86400);
-        if self.power_seconds(0) != value {
+        let default = self.default_provider_interval();
+        if value == default {
+            if self.state.options.preferences.remove(INTERVAL).is_some() {
+                self.save_settings();
+            }
+        } else if self.power_seconds(0) != value
+            || self
+                .state
+                .options
+                .preferences
+                .get(INTERVAL)
+                .map(String::as_str)
+                != Some(value.to_string().as_str())
+        {
             self.state
                 .options
                 .preferences
@@ -113,6 +134,10 @@ impl Workspace {
             input
         };
         let focused = field.read(cx).focus_handle(cx).is_focused(win);
+        let expected = seconds.to_string();
+        if !focused && field.read(cx).value().as_ref() != expected {
+            field.update(cx, |s, cx| s.set_value(expected, win, cx));
+        }
         let step = |more: bool| {
             self.settings_click(format!("health-step-{more}"), cx, move |this, w, cx| {
                 this.step_interval(more, w, cx)
@@ -159,13 +184,34 @@ impl Workspace {
                     .text_color(self.dim())
                     .child("seconds"),
             );
-        let info=row().id("provider-health-info").gap(px(5.))
-            .child(icon("info").size(px(14.)).text_color(self.dim()))
-            .tooltip(|w,cx|Tooltip::new("This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.").build(w,cx))
-            .when(seconds!=300,|s|s.child(self.settings_click("reset-provider-health",cx,|this,_,_|{
-                this.preferences.inputs.remove(INTERVAL);
-                this.save_interval(300);
-            }).aria_label("Reset provider health check interval to default").size(px(18.)).child(icon("undo-2").size(px(12.)))));
+        let default_seconds = self.default_provider_interval();
+        let has_override =
+            seconds != default_seconds || self.state.options.preferences.contains_key(INTERVAL);
+        let policy_tip = chat::action_hint(
+            row()
+                .id("provider-health-tip")
+                .justify_center()
+                .size(px(16.))
+                .child(icon("info").size(px(14.)).text_color(self.dim())),
+            "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
+        );
+        let info = row()
+            .id("provider-health-info")
+            .gap(px(5.))
+            .child(policy_tip)
+            .when(has_override, |s| {
+                s.child(
+                    self.settings_click("reset-provider-health", cx, |this, _, _| {
+                        this.preferences.inputs.remove(INTERVAL);
+                        this.state.options.preferences.remove(INTERVAL);
+                        this.save_settings();
+                    })
+                    .aria_label("Reset provider health check interval to default")
+                    .tooltip(|w, cx| Tooltip::new("Reset").build(w, cx))
+                    .size(px(18.))
+                    .child(icon("undo-2").size(px(12.))),
+                )
+            });
         let health = self.settings_row_with_reset(
             "Health check interval",
             "Refresh provider status, versions, and models in the background. Set to 0 to disable.",
@@ -179,10 +225,11 @@ impl Workspace {
                 this.save_settings();
             })
             .aria_label("Reset compact idle threads to default")
+            .tooltip(|w, cx| Tooltip::new("Reset").build(w, cx))
             .size(px(18.))
             .child(icon("undo-2").size(px(12.)))
         });
-        let control = self.choice(IDLE, mode, IDLE_OPTIONS, 224., cx);
+        let control = self.choice(IDLE, mode, IDLE_OPTIONS, 264., cx);
         let compact=self.thread_row((IDLE, "Compact idle threads"),"When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.",control,reset,win, cx);
         self.section("Advanced", vec![health, compact])
     }
@@ -194,7 +241,7 @@ impl Workspace {
         let width = if stacked {
             self.preferences.row_width
         } else {
-            224.
+            264.
         };
         // Only the global row under Advanced is a Settings search result.
         self.setting_layout()

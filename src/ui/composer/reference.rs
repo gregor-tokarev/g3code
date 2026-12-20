@@ -2,12 +2,30 @@ use super::*;
 use kit::component::input::{InlineToken, InlineTokenContext, InputContent};
 use std::{ops::Range, path::Path};
 
+fn normalize_query(query: &str) -> &str {
+    let mut text = query.trim();
+    // Strip leading '@', '/', and relative directory prefixes ('./', '../')
+    // while keeping leading dots on dotfiles searchable.
+    loop {
+        text = text.trim_start_matches(['@', '/']);
+        if matches!(text, "." | "..") {
+            return "";
+        }
+        if let Some(s) = text.strip_prefix("./").or_else(|| text.strip_prefix("../")) {
+            text = s;
+        } else {
+            return text;
+        }
+    }
+}
+
 pub(super) fn matching_paths<'a>(
     paths: &'a [(PathBuf, bool)],
     query: &str,
 ) -> Vec<&'a (PathBuf, bool)> {
     use neo_frizbee::{Config, Matcher, Scoring};
-    let query = query.strip_prefix("./").unwrap_or(query);
+    let query = normalize_query(query).to_lowercase();
+    let query = query.as_str();
     if query.is_empty() {
         let mut files = paths.iter().collect::<Vec<_>>();
         files.sort_by_cached_key(|(path, folder)| {
@@ -20,11 +38,14 @@ pub(super) fn matching_paths<'a>(
         });
         return files;
     }
-    // Use the same typo tolerance as project search. A short directory
-    // prefix is useful for finding its files. Prefer an exact name when
-    // the user has typed a more specific query.
+    // Keep short queries strict so a 1-3 character prefix doesn't match unrelated files.
+    let char_count = query.chars().count();
     let cfg = Config {
-        max_typos: Some((query.len() / 4).clamp(2, 6) as u16),
+        max_typos: Some(if char_count <= 3 {
+            0
+        } else {
+            (char_count / 4).clamp(1, 4) as u16
+        }),
         scoring: Scoring {
             capitalization_bonus: 0,
             matching_case_bonus: 0,
@@ -37,20 +58,50 @@ pub(super) fn matching_paths<'a>(
         .map(|(path, _)| path.to_string_lossy().to_lowercase())
         .collect::<Vec<_>>();
     let mut found = Matcher::new(query, &cfg).match_list(&names);
-    let specific = query.chars().count() > 3;
+    let has_slash = query.contains('/');
+    let specific = char_count >= 2 && !has_slash;
     found.sort_by_cached_key(|m| {
         let i = m.index as usize;
-        let contiguous = names[i].contains(query);
-        let name = Path::new(&names[i])
+        let folder = paths[i].1;
+        let full = &names[i];
+        let contiguous = full.contains(query);
+        let name = Path::new(full)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let exact_name = specific && name.trim_start_matches('.') == query;
+        let trimmed = name.trim_start_matches('.');
+        let exact_path = full == query;
+        let exact_name = specific && (name == query || trimmed == query);
+        let exact_stem = specific
+            && !folder
+            && Path::new(trimmed).file_stem().and_then(|s| s.to_str()) == Some(query);
+        let name_prefix = !has_slash && (name.starts_with(query) || trimmed.starts_with(query));
+        let name_contains = !has_slash && name.contains(query);
+        let tier = if exact_path || exact_name {
+            0u8
+        } else if exact_stem {
+            1
+        } else if name_prefix && !folder {
+            2
+        } else if name_prefix && folder {
+            3
+        } else if name_contains && !folder {
+            4
+        } else if contiguous && !folder {
+            5
+        } else if contiguous && folder {
+            6
+        } else if !folder {
+            7
+        } else {
+            8
+        };
         (
-            !contiguous,
-            !exact_name,
-            contiguous && paths[i].1,
+            tier,
+            folder && (exact_path || exact_name),
             std::cmp::Reverse(m.score),
+            paths[i].0.components().count(),
+            full.len(),
         )
     });
     found

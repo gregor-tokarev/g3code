@@ -8,6 +8,7 @@ mod files;
 pub(super) use files::{Autosave, FileReview, drag_file_icon, file_icon, specific_file_icon};
 mod frame;
 mod restore;
+pub(super) use restore::{FileOpenMode, FileOpenReply};
 mod side;
 mod surfaces;
 mod syntax;
@@ -23,6 +24,7 @@ pub(super) fn path_label(text: &str) -> String {
 pub(super) struct PanelState {
     owner: Option<(Id, PathBuf)>,
     width: Option<f32>,
+    shared_width: Option<f32>,
     resizing: bool,
     maximized: bool,
     popup: Option<Popup>,
@@ -58,17 +60,24 @@ pub(super) struct PanelState {
     profile_trigger: Option<FocusHandle>,
     profile_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     panel_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    submenu_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(super) link_cursor: usize,
     pub(super) link_scroll: ScrollHandle,
     browser: browser::Browser,
     browser_id: Id,
+    browser_owners: HashMap<Id, Id>,
+    pending_browsers: HashMap<Id, browser::Bookmark>,
+    last_browser_url: HashMap<Id, String>,
     terminal_group: Option<Id>,
     terminal_members: HashMap<Id, Id>,
+    restored_terminals: HashMap<Id, Vec<Id>>,
+    spawning_terminals: HashSet<Id>,
     pub(super) terminal_close: Option<surfaces::TerminalClose>,
     background_browsers: HashMap<Id, browser::Browser>,
     devices: device::Devices,
     capture: Option<frame::Capture>,
     files: files::FileState,
+    reveal_decorations: HashMap<Id, kit::component::input::LineDecorationCollection>,
     markdown_preference: Option<bool>,
     render_table: bool,
     render_html: bool,
@@ -146,18 +155,34 @@ impl PanelState {
                 .ok()
                 .and_then(|value| value.parse::<f32>().ok())
                 .filter(|value| (160.0..=560.0).contains(value));
+            state.shared_width = std::fs::read_to_string(dir.join("shared-panel-width"))
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| (360.0..=2400.0).contains(value));
         }
         state
     }
 
     fn set_owner(&mut self, key: (Id, PathBuf)) {
         if self.owner.as_ref() != Some(&key) {
+            if self.tabs.contains(&Panel::BrowserTab(self.browser_id)) {
+                let old_id = self.browser_id;
+                let old = std::mem::take(&mut self.browser);
+                self.background_browsers.insert(old_id, old);
+                if let Some((owner_id, _)) = &self.owner {
+                    self.browser_owners.insert(old_id, *owner_id);
+                }
+            } else {
+                self.browser = Default::default();
+            }
+            self.browser_id = Id::new_v4();
             self.diff.commits = None;
             self.diff.commit_subject = None;
             self.diff.remembered_base = None;
             self.diff.resolved_base = None;
             let expanded = self.navigation.expanded(&key.1);
             self.owner = Some(key);
+            self.width = None;
             self.maximized = false;
             self.tabs.clear();
             self.tab_order.clear();
@@ -176,10 +201,11 @@ impl PanelState {
             self.last_tab_width = 0;
             self.tab_scroll = ScrollHandle::new();
             self.side = None;
-            self.browser = Default::default();
-            self.background_browsers.clear();
+            self.last_browser_url.clear();
             self.terminal_group = None;
             self.terminal_members.clear();
+            self.restored_terminals.clear();
+            self.spawning_terminals.clear();
             self.terminal_close = None;
             self.devices = Default::default();
             self.capture = None;
@@ -550,11 +576,57 @@ impl Workspace {
                 self.focus_composer(window, cx);
             }
         }
+        self.remember_panels();
         cx.notify();
     }
 
     pub(super) fn cancel_restored_diff(&mut self) {
         self.panel_state.navigation.loaded(Panel::Diff);
+    }
+
+    pub(super) fn has_git_checkout(&self) -> bool {
+        if self.status_loaded {
+            !self.status.branch.is_empty()
+        } else {
+            self.current()
+                .is_some_and(|t| t.project.is_some() || t.has_checkout_selection())
+        }
+    }
+
+    fn default_diff_action(&self) -> WorkspaceAction {
+        self.panel_state
+            .diff
+            .remembered_base
+            .clone()
+            .map_or(WorkspaceAction::Diff(None), |branch| {
+                WorkspaceAction::Compare(branch, false)
+            })
+    }
+
+    pub(in crate::ui) fn open_changes_diff(&mut self) {
+        self.panel_state.popup = None;
+        self.cancel_file_open();
+        if self.terminal_in_panel() {
+            self.leave_side_terminal();
+        }
+        if let Some(thread) = self.current() {
+            self.panel_state.set_owner((thread.id, thread.cwd.clone()));
+        }
+        self.panel_state.restore_surface_focus = false;
+        self.panel_state.request_focus = true;
+        self.panel_state.surface_cursor = None;
+        self.panel = Some(Panel::Diff);
+        self.cancel_restored_diff();
+        self.review_repository = None;
+        self.follow_turn = false;
+        self.shown_turn = None;
+        if self.has_git_checkout() {
+            let action = self.default_diff_action();
+            self.workspace(action);
+        } else {
+            self.open_turn_review();
+        }
+        self.remember_panels();
     }
 
     pub(super) fn open_panel(&mut self, panel: Panel) {
@@ -567,11 +639,15 @@ impl Workspace {
         if self.terminal_in_panel() {
             self.leave_side_terminal();
         }
+        if let Some(thread) = self.current() {
+            self.panel_state.set_owner((thread.id, thread.cwd.clone()));
+        }
         if self.panel == Some(panel) || panel == Panel::Launcher && self.panel.is_some() {
             self.panel = None;
             self.panel_state.maximized = false;
             self.panel_state.sheet_open = false;
             self.panel_state.tab_selection = None;
+            self.remember_panels();
             return;
         }
         let reopening = self.panel.is_none() && panel == Panel::Launcher;
@@ -593,19 +669,60 @@ impl Workspace {
         self.panel = Some(panel);
         if panel == Panel::Terminal {
             self.show_side_terminal();
+            if let Some(group) = self.panel_state.terminal_group
+                && let Some(member) = self.terminal_tab_member(group)
+            {
+                self.console = Some(member);
+            }
         }
-        if panel == Panel::Diff
-            && (self.panel_state.navigation.restoring_diff()
-                || self.panel_state.tabs.contains(&Panel::Diff) && self.diff_source.is_some())
-        {
+        if panel == Panel::Diff {
+            if self.panel_state.navigation.restoring_diff() {
+                self.remember_panels();
+                return;
+            }
+            if self.panel_state.tabs.contains(&Panel::Diff)
+                && let Some(source) = self.diff_source.clone()
+            {
+                if matches!(source, WorkspaceAction::TurnDiff(..))
+                    && self.follow_turn
+                    && self.has_git_checkout()
+                    && self
+                        .current()
+                        .is_none_or(|t| t.checkpoints.is_empty() && !t.running)
+                {
+                    self.cancel_restored_diff();
+                    self.review_repository = None;
+                    self.follow_turn = false;
+                    self.shown_turn = None;
+                    let action = self.default_diff_action();
+                    self.workspace(action);
+                } else if !matches!(source, WorkspaceAction::TurnDiff(..)) {
+                    self.workspace(source);
+                } else {
+                    self.shown_turn = None;
+                }
+                self.remember_panels();
+                return;
+            }
+            if self.has_git_checkout() {
+                self.cancel_restored_diff();
+                self.review_repository = None;
+                self.follow_turn = false;
+                self.shown_turn = None;
+                let action = self.default_diff_action();
+                self.workspace(action);
+            } else {
+                self.open_turn_review();
+            }
+            self.remember_panels();
             return;
         }
         match panel {
             Panel::Files => self.workspace(WorkspaceAction::Files(String::new())),
             Panel::Changes => self.workspace(WorkspaceAction::Status),
-            Panel::Diff => self.open_turn_review(),
             _ => {}
         }
+        self.remember_panels();
     }
     pub(super) fn save_file(&mut self, cx: &App) {
         if let Some(id) = self.selected {
@@ -616,7 +733,7 @@ impl Workspace {
         &mut self,
         id: Id,
         result: WorkspaceResult,
-        file_preview: bool,
+        file_mode: FileOpenMode,
         restoring: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -639,11 +756,15 @@ impl Workspace {
                 self.panel = Some(Panel::Search);
             }
             R::Status(status) => {
+                let changed = self.status != status;
                 self.status = status;
                 self.status_loaded = true;
                 self.discover_branch_pull();
                 if self.details_open() {
                     self.update_git_preview(true);
+                }
+                if changed && self.selected == Some(id) {
+                    self.refresh_clean_document(id, cx);
                 }
             }
             R::Paths { files, directories } => {
@@ -652,6 +773,27 @@ impl Workspace {
                     self.panel_state.set_owner((id, thread.cwd.clone()));
                 }
                 self.panel_state.files.directories = directories;
+                self.panel_state.files.ignored.clear();
+                self.panel_state.files.refresh();
+            }
+            R::ExplorerPaths {
+                files,
+                directories,
+                ignored,
+            } => {
+                if let Some(thread) = self.current() {
+                    self.panel_state.set_owner((id, thread.cwd.clone()));
+                }
+                let expected_root = self.panel_state.files.project_root.as_deref();
+                let matches_root = files.iter().chain(&directories).all(|path| {
+                    expected_root.map_or_else(|| !path.is_absolute(), |root| path.starts_with(root))
+                });
+                if !matches_root {
+                    return;
+                }
+                self.files = files;
+                self.panel_state.files.directories = directories;
+                self.panel_state.files.ignored = ignored.into_iter().collect();
                 self.panel_state.files.refresh();
             }
             // The composer consumes matching lookups by serial. A late
@@ -682,6 +824,61 @@ impl Workspace {
             }
             R::File(path, text, hash) => {
                 self.panel_state.navigation.loaded(Panel::Document);
+                let silent = matches!(file_mode, FileOpenMode::SilentRefresh);
+                let reload = matches!(file_mode, FileOpenMode::Reload { .. });
+                let file_preview = match file_mode {
+                    FileOpenMode::Open { temporary } | FileOpenMode::Reload { temporary, .. } => {
+                        temporary
+                    }
+                    FileOpenMode::SilentRefresh => {
+                        self.panel_state.files.preview_tab.as_ref() == Some(&path)
+                    }
+                };
+                let silent_panel = self.panel;
+                let silent_preview = self.panel_state.files.preview;
+                let silent_editor_focused = self.docs.get(&id).is_some_and(|doc| {
+                    doc.path == path && doc.editor.read(cx).focus_handle(cx).is_focused(window)
+                });
+                if silent {
+                    let Some(doc) = self.docs.get(&id) else {
+                        return;
+                    };
+                    if doc.path != path
+                        || doc.hash == hash
+                        || doc.dirty(cx)
+                        || doc.reviewing(cx)
+                        || doc.saving.is_some()
+                    {
+                        return;
+                    }
+                } else if let FileOpenMode::Reload {
+                    editor, revision, ..
+                } = file_mode
+                {
+                    if self.docs.get(&id).is_none_or(|doc| {
+                        doc.path != path
+                            || doc.saving.is_some()
+                            || doc.reviewing(cx)
+                            || doc.autosave.overwriting()
+                            || doc.editor.entity_id() != editor
+                            || doc.autosave.revision() != revision
+                    }) {
+                        return;
+                    }
+                } else if let Some(doc) = self.docs.get(&id)
+                    && doc.path == path
+                    && doc.hash == hash
+                    && !doc.dirty(cx)
+                    && !doc.reviewing(cx)
+                    && self.jump.as_ref() != Some(&path)
+                {
+                    if !file_preview {
+                        self.panel_state.files.keep_tab(&path);
+                    }
+                    self.panel = Some(Panel::Document);
+                    self.remember_panels();
+                    return;
+                }
                 let tab_activation = self.panel_state.files.tabs.contains(&path)
                     && self
                         .panel_state
@@ -694,19 +891,38 @@ impl Workspace {
                     self.panel.is_none() && self.docs.get(&id).is_some_and(|doc| doc.path == path);
                 let first_file = !self.docs.contains_key(&id);
                 // Opening a search result, mention or link can be the first
-                // interaction with the files panel in this workspace.
-                if self.files.is_empty() && self.selected == Some(id) {
+                // interaction with the files panel in this workspace, or reveal a
+                // newly created file not yet present in the cached file tree.
+                if self.selected == Some(id)
+                    && (self.files.is_empty()
+                        || (!path.is_absolute()
+                            && self.panel_state.files.project_root.is_none()
+                            && !self.files.contains(&path)))
+                {
                     self.workspace(WorkspaceAction::Files(String::new()));
                 }
-                if self.docs.get(&id).is_some_and(|d| d.reviewing(cx)) {
+                if !reload
+                    && let Some(doc) = self.docs.get(&id)
+                    && doc.path == path
+                    && self.jump.as_ref() == Some(&path)
+                    && (doc.dirty(cx) || doc.reviewing(cx) || doc.hash == hash)
+                {
+                    let line = self.jump_line;
+                    self.jump_in_open_document(id, &path, line, window, cx);
+                    return;
+                }
+                if !reload && self.docs.get(&id).is_some_and(|d| d.reviewing(cx)) {
+                    self.jump = None;
                     self.toast = Some("Finish your file comment before switching files.".into());
                     self.panel_state.files.preview = false;
                     self.panel = Some(Panel::Document);
                     return;
                 }
-                if let Some(doc) = self.docs.get(&id)
+                if !reload
+                    && let Some(doc) = self.docs.get(&id)
                     && doc.dirty(cx)
                 {
+                    self.jump = None;
                     self.toast = Some("Save the open file before switching files.".into());
                     self.panel = Some(Panel::Document);
                     return;
@@ -737,6 +953,7 @@ impl Workspace {
                 // render. Remember where the search dialog returned focus
                 // before the editor takes it, even if we resize into a sheet.
                 if !restoring
+                    && !silent
                     && self.panel.is_none()
                     && self.menu.is_none()
                     && let Some(origin) = window.focused(cx)
@@ -746,7 +963,7 @@ impl Workspace {
                     self.panel_state.return_focus = Some(origin);
                 }
                 self.finish_crumb(&path);
-                if !restoring && !self.panel_state.navigation.from_tab {
+                if !restoring && !silent && !self.panel_state.navigation.from_tab {
                     self.panel_state.remove_root_explorer();
                 }
                 self.panel_state.reveal_file(
@@ -756,16 +973,23 @@ impl Workspace {
                         || (restoring
                             && self.panel_state.files.preview_tab.as_ref() == Some(&path)),
                 );
+                if silent {
+                    self.panel_state.files.preview = silent_preview;
+                }
                 // Finishing a lazy read must not scroll the first focused
                 // control of a newly opened sheet out of view.
-                if !restoring || !self.panel_state.sheet_open {
+                if !silent && (!restoring || !self.panel_state.sheet_open) {
                     self.panel_state.last = None;
                 }
-                if restoring || self.panel_state.files.return_crumb.is_some() {
+                if silent {
+                    if silent_editor_focused && !self.panel_state.files.preview {
+                        editor.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                } else if restoring || self.panel_state.files.return_crumb.is_some() {
                     // The user may already be typing in the composer.
                     // A breadcrumb return restores the path control when it renders.
                 } else if self.panel_state.files.follow_link.take().as_ref() == Some(&path) {
-                    self.panel_state.files.show_search = !self.panel_state.files.preview;
+                    self.panel_state.files.show_search = false;
                     self.focus.focus(window, cx);
                 } else if (tab_activation || reopening)
                     && self
@@ -778,6 +1002,7 @@ impl Workspace {
                     && self.panel_sheet(window)
                     && !path.is_absolute()
                     && !self.panel_state.files.hidden
+                    && !self.panel_state.files.preview
                 {
                     // Opening a document directly in a sheet starts in
                     // Search files. Resizing an existing dock has its own
@@ -807,14 +1032,17 @@ impl Workspace {
                     // Menu selection returned to a surviving breadcrumb.
                     // Loading the document must not steal its next Tab press.
                     self.panel_state.files.show_search = false;
-                } else if self.panel_state.files.preview && !self.panel_state.files.hidden {
-                    self.panel_state.files.show_search = !self
+                } else if self.panel_state.files.preview
+                    && self
                         .panel_state
                         .files
                         .tree_focus
                         .as_ref()
-                        .is_some_and(|h| h.is_focused(window));
+                        .is_some_and(|h| h.is_focused(window))
+                {
+                    self.panel_state.files.show_search = false;
                 } else if self.panel_state.files.preview || self.panel == Some(Panel::Diff) {
+                    self.panel_state.files.show_search = false;
                     self.focus.focus(window, cx);
                 } else {
                     editor.update(cx, |s, cx| s.focus(window, cx));
@@ -827,13 +1055,16 @@ impl Workspace {
                 let syntax = editor.update(cx, |state, cx| {
                     state.create_decorations_collection(initial_marks, cx)
                 });
-                let mut reveal = if self.jump.take().as_ref() == Some(&path) {
+                if let Some(old) = self.panel_state.reveal_decorations.remove(&id) {
+                    old.dispose(cx);
+                }
+                if self.jump.take().as_ref() == Some(&path) {
                     let row = self
                         .jump_line
                         .saturating_sub(1)
                         .min(text.matches('\n').count());
                     self.panel_state.files.revealed_row = Some(row);
-                    Some(editor.update(cx, |s, cx| {
+                    let reveal = editor.update(cx, |s, cx| {
                         let offset = text.split_inclusive('\n').take(row).map(str::len).sum();
                         s.set_selected_range(offset..offset, cx);
                         s.focus(window, cx);
@@ -841,15 +1072,14 @@ impl Workspace {
                             std::rc::Rc::new(files::RevealedLine(row)),
                             cx,
                         )
-                    }))
-                } else {
-                    None
-                };
+                    });
+                    self.panel_state.reveal_decorations.insert(id, reveal);
+                }
                 cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change)
                         && let Some(doc) = this.docs.get(&id).filter(|d| d.editor == editor)
                     {
-                        if let Some(reveal) = reveal.take() {
+                        if let Some(reveal) = this.panel_state.reveal_decorations.remove(&id) {
                             reveal.dispose(cx);
                         }
                         doc.refresh_syntax(cx);
@@ -892,7 +1122,14 @@ impl Workspace {
                 {
                     files.previous = None;
                 }
-                self.panel = Some(Panel::Document);
+                if !silent {
+                    self.panel = Some(Panel::Document);
+                    if self.selected == Some(id) {
+                        self.remember_panels();
+                    }
+                } else {
+                    self.panel = silent_panel;
+                }
             }
             R::Saved(..) => {}
             R::BranchDiff { head, base, text } => {
@@ -935,6 +1172,53 @@ impl Workspace {
             R::Scripts(scripts) => self.load_project_actions(scripts),
         }
     }
+    pub(super) fn jump_in_open_document(
+        &mut self,
+        id: Id,
+        path: &std::path::Path,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self
+            .docs
+            .get(&id)
+            .filter(|doc| doc.path == path)
+            .map(|doc| doc.editor.clone())
+        else {
+            return false;
+        };
+        self.jump = None;
+        if let Some(old) = self.panel_state.reveal_decorations.remove(&id) {
+            old.dispose(cx);
+        }
+        self.finish_crumb(path);
+        self.panel_state.remove_root_explorer();
+        self.panel_state.reveal_file(path, true, false);
+        self.panel_state.files.show_search = false;
+        self.panel = Some(Panel::Document);
+        let current_text = editor.read(cx).value();
+        let row = line
+            .saturating_sub(1)
+            .min(current_text.matches('\n').count());
+        self.panel_state.files.revealed_row = Some(row);
+        let offset: usize = current_text
+            .split_inclusive('\n')
+            .take(row)
+            .map(str::len)
+            .sum();
+        let reveal = editor.update(cx, |s, cx| {
+            s.set_selected_range(offset..offset, cx);
+            s.focus(window, cx);
+            s.create_line_decorations_collection(std::rc::Rc::new(files::RevealedLine(row)), cx)
+        });
+        self.panel_state.reveal_decorations.insert(id, reveal);
+        if self.selected == Some(id) {
+            self.remember_panels();
+        }
+        true
+    }
+
     fn display_patch(&mut self, diff: String, base: Option<String>, cx: &mut Context<Self>) {
         self.panel_state.navigation.loaded(Panel::Diff);
         self.panel_state.diff.resolved_base = base;
@@ -944,6 +1228,7 @@ impl Workspace {
         self.prepare_diff(&diff, cx);
         self.diff = diff;
         self.panel = Some(Panel::Diff);
+        self.remember_panels();
     }
 
     fn legacy_panel(&self, panel: Panel, cx: &Context<Self>) -> Div {

@@ -41,6 +41,7 @@ pub(super) struct Editor {
     base: String,
     branch_search: Entity<InputState>,
     available: Vec<String>,
+    current_branch: Option<String>,
     branch_request: Option<u64>,
     checkout: Entity<InputState>,
     from_remote: bool,
@@ -222,6 +223,42 @@ impl Workspace {
     }
 
     fn edit_task(&mut self, old: Option<(Id, Id)>, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit_task_with(old, None, w, cx);
+    }
+
+    fn edit_task_template(
+        &mut self,
+        title: &'static str,
+        prompt_text: &'static str,
+        timing: Timing,
+        time_hhmm: &'static str,
+        days: [bool; 7],
+        interval_minutes: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_task_with(
+            None,
+            Some((title, prompt_text, timing, time_hhmm, days, interval_minutes)),
+            w,
+            cx,
+        );
+    }
+
+    fn edit_task_with(
+        &mut self,
+        old: Option<(Id, Id)>,
+        template: Option<(
+            &'static str,
+            &'static str,
+            Timing,
+            &'static str,
+            [bool; 7],
+            &'static str,
+        )>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing = old.and_then(|(owner, key)| {
             let t = self.state.threads.iter().find(|t| t.id == owner)?;
             let task = t.tasks.iter().find(|x| x.id == key)?;
@@ -242,12 +279,18 @@ impl Workspace {
         let selection = self.scheduled_model(project);
         let mut selection = task.map_or(selection, |task| task.prompt.selection.clone());
         selection.resolve_model(&self.state.providers);
-        let mut time = "09:00".to_owned();
-        let mut minutes = "15".to_owned();
+        let mut time = template
+            .map(|t| t.3.to_owned())
+            .unwrap_or_else(|| "09:00".to_owned());
+        let mut minutes = template
+            .map(|t| t.5.to_owned())
+            .unwrap_or_else(|| "15".to_owned());
         // Only a new task starts on weekdays. An existing schedule with
         // no weekday filter carries all seven days into fixed-time mode.
         let mut days = if task.is_some() {
             [true; 7]
+        } else if let Some(t) = template {
+            t.4
         } else {
             [false, true, true, true, true, true, false]
         };
@@ -275,9 +318,9 @@ impl Workspace {
                     std::array::from_fn(|i| weekdays.is_empty() || weekdays.contains(&(i as u32)));
                 Timing::Fixed
             }
-            None => Timing::Fixed,
+            None => template.map_or(Timing::Fixed, |t| t.2),
         };
-        let twenty_four = self.preference("time-format", "System default") == "24-hour";
+        let twenty_four = self.uses_24_hour_clock();
         if !twenty_four && let Ok(v) = NaiveTime::parse_from_str(&time, "%H:%M") {
             time = v.format("%I:%M %p").to_string();
         }
@@ -307,7 +350,9 @@ impl Workspace {
         };
         let name = input(
             "e.g. Check for Sentry issues",
-            task.map(ScheduledTask::label).unwrap_or_default(),
+            task.map(ScheduledTask::label)
+                .or_else(|| template.map(|t| t.0.to_owned()))
+                .unwrap_or_default(),
         );
         let branch_search = input("Search refs...", String::new());
         let checkout = input("/path/to/checkout", checkout);
@@ -328,10 +373,11 @@ impl Workspace {
         let minutes = input("15", minutes);
         let search = input("Search all threads...", String::new());
         for field in [&time, &date, &minutes, &name, &checkout] {
-            cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+            let is_minutes = field == &minutes;
+            cx.subscribe(field, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change)
                     && let Some(f) = &mut this.preferences.schedule
-                    && f.error.take().is_some()
+                    && (f.error.take().is_some() || is_minutes)
                 {
                     cx.notify();
                 }
@@ -357,9 +403,19 @@ impl Workspace {
                 .placeholder("What should the agent do each time this runs?")
                 .default_value(
                     task.map(|t| api::readable_reviews(&t.prompt.text))
+                        .or_else(|| template.map(|t| t.1.to_owned()))
                         .unwrap_or_default(),
                 )
         });
+        cx.subscribe(&prompt, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(f) = &mut this.preferences.schedule
+                && f.error.take().is_some()
+            {
+                cx.notify();
+            }
+        })
+        .detach();
         let owner = old.map_or_else(Id::new_v4, |v| v.0);
         self.preferences.schedule = Some(Editor {
             owner,
@@ -373,6 +429,7 @@ impl Workspace {
             base,
             branch_search,
             available: Vec::new(),
+            current_branch: None,
             branch_request: None,
             from_remote,
             checkout,
@@ -412,9 +469,10 @@ impl Workspace {
         } else {
             form.focus.select(Field::Machine).focus(w, cx);
         }
+        self.load_scheduled_branches(cx);
     }
 
-    fn load_scheduled_branches(&mut self) {
+    fn load_scheduled_branches(&mut self, cx: &mut Context<Self>) {
         let Some(f) = &mut self.preferences.schedule else {
             return;
         };
@@ -431,7 +489,52 @@ impl Workspace {
                 .client
                 .send(Request::Workspace(t.id, WorkspaceAction::Branches))
                 .ok();
+            return;
         }
+        if self.client.remote {
+            return;
+        }
+        let Some(path) = self
+            .state
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { list_local_branches(&path) })
+                .await;
+            if let Some((branches, current)) = result {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(f) = this
+                        .preferences
+                        .schedule
+                        .as_mut()
+                        .filter(|f| f.project == Some(project))
+                    {
+                        if f.existing.is_none()
+                            && f.base == "main"
+                            && !branches.is_empty()
+                            && !branches.contains(&f.base)
+                        {
+                            if let Some(branch) = current.as_ref().filter(|b| !b.is_empty()) {
+                                f.base = branch.clone();
+                            } else {
+                                f.base = branches[0].clone();
+                            }
+                        }
+                        f.available = branches;
+                        f.current_branch = current;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn save_schedule(&mut self, cx: &Context<Self>) {
@@ -513,4 +616,69 @@ impl Workspace {
                 .focus(w, cx);
         }
     }
+}
+
+fn list_local_branches(path: &std::path::Path) -> Option<(Vec<String>, Option<String>)> {
+    if !path.is_dir() {
+        return None;
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .env_remove("G3_TOKEN")
+            .env_remove("G3_READ_TOKEN")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let refs = git(&[
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname)%00%(symref)",
+        "refs/heads/",
+        "refs/remotes/",
+    ])?;
+    let remotes = git(&["remote"]).unwrap_or_default();
+    let current = git(&["branch", "--show-current"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut locals = Vec::new();
+    let mut local_set = HashSet::new();
+    let mut remote_entries = Vec::new();
+    for line in refs.lines() {
+        let Some((name, symref)) = line.split_once('\0') else {
+            continue;
+        };
+        if !symref.is_empty() {
+            continue;
+        }
+        if let Some(branch) = name.strip_prefix("refs/heads/") {
+            local_set.insert(branch.to_owned());
+            locals.push(branch.to_owned());
+        } else if let Some(branch) = name.strip_prefix("refs/remotes/") {
+            remote_entries.push(branch.to_owned());
+        }
+    }
+    for name in remote_entries {
+        let Some((remote, short)) = remotes
+            .lines()
+            .filter_map(|remote| Some((remote, name.strip_prefix(remote)?.strip_prefix('/')?)))
+            .max_by_key(|(remote, _)| remote.len())
+        else {
+            continue;
+        };
+        if short == "HEAD"
+            || local_set.contains(&name)
+            || (remote == "origin" && local_set.contains(short))
+        {
+            continue;
+        }
+        locals.push(name);
+    }
+    Some((locals, current))
 }

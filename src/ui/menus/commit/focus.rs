@@ -207,7 +207,7 @@ impl Workspace {
             Stop::Cancel | Stop::Close => self.act(Act::Dismiss, w, cx),
             Stop::Retry => self.retry_change(),
             Stop::Edit if form.ready() => form.editing = !form.editing,
-            Stop::File(path) => self.activate(Act::Work(WorkspaceAction::Read(path)), w, cx),
+            Stop::File(path) => self.open_commit_file(path, cx),
             Stop::All | Stop::Include(_) if form.ready() && form.editing => {
                 if let Stop::Include(path) = stop {
                     if !form.excluded.remove(&path) {

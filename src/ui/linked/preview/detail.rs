@@ -67,12 +67,11 @@ impl Workspace {
             )
     }
 
-    pub(super) fn pr_button(
+    fn pr_button_base(
         &self,
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
     ) -> Stateful<Div> {
-        let over = self.over();
         let label = label.into();
         row()
             .id(id)
@@ -86,8 +85,16 @@ impl Workspace {
             .text_color(self.dim())
             .text_size(px(12.))
             .line_height(px(16.))
-            .hover(move |r| r.bg(over))
             .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+    }
+
+    pub(super) fn pr_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        let over = self.over();
+        self.pr_button_base(id, label).hover(move |r| r.bg(over))
     }
 
     pub(in crate::ui) fn pull_detail_view(
@@ -198,19 +205,30 @@ impl Workspace {
             }
         }
         if data["state"] == "OPEN" && self.can_change_pull(p) {
+            let project = if inbox {
+                self.inbox.as_ref().and_then(|i| {
+                    i.rows
+                        .iter()
+                        .find(|(_, v)| v["url"] == p.url)
+                        .map(|(id, _)| *id)
+                })
+            } else {
+                self.current().and_then(|t| t.project)
+            };
             let action = if data["isDraft"] == true {
                 PullAction::Ready
             } else {
-                PullAction::Merge
+                self.default_merge_action(project)
             };
-            let label = if matches!(action, PullAction::Ready) {
-                "Ready for review"
-            } else {
-                "Merge"
+            let label = match &action {
+                PullAction::Ready => "Ready for review",
+                PullAction::Squash => "Squash and merge",
+                PullAction::Rebase => "Rebase and merge",
+                _ => "Merge",
             };
-            let blocked = label == "Merge" && data["mergeable"] == "CONFLICTING";
+            let blocked = !matches!(action, PullAction::Ready) && data["mergeable"] == "CONFLICTING";
             top = top.child(
-                self.pr_button(
+                self.pr_button_base(
                     "pr-merge",
                     if blocked {
                         "Resolve conflicts on GitHub"
@@ -219,7 +237,7 @@ impl Workspace {
                     },
                 )
                 .bg(rgb(0x1c4fe3))
-                .hover(|s| s.bg(rgb(0x1742c2)))
+                .when(!blocked, |s| s.hover(|s| s.bg(rgb(0x1742c2))))
                 .text_color(rgb(0xffffff))
                 .px(px(8.))
                 .font_weight(weight())

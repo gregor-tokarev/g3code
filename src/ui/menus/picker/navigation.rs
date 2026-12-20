@@ -2,19 +2,23 @@ use super::*;
 use PickerFocus::*;
 
 impl Workspace {
+    fn has_side_picker_trigger(&self, id: Id) -> bool {
+        self.side_selection(id).is_some_and(|selection| {
+            self.state
+                .threads
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| self.has_composer_model(t, selection))
+        })
+    }
+
     // The keyboard pickers are positioned against the model trigger. Signed-out
     // drafts without a model show the provider setup button in its place.
     pub(in crate::ui) fn has_picker_trigger(&self, window: &Window, cx: &App) -> bool {
         if let Some(Panel::Side(id)) = self.panel
             && self.side_input_focused(window, cx)
         {
-            return self.side_selection(id).is_some_and(|selection| {
-                self.state
-                    .threads
-                    .iter()
-                    .find(|t| t.id == id)
-                    .is_some_and(|t| self.has_composer_model(t, selection))
-            });
+            return self.has_side_picker_trigger(id);
         }
         self.current().is_some_and(|t| {
             self.queue.editing(t.id).is_some()
@@ -31,19 +35,22 @@ impl Workspace {
         let Some(thread) = self.current() else {
             return;
         };
-        let (side, show_chip) = if let Some(Panel::Side(id)) = self.panel
+        let (side, show_standalone) = if let Some(Panel::Side(id)) = self.panel
             && self.side_input_focused(window, cx)
             && let Some(selection) = self.side_selection(id)
         {
             (Some(id), self.show_permission_chip(thread, selection))
         } else {
-            let fresh = self.messages.is_empty() && !thread.running;
+            let setup = self.setting_up.contains_key(&thread.id)
+                && self.submissions.values().any(|s| s.0 == thread.id);
+            let fresh = !thread.side_chat && self.messages.is_empty() && !thread.running && !setup;
+            let has_strip = fresh || self.pref_on("composer-context", false);
             (
                 None,
-                !fresh && self.show_permission_chip(thread, &self.selection),
+                has_strip || self.show_permission_chip(thread, self.composer_selection()),
             )
         };
-        if show_chip {
+        if show_standalone {
             self.composer_menu(Menu::Permissions, side, window, cx);
         } else {
             self.composer_menu(Menu::Models, side, window, cx);
@@ -437,8 +444,8 @@ impl Workspace {
         if self.thread_model_picker() && !self.model_items("").is_empty() {
             self.model_picker.revisited_catalog = true;
         }
+        self.model_picker.hovered_row = None;
         self.focus_selected_model(cx);
-        self.model_picker.pointer_left_row = true;
         self.focus_picker(Models, window, cx);
     }
 
@@ -790,10 +797,6 @@ impl Workspace {
         }
         let command = self.bound_command(&shortcuts::chord(k), window, cx);
         let entering_modes = !nested && !self.model_picker.keyboard;
-        if entering_modes && matches!(focus, Mode(_)) && matches!(key, "left" | "right") {
-            // A pointer-opened menu has no focused radio item yet.
-            return true;
-        }
         if focus == Models && self.model_picker.pointer_left_row {
             // Once the highlight is gone, neither Right nor Enter should
             // commit a model the pointer crossed. Returning from reasoning
@@ -805,6 +808,12 @@ impl Workspace {
         }
         self.model_picker.keyboard = true;
         self.model_picker.pointer_left_row = false;
+        let can_open_models = || {
+            self.model_picker.side.map_or_else(
+                || self.has_picker_trigger(window, cx),
+                |id| self.has_side_picker_trigger(id),
+            )
+        };
         let next = if key == "escape"
             || (focus == SettingButton && plain && matches!(key, "space" | "enter"))
         {
@@ -828,6 +837,38 @@ impl Workspace {
                 }
                 return true;
             }
+        } else if command == Some("composer.model") {
+            if nested || !can_open_models() {
+                self.act(Act::Dismiss, window, cx);
+            } else {
+                self.composer_menu(Menu::Models, self.model_picker.side, window, cx);
+            }
+            return true;
+        } else if self.model_picker.setting.is_none() && command == Some("composer.effort") {
+            if !nested {
+                if can_open_models() {
+                    self.composer_menu(Menu::Effort, self.model_picker.side, window, cx);
+                } else {
+                    self.act(Act::Dismiss, window, cx);
+                }
+                return true;
+            }
+            let target = self.effort_focus();
+            if matches!(
+                focus,
+                Effort(_) | Access | AccessChoice | OptionRow(_) | OptionChoice(_, _)
+            ) || target == focus
+            {
+                self.act(Act::Dismiss, window, cx);
+                return true;
+            }
+            target
+        } else if self.model_picker.setting.is_none() && command == Some("composer.permissions") {
+            if matches!(focus, Mode(_)) {
+                self.act(Act::Dismiss, window, cx);
+                return true;
+            }
+            Mode(self.permission_index())
         } else if let Mode(i) = focus {
             // Only the keyboard cursor can confirm a permission. Hover is a preview.
             match key {
@@ -857,13 +898,6 @@ impl Workspace {
                 }
                 _ => return !(primary && key == "q"),
             }
-        } else if command == Some("composer.model") {
-            self.act(Act::Dismiss, window, cx);
-            return true;
-        } else if self.model_picker.setting.is_none() && command == Some("composer.effort") {
-            self.effort_focus()
-        } else if self.model_picker.setting.is_none() && command == Some("composer.permissions") {
-            Mode(self.permission_index())
         } else if command == Some("modelPicker.previousProvider")
             || command == Some("modelPicker.nextProvider")
         {

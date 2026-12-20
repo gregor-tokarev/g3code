@@ -57,13 +57,67 @@ pub(super) fn draw_scroll_edges(scroll: &ScrollHandle, fade: Rgba, window: &mut 
 }
 
 impl Workspace {
-    fn terminal_tab_member(&self, group: Id) -> Option<Id> {
+    pub(super) fn terminal_tab_member(&self, group: Id) -> Option<Id> {
         let last = self.panel_state.terminal_members.get(&group);
         self.consoles
             .iter()
             .filter(|t| t.in_panel && Some(t.thread) == self.selected && t.group == group)
             .max_by_key(|t| Some(&t.id) == last)
             .map(|t| t.id)
+    }
+
+    pub(super) fn reconcile_restored_terminals(&mut self, thread: Id) {
+        if self.panel_state.restored_terminals.is_empty() {
+            return;
+        }
+        let mut matched_groups = Vec::new();
+        for (&group, shells) in &self.panel_state.restored_terminals {
+            let mut found = false;
+            for console in self.consoles.iter_mut() {
+                if console.thread == thread && shells.contains(&console.id) {
+                    console.in_panel = true;
+                    console.group = group;
+                    found = true;
+                }
+            }
+            if found {
+                matched_groups.push(group);
+            }
+        }
+        for group in matched_groups {
+            self.panel_state.restored_terminals.remove(&group);
+            self.panel_state.spawning_terminals.remove(&group);
+        }
+        if self.panel == Some(Panel::Terminal)
+            && self.console.is_none()
+            && let Some(group) = self.panel_state.terminal_group
+            && let Some(member) = self.terminal_tab_member(group)
+        {
+            self.console = Some(member);
+        }
+    }
+
+    fn open_terminal_in_group(
+        &mut self,
+        group: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_in_panel() {
+            self.show_side_terminal();
+        }
+        self.panel = Some(Panel::Terminal);
+        self.panel_state.terminal_group = Some(group);
+        self.panel_state.restored_terminals.remove(&group);
+        self.panel_state.spawning_terminals.remove(&group);
+        self.toggle_terminal(true, window, cx);
+        if let Some(id) = self.console {
+            if let Some(term) = self.consoles.iter_mut().find(|t| t.id == id) {
+                term.group = group;
+                term.in_panel = true;
+            }
+            self.panel_state.terminal_members.insert(group, id);
+        }
     }
 
     pub(super) fn close_terminal_tabs(
@@ -351,19 +405,24 @@ impl Workspace {
             self.open_panel(Panel::Launcher);
         }
         self.panel_state.maximized = maximize;
-        if maximize {
+        if maximize && !self.terminal_in_panel() {
             self.request_panel_focus();
         }
         self.remember_panels();
     }
 
     pub(in crate::ui) fn toggle_surface_launcher(&mut self) {
+        self.hint = None;
+        let closing = matches!(
+            self.panel_state.popup,
+            Some(Popup::Launcher | Popup::LauncherProfiles)
+        );
         self.panel_state.surface_menu_cursor = None;
         self.panel_state
             .surface_menu_scroll
             .set_offset(Point::default());
         self.panel_state.profile_cursor = None;
-        self.panel_state.toggle(Popup::Launcher);
+        self.panel_state.popup = (!closing).then_some(Popup::Launcher);
     }
 
     pub(in crate::ui) fn surface_menu_open(&self) -> bool {
@@ -426,10 +485,33 @@ impl Workspace {
         } else if self.panel_maximized() {
             viewport - self.sidebar_space(window)
         } else {
-            self.panel_state
-                .width
-                .unwrap_or(540.)
-                .clamp(360., self.max_width(window))
+            let saved = if self.pref_on("shared-panel-width", false) {
+                self.panel_state.shared_width
+            } else {
+                self.panel_state.width
+            };
+            saved.unwrap_or(540.).clamp(360., self.max_width(window))
+        }
+    }
+    pub(in crate::ui) fn save_shared_panel_width(&mut self) {
+        let Some(dir) = self.client.recovery_dir.parent() else {
+            return;
+        };
+        let path = dir.join("shared-panel-width");
+        if let Some(width) = self.panel_state.shared_width {
+            if let Err(error) = std::fs::write(&path, width.to_string()) {
+                self.toast = Some(format!("Could not save the panel width. {error}"));
+            }
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    pub(in crate::ui) fn seed_shared_panel_width(&mut self) {
+        if self.panel_state.shared_width.is_none()
+            && let Some(width) = self.panel_state.width
+        {
+            self.panel_state.shared_width = Some(width);
+            self.save_shared_panel_width();
         }
     }
     pub(in crate::ui) fn drag_panels(
@@ -447,11 +529,13 @@ impl Workspace {
         }
         self.drag_preview(e.position, cx);
         if self.panel_state.resizing {
-            self.panel_state.width = Some(
-                unscale_px(window.viewport_size().width - e.position.x)
-                    .round()
-                    .clamp(360., self.max_width(window)),
-            );
+            let resized = unscale_px(window.viewport_size().width - e.position.x)
+                .round()
+                .clamp(360., self.max_width(window));
+            if self.pref_on("shared-panel-width", false) {
+                self.panel_state.shared_width = Some(resized);
+            }
+            self.panel_state.width = Some(resized);
             cx.notify();
         } else if self.panel_state.files.resizing {
             let limit = files::FileState::width_limit(self.panel_width(window));
@@ -479,14 +563,29 @@ impl Workspace {
     pub(in crate::ui) fn end_panel_drag(&mut self) {
         self.panel_state.tab_drag = None;
         self.end_preview_drag();
+        let resized_panel = self.panel_state.resizing;
         self.panel_state.resizing = false;
+        if resized_panel {
+            if self.pref_on("shared-panel-width", false) {
+                self.save_shared_panel_width();
+            }
+            self.remember_panels();
+        }
         if self.panel_state.files.resizing {
             self.save_file_tree_width();
         }
         self.panel_state.files.resizing = false;
+        let resized_terminal = self.terminal_state.resizing;
         self.terminal_state.resizing = false;
+        if resized_terminal {
+            self.sync_terminal_layout();
+        }
         self.terminal_state.scroll_drag = None;
         self.terminal_state.selecting = false;
+    }
+
+    pub(in crate::ui) fn panel_popup_open(&self) -> bool {
+        self.panel_state.popup.is_some()
     }
     // Shrinking a docked panel can mount a sheet after a search dialog.
     // Opening the dialog in an existing sheet, or clicking its input,
@@ -890,16 +989,43 @@ impl Workspace {
             return true;
         }
         if command == Some("rightPanel.new") {
-            if self.panel_state.popup.is_none() {
-                if let Some(focus) = self.panel_state.tab_controls.last() {
-                    focus.focus(window, cx);
-                    self.panel_state
-                        .tab_scroll
-                        .scroll_to_item(self.panel_state.tab_controls.len() / 2);
-                }
-                self.remember_panel_focus(window, cx);
-                self.toggle_surface_launcher();
+            if matches!(
+                self.panel_state.popup,
+                Some(Popup::Launcher | Popup::LauncherProfiles)
+            ) {
+                self.panel_state.popup = None;
+                self.panel_state.surface_menu_cursor = None;
+                self.panel_state.profile_cursor = None;
                 cx.notify();
+            } else if self.panel_state.popup.is_none() {
+                if self.panel_state.visible_tabs().is_empty() && current == Panel::Launcher {
+                    if let Some(focus) = &self.panel_state.focus {
+                        focus.focus(window, cx);
+                    }
+                    self.panel_state.surface_cursor = self
+                        .surface_options()
+                        .iter()
+                        .position(|entry| entry.3.is_some_and(|s| self.surface_enabled(s)))
+                        .or(Some(0));
+                    cx.notify();
+                } else {
+                    if let Some(focus) = self.panel_state.tab_controls.last() {
+                        focus.focus(window, cx);
+                        self.panel_state
+                            .tab_scroll
+                            .scroll_to_item(self.panel_state.tab_controls.len() / 2);
+                    }
+                    self.remember_panel_focus(window, cx);
+                    self.toggle_surface_launcher();
+                    if self.panel_state.popup.is_some() {
+                        self.panel_state.surface_menu_cursor = self
+                            .surface_options()
+                            .iter()
+                            .position(|entry| entry.3.is_some_and(|s| self.surface_enabled(s)))
+                            .or(Some(0));
+                    }
+                    cx.notify();
+                }
             }
             return true;
         }
@@ -1142,6 +1268,16 @@ impl Workspace {
                 }
                 self.panel = Some(Panel::Terminal);
                 self.toggle_terminal(true, window, cx);
+                if let Some(term) = self
+                    .consoles
+                    .iter()
+                    .find(|t| Some(t.id) == self.console && t.in_panel)
+                {
+                    self.panel_state.terminal_group = Some(term.group);
+                    self.panel_state
+                        .terminal_members
+                        .insert(term.group, term.id);
+                }
             }
             Surface::Files => {
                 self.panel = Some(Panel::Files);
@@ -1149,20 +1285,17 @@ impl Workspace {
                     .files
                     .show_folder(PathBuf::new(), PathBuf::new());
                 self.panel_state.request_focus = false;
-                // The Add button survives closing all tabs. Restore it if it
-                // was the last control used in this checkout's Files tab.
-                self.panel_state.restore_add_focus = from_menu
-                    || self
-                        .panel_state
-                        .focus_memory
-                        .get(&(Panel::Files, None))
-                        .is_some_and(|focus| {
-                            self.panel_state.tab_controls.last() == Some(&focus.handle)
-                        });
-                self.panel_state.files.show_search = false;
+                self.panel_state.restore_add_focus = false;
+                self.panel_state.files.show_search = true;
                 self.workspace(WorkspaceAction::Files(String::new()));
             }
-            Surface::Diff => self.open_turn_review(),
+            Surface::Diff => {
+                if self.has_git_checkout() {
+                    self.open_changes_diff();
+                } else {
+                    self.open_turn_review();
+                }
+            }
             Surface::PullRequests => {
                 if let Some(pull) = self.current_pull() {
                     self.inspect_pull(pull.url.clone());
@@ -1171,6 +1304,7 @@ impl Workspace {
             Surface::Linked => self.panel = Some(Panel::Linked),
             Surface::Agents => self.panel = Some(Panel::Agents),
         }
+        self.remember_panels();
         cx.notify();
     }
     fn surface_choices(&self, menu: bool, compact: bool, cx: &Context<Self>) -> Div {
@@ -1327,15 +1461,19 @@ impl Workspace {
                 Panel::Browser
             }
             Panel::TerminalTab(group) => {
-                let Some(id) = self.terminal_tab_member(group) else {
-                    return;
-                };
-                if !self.terminal_in_panel() {
-                    self.show_side_terminal();
+                if let Some(thread) = self.selected {
+                    self.reconcile_restored_terminals(thread);
                 }
-                self.console = Some(id);
-                self.panel_state.terminal_group = Some(group);
-                self.panel = Some(Panel::Terminal);
+                if let Some(id) = self.terminal_tab_member(group) {
+                    if !self.terminal_in_panel() {
+                        self.show_side_terminal();
+                    }
+                    self.console = Some(id);
+                    self.panel_state.terminal_group = Some(group);
+                    self.panel = Some(Panel::Terminal);
+                } else {
+                    self.open_terminal_in_group(group, window, cx);
+                }
                 Panel::Terminal
             }
             other => other,
@@ -1353,6 +1491,7 @@ impl Workspace {
             Panel::Files => self.focus.focus(window, cx),
             _ => {}
         }
+        self.remember_panels();
         cx.notify();
     }
 
@@ -1361,6 +1500,7 @@ impl Workspace {
         self.panel_state.files.close_tab(path);
         self.drop_restored_path(path);
         self.panel_state.request_focus = true;
+        self.remember_panels();
     }
 
     pub(super) fn close_folder_tab(&mut self, path: PathBuf) {
@@ -1374,6 +1514,7 @@ impl Workspace {
         if self.panel_state.files.folders.is_empty() {
             self.panel_state.tabs.retain(|p| *p != Panel::Files);
         }
+        self.remember_panels();
     }
 
     fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1416,6 +1557,7 @@ impl Workspace {
                     }
                 }
             }
+            self.remember_panels();
             return true;
         }
         false
@@ -1433,6 +1575,8 @@ impl Workspace {
                 return;
             }
             self.panel_state.terminal_members.remove(&group);
+            self.panel_state.restored_terminals.remove(&group);
+            self.panel_state.spawning_terminals.remove(&group);
         }
         let active = self.panel.is_some_and(|p| self.panel_state.tab(p) == panel);
         if active {
@@ -1447,6 +1591,9 @@ impl Workspace {
             tabs.get(i).or_else(|| tabs.last()).cloned()
         });
         if let Panel::BrowserTab(id) = panel {
+            self.panel_state.browser_owners.remove(&id);
+            self.panel_state.pending_browsers.remove(&id);
+            self.panel_state.last_browser_url.remove(&id);
             let browser = if id == self.panel_state.browser_id {
                 std::mem::take(&mut self.panel_state.browser)
             } else if let Some(browser) = self.panel_state.background_browsers.remove(&id) {
@@ -1520,6 +1667,7 @@ impl Workspace {
         if self.panel.is_some() {
             self.request_panel_focus();
         }
+        self.remember_panels();
         cx.notify();
     }
     fn panel_header(&self, panel: Panel, sheet: bool, window: &Window, cx: &Context<Self>) -> Div {
@@ -1788,6 +1936,7 @@ impl Workspace {
                     && event.click_count() >= 2
                 {
                     this.panel_state.files.keep_tab(path);
+                    this.remember_panels();
                     cx.notify();
                 }
                 // The click focuses the shared title before activating the
@@ -1857,11 +2006,10 @@ impl Workspace {
                     .text_size(px(12.))
                     .line_height(px(20.))
                     .text_color(color)
-                    .when(!active && !selected, |s| {
-                        s.hover(move |s| s.text_color(hovered_text))
-                    })
                     .when(active, |s| s.bg(pressed))
-                    .when(!active && !selected, |s| s.hover(move |s| s.bg(pressed)))
+                    .when(!active && !selected, |s| {
+                        s.hover(move |s| s.text_color(hovered_text).bg(pressed))
+                    })
                     .when(selected, |s| {
                         let accent = self.scheme_color(
                             "accent",
@@ -1924,6 +2072,7 @@ impl Workspace {
         }
         let over = self.over();
         let maximize = self.panel_maximized();
+        let has_tabs = !self.panel_state.visible_tabs().is_empty();
         let tool_size = px(if compact && sheet { 32. } else { 28. });
         let new_surface = row()
             .id("new-surface")
@@ -1959,7 +2108,11 @@ impl Workspace {
                 this.remember_panel_focus(window, cx);
                 this.toggle_surface_launcher();
                 if matches!(event, ClickEvent::Keyboard(_)) && this.panel_state.popup.is_some() {
-                    this.panel_state.surface_menu_cursor = Some(0);
+                    this.panel_state.surface_menu_cursor = this
+                        .surface_options()
+                        .iter()
+                        .position(|entry| entry.3.is_some_and(|s| this.surface_enabled(s)))
+                        .or(Some(0));
                 }
                 cx.notify();
             }));
@@ -1973,7 +2126,7 @@ impl Workspace {
             .when(show_sidebar, |s| {
                 s.child(self.tool("panel-left", Act::Sidebar, cx).mr(px(12.)))
             })
-            .child(tabs.child(new_surface));
+            .child(tabs.when(has_tabs, |s| s.child(new_surface)));
         if arrows {
             let mut buttons = row().flex_none().gap(px(2.));
             for (name, direction) in [("chevron-left", 1.), ("chevron-right", -1.)] {
@@ -2095,7 +2248,13 @@ impl Workspace {
                         .when(self.details_open(), |s| s.bg(pressed)),
                 )
             })
-            .child(self.tool("panel-bottom", Act::Terminal, cx).size(tool_size))
+            .child(
+                self.tool("panel-bottom", Act::Terminal, cx)
+                    .size(tool_size)
+                    .when(self.console.is_some() && !self.terminal_in_panel(), |s| {
+                        s.bg(pressed)
+                    }),
+            )
             .child(
                 self.tool("panel-right", Act::HidePanel, cx)
                     .size(tool_size)
@@ -2133,6 +2292,44 @@ impl Workspace {
         };
         let key = (thread.id, thread.cwd.clone());
         self.panel_state.set_owner(key.clone());
+        self.reconcile_restored_terminals(key.0);
+        if panel == Panel::Terminal
+            && self.console.is_none()
+            && let Some(group) = self.panel_state.terminal_group
+            && self.panel_state.tabs.contains(&Panel::TerminalTab(group))
+            && self.panel_state.spawning_terminals.insert(group)
+        {
+            let target_thread = key.0;
+            cx.spawn_in(window, async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.selected == Some(target_thread) {
+                        this.reconcile_restored_terminals(target_thread);
+                        if this.panel == Some(Panel::Terminal)
+                            && this.panel_state.terminal_group == Some(group)
+                            && this.console.is_none()
+                            && this.terminal_tab_member(group).is_none()
+                        {
+                            this.open_terminal_in_group(group, window, cx);
+                            this.remember_panels();
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        if panel == Panel::Browser {
+            let bid = self.panel_state.browser_id;
+            self.panel_state.browser_owners.insert(bid, key.0);
+            if let Some(bookmark) = self.panel_state.pending_browsers.remove(&bid)
+                && !bookmark.url.is_empty()
+            {
+                self.navigate_preview(bookmark.url, window, cx);
+            }
+        }
         let mut switched_group = false;
         if panel == Panel::Terminal
             && let Some(term) = self
@@ -2185,13 +2382,16 @@ impl Workspace {
         {
             self.panel_state.reveal_file(&doc.path, false, false);
         }
-        // Choosing Files in the empty launcher moves focus to the new tab's
-        // close button. The Add menu and restored tabs keep their own targets.
+        // Choosing Files in the empty launcher focuses Search files instead
+        // of the new tab's close button.
         let launched_files = self.panel_state.last == Some(Panel::Launcher)
             && panel == Panel::Files
             && !self.panel_state.restore_add_focus
             && !self.panel_state.restore_surface_focus
             && !self.panel_state.request_focus;
+        if launched_files {
+            self.panel_state.files.show_search = true;
+        }
         let changed = self.panel_state.last != Some(panel);
         if self.panel_state.tab_selection.is_some() && self.selected_tabs().is_none() {
             self.panel_state.tab_selection = None;
@@ -2208,13 +2408,15 @@ impl Workspace {
                 .files
                 .show_folder(PathBuf::new(), PathBuf::new());
         }
-        if !tabs.contains(&active_tab) && panel != Panel::Launcher {
+        let tabs_changed = !tabs.contains(&active_tab) && panel != Panel::Launcher;
+        if tabs_changed {
             tabs.push(active_tab);
         }
         // Track the visual order from the first tab onward, even before a
         // drag. Multiple files share one backing Document entry in tabs.
         let order = self.panel_state.tab_keys();
-        if order != self.panel_state.tab_order {
+        let order_changed = order != self.panel_state.tab_order;
+        if order_changed {
             // An indexed close button must never be restored for another file.
             let state = &mut self.panel_state;
             let controls = &state.tab_controls[..state.tab_controls.len().saturating_sub(1)];
@@ -2223,6 +2425,16 @@ impl Workspace {
                     && (order.contains(tab) || state.navigation.remembers_surface(key.0, tab))
             });
             self.panel_state.tab_order = order;
+        }
+        let browser_url_changed = if panel == Panel::Browser {
+            let bid = self.panel_state.browser_id;
+            let url = self.panel_state.browser.url.clone();
+            self.panel_state.last_browser_url.insert(bid, url.clone()) != Some(url)
+        } else {
+            false
+        };
+        if changed || switched_group || tabs_changed || order_changed || browser_url_changed {
+            self.remember_panels();
         }
         // The first prompt and generated title can widen a tab after we
         // scrolled to the shorter "Side chat" title on creation.
@@ -2291,6 +2503,7 @@ impl Workspace {
         }
         let first_tab = entering_sheet
             && !from_toggle
+            && !self.panel_state.visible_tabs().is_empty()
             && (panel != Panel::Document || resizing_files || !self.panel_state.files.show_search)
             && matches!(
                 panel,
@@ -2344,6 +2557,8 @@ impl Workspace {
                         && let Some(doc) = self.selected.and_then(|id| self.docs.get(&id))
                     {
                         doc.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    } else if files.preview {
+                        self.area_focus.panel.focus(window, cx);
                     } else if !files.hidden {
                         files.show_search = true;
                     } else {
@@ -2448,10 +2663,8 @@ impl Workspace {
             controls.resize_with(count * 2, || cx.focus_handle().tab_stop(true));
             controls.push(add);
         }
-        if (first_tab || launched_files)
-            && let Some(focus) = self.panel_state.tab_controls.first()
-        {
-            self.panel_state.initial_sheet_focus = first_tab && !resizing_files;
+        if first_tab && let Some(focus) = self.panel_state.tab_controls.first() {
+            self.panel_state.initial_sheet_focus = !resizing_files;
             focus.focus(window, cx);
             self.panel_state.tab_scroll.scroll_to_item(0);
             self.panel_state.reveal_tab.set(Some(0));
@@ -2513,6 +2726,11 @@ impl Workspace {
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
                             if e.click_count == 2 {
                                 this.panel_state.width = None;
+                                if this.pref_on("shared-panel-width", false) {
+                                    this.panel_state.shared_width = None;
+                                    this.save_shared_panel_width();
+                                }
+                                this.remember_panels();
                             } else {
                                 this.panel_state.resizing = true;
                             }
@@ -2628,6 +2846,10 @@ impl Workspace {
                     }),
                 )
             };
+            let has_submenu = matches!(popup, Popup::LauncherProfiles | Popup::Appearance);
+            if !has_submenu {
+                self.panel_state.submenu_bounds.set(Bounds::default());
+            }
             // File menus can extend beyond the panel. Listen on the actual
             // popup so presses in the conversation also dismiss the menu.
             if popup != Popup::File {
@@ -2646,6 +2868,21 @@ impl Workspace {
                     .occlude()
                     .when(popup == Popup::File, |menu| {
                         menu.on_mouse_down_out(cx.listener(Self::dismiss_file_menu))
+                    })
+                    .when(popup != Popup::File && popup != Popup::Diff, |menu| {
+                        menu.on_mouse_down_out(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            if has_submenu
+                                && this.panel_state.submenu_bounds.get().contains(&e.position)
+                            {
+                                return;
+                            }
+                            if this.panel_state.popup == Some(popup) {
+                                this.panel_state.popup = None;
+                                this.panel_state.surface_menu_cursor = None;
+                                this.panel_state.profile_cursor = None;
+                                cx.notify();
+                            }
+                        }))
                     })
                     .top(px(top))
                     .left(px(left))
@@ -2732,6 +2969,7 @@ impl Workspace {
                         .border_color(if appearance { self.over() } else { menu_edge })
                         .bg(self.surface())
                         .shadow_lg()
+                        .child(chat::capture_bounds(&self.panel_state.submenu_bounds))
                         .when(!appearance, |s| s.children(menu_background(left, top)))
                         .child(if appearance {
                             self.appearance_choices(cx)

@@ -262,6 +262,12 @@ impl Workspace {
         let reply = self
             .reply_bar(owner, 0., width - badge - 4., window, cx)
             .map(|bar| bar.mr(px(22. + badge + 4.)));
+        let background = self.backdrop.menu_background();
+        let surface = if background.is_some() {
+            self.composer_glass()
+        } else {
+            self.surface()
+        };
         Some(
             col()
                 .relative()
@@ -281,7 +287,7 @@ impl Workspace {
                         .aria_label(format!("Stashed prompts: {count}. Open stash."))
                         .cursor_pointer()
                         .px(px(3.))
-                        .bg(self.composer_glass())
+                        .bg(surface)
                         .text_color(if pulsing { self.fg() } else { self.dim() })
                         .border_1()
                         .border_b_0()
@@ -441,6 +447,12 @@ impl Workspace {
                 }));
             entries = entries.child(item);
         }
+        let background = self.backdrop.menu_background();
+        let surface = if background.is_some() {
+            self.composer_glass()
+        } else {
+            self.surface()
+        };
         col()
             .id("stash-drawer")
             .absolute()
@@ -448,42 +460,61 @@ impl Workspace {
             .left(px(22.))
             .right(px(22.))
             .min_w_0()
-            .p(px(3.))
-            .pb(px(4.))
             .occlude()
             .text_color(self.dim())
-            .bg(self.composer_glass())
             .text_size(px(12.))
             .line_height(px(16.))
-            .border_1()
-            .border_b_0()
-            .border_color(self.edge())
             .rounded_t(px(16.))
             .child(
-                row()
-                    .id("stash-close")
-                    .aria_label("Close stash")
-                    .h(px(size))
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .rounded(px(12.))
-                    .hover(|s| s.bg(self.fg().opacity(0.05)))
-                    .child(symbol("bookmark"))
-                    .child("Stash")
-                    .child(spacer())
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_t(px(16.))
+                    .overflow_hidden()
+                    .children(background)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(surface)
+                            .rounded_t(px(16.))
+                            .border_x_1()
+                            .border_t_1()
+                            .border_color(self.edge()),
+                    ),
+            )
+            .child(
+                col()
+                    .relative()
+                    .min_w_0()
+                    .p(px(3.))
+                    .pb(px(4.))
                     .child(
                         row()
-                            .w(px(size))
-                            .justify_center()
-                            .font_weight(weight())
-                            .child(count.to_string()),
+                            .id("stash-close")
+                            .aria_label("Close stash")
+                            .h(px(size))
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .rounded(px(12.))
+                            .hover(|s| s.bg(self.fg().opacity(0.05)))
+                            .child(symbol("bookmark"))
+                            .child("Stash")
+                            .child(spacer())
+                            .child(
+                                row()
+                                    .w(px(size))
+                                    .justify_center()
+                                    .font_weight(weight())
+                                    .child(count.to_string()),
+                            )
+                            .child(symbol("chevron-down"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_stash(thread, window, cx)
+                            })),
                     )
-                    .child(symbol("chevron-down"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_stash(thread, window, cx)
-                    })),
+                    .child(entries),
             )
-            .child(entries)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.stash_drawer.open = None;
                 cx.notify();

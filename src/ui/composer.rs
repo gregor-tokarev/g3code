@@ -20,8 +20,6 @@ pub(super) struct Completion {
     cursor: usize,
     prefix: char,
     scroll: ScrollHandle,
-    description: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    hint_dismissed: bool,
     hovered: bool,
     hide_scrollbar: Option<Task<()>>,
 }
@@ -48,7 +46,45 @@ enum Choice {
     Model { driver: String, source: String },
     Path(PathBuf, bool),
 }
+pub(super) fn format_skill_label(skill: &SkillInfo) -> String {
+    let label = skill.label.trim();
+    if !label.is_empty() && label != skill.name {
+        return label.to_owned();
+    }
+    let source = if label.is_empty() {
+        skill.name.as_str()
+    } else {
+        label
+    };
+    source
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '_' | '-'))
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let mut chars = segment.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().collect::<String>();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Workspace {
+    pub(super) fn formatted_skills(&self, owner: Option<Id>) -> Vec<SkillInfo> {
+        self.skills_for(owner)
+            .iter()
+            .map(|skill| SkillInfo {
+                label: format_skill_label(skill),
+                ..skill.clone()
+            })
+            .collect()
+    }
+
     pub(super) fn draft_content(&self, text: String) -> kit::component::input::InputContent {
         self.draft_content_for(self.selected, text, None)
     }
@@ -107,7 +143,8 @@ impl Workspace {
             content = updated;
         }
         let content = self.mention_tokens(content);
-        skill::tokens(content, self.skills_for(owner), true)
+        let skills = self.formatted_skills(owner);
+        skill::tokens(content, &skills, true)
     }
 
     pub(super) fn replace_draft(
@@ -124,25 +161,57 @@ impl Workspace {
         });
         self.sync_composer_text_state(cx);
         self.completion = None;
+        self.stash_drawer.open = None;
         self.edited_draft(cx);
         self.save_draft();
     }
-    pub(super) fn recall(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let prompts: Vec<_> = self
+    pub(in crate::ui) fn recallable_prompts(&self) -> Vec<(usize, &str)> {
+        let mut entries: Vec<(usize, &str)> = Vec::new();
+        for (i, m) in self
             .messages
             .iter()
             .rev()
             .filter(|m| matches!(m.role, api::Role::User) && m.resumed_from.is_none())
-            .collect();
-        let index = if older {
-            (self.recall + 1).min(prompts.len())
+            .enumerate()
+        {
+            let trimmed = m.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if entries
+                .last()
+                .is_some_and(|(_, prev)| prev.trim() == trimmed)
+            {
+                continue;
+            }
+            entries.push((i + 1, m.text.as_str()));
+        }
+        entries
+    }
+    pub(super) fn recall(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prompts = self.recallable_prompts();
+        let next = if older {
+            if self.recall == 0 {
+                prompts.first().copied()
+            } else {
+                prompts
+                    .iter()
+                    .find(|(raw, _)| *raw > self.recall)
+                    .or_else(|| prompts.last())
+                    .copied()
+            }
+        } else if self.recall == 0 {
+            None
         } else {
-            self.recall.saturating_sub(1)
+            prompts
+                .iter()
+                .rev()
+                .find(|(raw, _)| *raw < self.recall)
+                .copied()
         };
-        let value = if index == 0 {
-            String::new()
-        } else {
-            prompts[index - 1].text.clone()
+        let (index, value) = match next {
+            Some((raw, text)) => (raw, text.to_owned()),
+            None => (0, String::new()),
         };
         self.recall = index;
         let value = if let Some(id) = self.selected {
@@ -211,14 +280,34 @@ impl Workspace {
     }
 
     pub(super) fn suggest_for(&mut self, owner: Id, changed: bool, cx: &mut Context<Self>) {
+        // Typing in the composer dismisses the transient stash drawer so
+        // subsequent keys (Enter, Ctrl+Backspace, Up/Down) belong to the editor.
+        if changed
+            && self
+                .stash_drawer
+                .open
+                .is_some_and(|open| open == owner || self.queue_owner(open) == owner)
+        {
+            self.stash_drawer.open = None;
+            cx.notify();
+        }
         // A late skill or file listing must not reopen a menu dismissed with
         // Escape and consume the next Enter intended for the composer.
         let dismissed = self.completion_dismissed.take();
         let previous = self.completion.take();
         let side = self.selected != Some(owner);
-        let Some((_, _, editor)) = self.reply_context(owner) else {
+        let Some((messages, _, editor)) = self.reply_context(owner) else {
             return;
         };
+        let session_start = messages
+            .iter()
+            .rposition(|m| matches!(m.role, api::Role::Divider))
+            .map_or(0, |pos| pos + 1);
+        let has_compactable_history = messages[session_start..].iter().any(|m| {
+            matches!(m.role, api::Role::User)
+                && m.resumed_from.is_none()
+                && !m.text.trim().eq_ignore_ascii_case("/compact")
+        });
         let input = editor.read(cx);
         let selection = input.selected_range();
         let text = input.value();
@@ -266,11 +355,17 @@ impl Workspace {
         {
             return;
         }
+        if !side {
+            self.resolve_unsent_provider();
+        }
         let Some(thread) = self.state.threads.iter().find(|t| t.id == owner) else {
             return;
         };
-        let model = self.side_selection(owner).unwrap_or(&self.selection);
-        let ready = self.has_composer_model(thread, model);
+        let model = self
+            .side_selection(owner)
+            .unwrap_or_else(|| self.composer_selection())
+            .clone();
+        let ready = self.has_composer_model(thread, &model);
         let driver = self.driver_for(&model.provider);
         let codex = ready && driver == "Codex";
         let claude = ready && driver == "Claude";
@@ -289,6 +384,10 @@ impl Workspace {
                 && self.attachments.get(&thread.id).is_none_or(Vec::is_empty)
                 && text[..range.start].trim().is_empty()
                 && text[range.end..].trim().is_empty();
+            let mut plan_mode = model.clone();
+            plan_mode.plan = true;
+            let mut default_mode = model.clone();
+            default_mode.plan = false;
             for (label, help, action) in [
                 (
                     "/model",
@@ -298,6 +397,16 @@ impl Workspace {
                     } else {
                         Act::Menu(Menu::Models)
                     },
+                ),
+                (
+                    "/plan",
+                    "Switch this thread into plan mode",
+                    Act::Choose(plan_mode),
+                ),
+                (
+                    "/default",
+                    "Switch this thread back to normal build mode",
+                    Act::Choose(default_mode),
                 ),
                 (
                     "/side",
@@ -335,14 +444,20 @@ impl Workspace {
                     Act::Settings("Usage"),
                 ),
             ] {
-                if (label == "/model" || range.start == 0)
+                if (matches!(label, "/model" | "/plan" | "/default") || range.start == 0)
                     && match label {
                         "/model" => true,
+                        "/plan" | "/default" => !side,
                         "/side" | "/btw" => {
                             standalone && !side && self.side_chat_unavailable().is_none()
                         }
                         "/clear" => standalone && !side,
-                        "/compact" => standalone && (codex || claude),
+                        "/compact" => {
+                            standalone
+                                && !thread.running
+                                && has_compactable_history
+                                && (codex || claude)
+                        }
                         "/goal" => codex || claude,
                         "/feedback" => codex,
                         "/usage-limits" => ready,
@@ -370,16 +485,14 @@ impl Workspace {
             }
         } else {
             let skills = if ready && (prefix == '$' || !self.state.options.hide_skills) {
-                self.skills_for(Some(owner))
+                self.formatted_skills(Some(owner))
             } else {
-                &[]
+                Vec::new()
             };
-            skill::suggestions(&mut rows, skills, prefix, &needle);
+            skill::suggestions(&mut rows, &skills, prefix, &needle);
         }
         let mut cursor = 0;
         let mut scroll = ScrollHandle::new();
-        let mut description = Default::default();
-        let mut hint_dismissed = false;
         let mut hovered = false;
         let mut hide_scrollbar = None;
         if !changed
@@ -390,10 +503,13 @@ impl Workspace {
         {
             cursor = old.cursor.min(rows.len().saturating_sub(1));
             scroll = old.scroll;
-            description = old.description;
-            hint_dismissed = old.hint_dismissed;
             hovered = old.hovered;
             hide_scrollbar = old.hide_scrollbar;
+        }
+        // Opening completion permanently closes any open stash drawer so
+        // dismissing completion never pops the stash drawer back open.
+        if self.stash_drawer.open.take().is_some() {
+            cx.notify();
         }
         let list = Completion {
             owner,
@@ -402,8 +518,6 @@ impl Workspace {
             cursor,
             prefix,
             scroll,
-            description,
-            hint_dismissed,
             hovered,
             hide_scrollbar,
         };
@@ -431,9 +545,7 @@ impl Workspace {
             _ if len == 0 => return false,
             "down" | "up" => {
                 list.cursor = (list.cursor + if key == "down" { 1 } else { len - 1 }) % len;
-                list.hint_dismissed = false;
                 list.show_scrollbar(cx);
-                list.description.set(Bounds::default());
                 if list.cursor == 0 {
                     list.scroll.set_offset(Point::default());
                 } else if list.cursor == len - 1 {
@@ -564,9 +676,6 @@ impl Workspace {
             .track_scroll(&list.scroll)
             .on_scroll(cx.listener(|this, _, _, cx| {
                 if let Some(list) = &mut this.completion {
-                    // The active row follows pointer movement and arrow keys.
-                    // A wheel step alone only dismisses its description.
-                    list.hint_dismissed = true;
                     list.show_scrollbar(cx);
                     cx.notify();
                 }
@@ -584,7 +693,9 @@ impl Workspace {
                     .text_color(self.dim())
                     .child(match list.prefix {
                         '@' if self.pending_paths.is_some() => "Searching workspace files...",
-                        '/' | '$' if self.skills_pending(list.owner) => {
+                        '$' if self.skills_pending(list.owner)
+                            && self.skills_for(Some(list.owner)).is_empty() =>
+                        {
                             "Searching workspace skills..."
                         }
                         '@' => "No matching files or folders.",
@@ -610,22 +721,12 @@ impl Workspace {
                 .rounded(px(8.))
                 .min_h(px(if compact { 32. } else { 28. }))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                    if let Some(list) = &mut this.completion
-                        && list.cursor == i
-                    {
-                        list.hint_dismissed = !over;
-                        cx.notify();
-                    }
-                }))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if let Some(menu) = this.completion.as_mut()
                         && menu.cursor != i
                         && i < menu.rows.len()
                     {
                         menu.cursor = i;
-                        menu.description.set(Bounds::default());
-                        menu.hint_dismissed = false;
                         cx.notify();
                     }
                 }));
@@ -665,20 +766,13 @@ impl Workspace {
                         .overflow_hidden(),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .relative()
-                        .when(i == list.cursor, |s| {
-                            s.child(chat::picker_anchor(&list.description, true))
-                        })
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(self.dim())
-                                .child(hint.clone()),
-                        ),
+                    div().flex_1().min_w_0().child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(self.dim())
+                            .child(hint.clone()),
+                    ),
                 );
             if let Choice::Command(Act::Insert(name)) = action
                 && let Some(skill) = name.strip_prefix('$')
@@ -726,7 +820,7 @@ impl Workspace {
         } else {
             self.surface()
         };
-        let mut drawer = col()
+        let drawer = col()
             .absolute()
             .occlude()
             .left(bounds.left() + inset)
@@ -793,24 +887,6 @@ impl Workspace {
                         )
                     }),
             );
-        let description = list.description.get();
-        if !list.hint_dismissed
-            && self.menu.is_none()
-            && description.size.width > px(0.)
-            && let Some((_, hint, _)) = list.rows.get(list.cursor)
-            && let Some((_, _, editor)) = self.reply_context(list.owner)
-            && editor.read(cx).focus_handle(cx).is_focused(window)
-            && !self.fits_prompt_line(hint, unscale_px(description.size.width) + 0.5, 12., "", cx)
-        {
-            drawer = drawer.child(
-                anchored()
-                    .anchor(Anchor::BottomCenter)
-                    .attach(description, Anchor::TopCenter)
-                    .offset(point(px(0.), px(-4.)))
-                    .snap_to_window_with_margin(px(5.))
-                    .child(chat::hint_card(hint.clone().into(), cx).whitespace_normal()),
-            );
-        }
         Some(drawer)
     }
 }

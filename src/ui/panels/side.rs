@@ -82,6 +82,7 @@ impl Workspace {
                     .when(stack, |s| s.flex_col())
                     .when(main, |s| {
                         let id = parent.id;
+                        let side_id = thread.id;
                         self.with_hint(
                             s.px(px(10.))
                                 .py(px(2.))
@@ -94,6 +95,10 @@ impl Workspace {
                                 .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
                                 .hover(|s| s.bg(self.over().opacity(0.45)).text_color(self.fg()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.selected == Some(side_id) {
+                                        this.side_choices.insert(side_id, this.selection.clone());
+                                        this.persist_side_selection(side_id);
+                                    }
                                     this.act(Act::Open(id), window, cx);
                                 })),
                             "side-origin",
@@ -171,6 +176,56 @@ impl Workspace {
             .iter()
             .find(|t| t.id == id && t.side_chat && t.parent == self.selected)?;
         Some(self.side_choices.get(&id).unwrap_or(&thread.selection))
+    }
+
+    fn persist_side_selection(&mut self, id: Id) {
+        let Some(choice) = self.side_choices.get(&id).cloned() else {
+            return;
+        };
+        let Some(thread) = self
+            .state
+            .threads
+            .iter()
+            .find(|t| t.id == id && t.side_chat)
+        else {
+            return;
+        };
+        if choice != thread.selection
+            || self.model_history.restore(id, thread.selection.clone()) != choice
+        {
+            self.model_history.reseed(id, &choice, false);
+        }
+        if thread.unsent
+            && (choice.permission != thread.selection.permission
+                || self.model_history.draft_permission(id).is_some())
+        {
+            self.model_history
+                .remember_permission(id, &choice.permission, true);
+        }
+    }
+
+    fn restore_side_selection(&mut self, id: Id) {
+        if self.side_choices.contains_key(&id) {
+            return;
+        }
+        let Some(thread) = self
+            .state
+            .threads
+            .iter()
+            .find(|t| t.id == id && t.side_chat && t.parent == self.selected)
+        else {
+            return;
+        };
+        let mut restored = self.model_history.restore(id, thread.selection.clone());
+        if thread.unsent
+            && let Some(saved) = self.model_history.draft_permission(id)
+        {
+            restored.permission = saved.permission.clone();
+        }
+        restored.resolve_model(&self.state.providers);
+        if restored != thread.selection {
+            self.side_choices.insert(id, restored);
+        }
     }
 
     pub(in crate::ui) fn side_composer_bounds(&self, id: Id) -> Option<Bounds<Pixels>> {
@@ -307,9 +362,11 @@ impl Workspace {
                 .iter()
                 .any(|t| t.id == id && t.side_chat && t.parent == self.selected)
         {
+            self.persist_side_selection(id);
             self.select(id, true, window, cx);
             return;
         }
+        self.restore_side_selection(id);
         if self.terminal_in_panel() {
             self.leave_side_terminal();
         }
@@ -333,6 +390,65 @@ impl Workspace {
         self.panel_state.side = None;
     }
 
+    fn activate_neighbor_tab(&mut self, next: Option<(Panel, Option<PathBuf>)>) {
+        let target = next.or_else(|| {
+            self.panel_state
+                .tabs
+                .last()
+                .copied()
+                .map(|panel| (panel, None))
+        });
+        match target {
+            Some((Panel::BrowserTab(browser_id), _)) => {
+                self.panel_state.activate_browser(browser_id);
+                self.panel = Some(Panel::Browser);
+                self.panel_state.last = self.panel;
+                self.panel_state.request_focus = true;
+            }
+            Some((Panel::TerminalTab(group), _)) => {
+                let last = self.panel_state.terminal_members.get(&group);
+                let console = self
+                    .consoles
+                    .iter()
+                    .filter(|t| t.in_panel && Some(t.thread) == self.selected && t.group == group)
+                    .max_by_key(|t| Some(&t.id) == last)
+                    .map(|t| t.id);
+                if let Some(console_id) = console {
+                    if !self.terminal_in_panel() {
+                        self.show_side_terminal();
+                    }
+                    self.console = Some(console_id);
+                    self.panel_state.terminal_group = Some(group);
+                    self.panel = Some(Panel::Terminal);
+                    self.panel_state.last = self.panel;
+                    self.panel_state.request_focus = true;
+                } else {
+                    self.panel = None;
+                    self.panel_state.last = None;
+                    self.panel_state.maximized = false;
+                }
+            }
+            Some((panel, path)) => {
+                if panel == Panel::Terminal && !self.terminal_in_panel() {
+                    self.show_side_terminal();
+                }
+                self.panel = Some(panel);
+                self.panel_state.last = self.panel;
+                self.panel_state.request_focus = true;
+                if panel == Panel::Files {
+                    self.panel_state
+                        .files
+                        .show_folder(path.unwrap_or_default(), PathBuf::new());
+                }
+            }
+            None => {
+                self.panel = None;
+                self.panel_state.last = None;
+                self.panel_state.maximized = false;
+            }
+        }
+    }
+
     // Moving a tab keeps its draft alive, including an empty side chat.
     // Leave the parent's other tabs available when the user navigates back.
     pub(in crate::ui::panels) fn move_side_to_main(
@@ -344,23 +460,27 @@ impl Workspace {
         if self.side_selection(id).is_none() || !self.finish_quote(window, cx) {
             return;
         }
+        self.persist_side_selection(id);
         let tab = Panel::Side(id);
-        let state = &mut self.panel_state;
-        let mut tabs = state.visible_tabs();
-        if let Some(index) = tabs.iter().position(|(panel, _)| *panel == tab) {
-            tabs.remove(index);
-            if self.panel == Some(tab) {
-                self.panel = tabs
-                    .get(index)
-                    .or_else(|| tabs.last())
-                    .map(|&(panel, _)| panel);
-                state.last = self.panel;
-                if self.panel.is_none() {
-                    state.maximized = false;
-                }
-            }
-            state.tabs.retain(|panel| *panel != tab);
-            state.tab_order.retain(|(panel, _)| *panel != tab);
+        let active = self.panel == Some(tab);
+        let next = {
+            let mut tabs = self
+                .panel_state
+                .visible_tabs()
+                .into_iter()
+                .map(|(panel, path)| (panel, path.map(std::path::Path::to_path_buf)))
+                .collect::<Vec<_>>();
+            tabs.iter()
+                .position(|(panel, _)| *panel == tab)
+                .and_then(|index| {
+                    tabs.remove(index);
+                    tabs.get(index).or_else(|| tabs.last()).cloned()
+                })
+        };
+        self.panel_state.tabs.retain(|panel| *panel != tab);
+        self.panel_state.tab_order.retain(|(panel, _)| *panel != tab);
+        if active {
+            self.activate_neighbor_tab(next);
         }
         self.select(id, true, window, cx);
     }
@@ -374,16 +494,37 @@ impl Workspace {
             self.menu = None;
             self.model_picker.side = None;
         }
-        let panel = Panel::Side(id);
-        if self.panel_state.last == Some(panel) {
-            self.panel_state.last = None;
-        }
-        if self.panel == Some(panel) {
-            self.panel = None;
-        }
-        self.panel_state.tabs.retain(|t| *t != panel);
+        let tab = Panel::Side(id);
+        let active = self.panel == Some(tab);
+        let next = {
+            let mut tabs = self
+                .panel_state
+                .visible_tabs()
+                .into_iter()
+                .map(|(panel, path)| (panel, path.map(std::path::Path::to_path_buf)))
+                .collect::<Vec<_>>();
+            tabs.iter()
+                .position(|(panel, _)| *panel == tab)
+                .and_then(|index| {
+                    tabs.remove(index);
+                    tabs.get(index).or_else(|| tabs.last()).cloned()
+                })
+        };
+        self.panel_state.tabs.retain(|t| *t != tab);
+        self.panel_state.tab_order.retain(|(t, _)| *t != tab);
         if self.panel_state.side.as_ref().is_some_and(|s| s.id == id) {
             self.panel_state.side = None;
+        }
+        if active {
+            self.activate_neighbor_tab(next);
+        } else if self.panel_state.last == Some(tab) {
+            self.panel_state.last = next
+                .map(|(panel, _)| match panel {
+                    Panel::BrowserTab(_) => Panel::Browser,
+                    Panel::TerminalTab(_) => Panel::Terminal,
+                    other => other,
+                })
+                .or_else(|| self.panel_state.tabs.last().copied());
         }
     }
 
@@ -408,12 +549,19 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn side_title(&self, id: Id) -> String {
-        self.state
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .map_or("Side chat", Self::chat_title)
-            .to_owned()
+        let Some(t) = self.state.threads.iter().find(|t| t.id == id) else {
+            return "Side chat".to_owned();
+        };
+        if t.side_chat
+            && t.unsent
+            && let Some(preview) = self
+                .draft_preview(t)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        {
+            return preview;
+        }
+        Self::chat_title(t).to_owned()
     }
 
     pub(in crate::ui) fn chat_title(t: &api::Thread) -> &str {
@@ -486,7 +634,9 @@ impl Workspace {
             E::Resync(_, _) => self.request(Request::History(id)),
             E::Rewound(key, _) if *key == id => {
                 self.forget_side(id);
-                self.focus_composer(window, cx);
+                if self.panel.is_none() {
+                    self.focus_composer(window, cx);
+                }
             }
             _ => {}
         }
@@ -558,6 +708,20 @@ impl Workspace {
             }
             return;
         }
+        let trimmed = text.trim();
+        let (cmd, _) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        if matches!(cmd, "/side" | "/btw") {
+            self.toast = Some("Side chats cannot start side chats.".into());
+            cx.notify();
+            return;
+        }
+        if trimmed == "/clear" {
+            self.toast = Some("Side chats cannot be cleared with /clear.".into());
+            cx.notify();
+            return;
+        }
         let Some(selection) = self.side_selection(id) else {
             return;
         };
@@ -565,6 +729,14 @@ impl Workspace {
             self.act(Act::Settings("Providers"), window, cx);
             return;
         }
+        let files = match self.prepare_image_attachments(files) {
+            Ok(files) => files,
+            Err(error) => {
+                self.toast = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let text = self.reply_prompt(id, &text);
         let prompt = api::Prompt {
             agent_origin: false,
@@ -603,6 +775,7 @@ impl Workspace {
     }
 
     fn load_side_chat(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_side_selection(id);
         let Some(t) = self.state.threads.iter().find(|t| t.id == id) else {
             return;
         };
@@ -793,6 +966,21 @@ impl Workspace {
         } else {
             let can_reference = !t.unsent;
             let title = self.side_title(id);
+            let header_control = |name: &'static str, label: &'static str| {
+                row()
+                    .id(name)
+                    .aria_label(label)
+                    .tab_index(0)
+                    .size(px(if phone { 28. } else { 24. }))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .justify_center()
+                    .cursor_pointer()
+                    .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
+                    .text_color(self.dim())
+                    .hover(|s| s.bg(self.over()).text_color(self.fg()))
+                    .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+            };
             row()
                 .h(px(36.))
                 .flex_none()
@@ -865,26 +1053,27 @@ impl Workspace {
                         })),
                 )
                 .child(
-                    self.button("side-delete", Act::Menu(Menu::ConfirmDelete(id)), cx)
-                        .aria_label("Delete side chat")
-                        .p_0()
-                        .size(px(if phone { 28. } else { 24. }))
-                        .text_color(self.dim())
-                        .child(icon("trash").size(px(14.))),
+                    header_control("side-main", "Open in main view")
+                        .child(icon("arrow-up-right").size(px(14.)))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.move_side_to_main(id, w, cx);
+                        })),
                 )
                 .child(
-                    row()
-                        .id("side-close")
-                        .aria_label("Close side chat")
-                        .size(px(if phone { 28. } else { 24. }))
-                        .rounded(px(7.))
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(self.dim())
-                        .hover(|s| s.bg(self.over()))
+                    header_control("side-delete", "Delete side chat")
+                        .child(icon("trash").size(px(14.)))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.activate(Act::Menu(Menu::ConfirmDelete(id)), w, cx);
+                        })),
+                )
+                .child(
+                    header_control("side-close", "Close side chat")
                         .child(icon("x").size(px(14.)))
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            this.close_tab(Panel::Side(id), w, cx)
+                            cx.stop_propagation();
+                            this.close_tab(Panel::Side(id), w, cx);
                         })),
                 )
         };
@@ -1134,12 +1323,8 @@ impl Workspace {
                     })
             })
             .aria_label("Choose model and reasoning effort");
-        let glyph = match selection.permission {
-            Permission::Supervised => "lock",
-            Permission::FullAccess => "shield-off",
-            Permission::Auto => "shield-check",
-            Permission::AcceptEdits => "pen-line",
-        };
+        let (glyph, description) = Self::permission_mode(&selection.permission);
+        let permission_tip = self.permission_tooltip(&selection.permission);
         let permissions = self
             .button(
                 "side-permission",
@@ -1168,7 +1353,8 @@ impl Workspace {
             )
             .when(!resting && permission_text, |s| s.child(permission))
             .aria_label("Permissions")
-            .tooltip(move |w, cx| Tooltip::new(format!("Permissions: {permission}")).build(w, cx));
+            .aria_description(description)
+            .tooltip(move |w, cx| Tooltip::new(permission_tip.clone()).build(w, cx));
         let mut composer = col()
             .relative()
             .child(picker_anchor(&side.composer, self.completing(id)))

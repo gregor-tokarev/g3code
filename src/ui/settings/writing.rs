@@ -16,11 +16,11 @@ const MODES: [&str; 3] = [
 ];
 
 impl Workspace {
-    pub(in crate::ui) fn writing_model(&self, key: &str) -> Selection {
-        let choices = &self.state.options.preferences;
+    fn writing_model_for(&self, scope: Option<Id>, key: &str) -> Selection {
         let selected = |name: &str| {
-            choices
-                .get(name)
+            self.state
+                .options
+                .project_setting(scope, name)
                 .and_then(|s| serde_json::from_str::<Selection>(s).ok())
         };
         selected(key)
@@ -33,6 +33,10 @@ impl Workspace {
                 provider: "Codex".into(),
                 ..Selection::default()
             })
+    }
+
+    pub(in crate::ui) fn writing_model(&self, key: &str) -> Selection {
+        self.writing_model_for(self.current().and_then(|t| t.project), key)
     }
 
     pub(in crate::ui) fn text_writer(&self, key: &str) -> anyhow::Result<g3_server::TextWriter> {
@@ -136,8 +140,13 @@ impl Workspace {
                 "Model for commit messages, pull request text, and branch or bookmark names. When disabled, use the text generation model configured for this environment.",
             ),
         };
-        let dedicated = self.state.options.preferences.contains_key(key);
-        let selection = self.writing_model(key);
+        let scope = self.preferences.scope;
+        let dedicated = self
+            .state
+            .options
+            .project_setting(scope, key)
+            .is_some_and(|v| !v.is_empty());
+        let selection = self.writing_model_for(scope, key);
         let target = ModelTarget::Writer(key);
         let mut choices = row()
             .gap(px(8.))
@@ -161,7 +170,24 @@ impl Workspace {
                     ));
                     return;
                 }
-                this.save_thread_model(target, (!dedicated).then(|| selection.clone()));
+                if dedicated
+                    && this.preferences.scope.is_some()
+                    && this
+                        .state
+                        .options
+                        .preferences
+                        .get(key)
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    let scoped_key = this.thread_setting_key(key);
+                    this.state
+                        .options
+                        .preferences
+                        .insert(scoped_key, String::new());
+                    this.save_settings();
+                } else {
+                    this.save_thread_model(target, (!dedicated).then(|| selection.clone()));
+                }
             })
             .aria_label(format!("Use a separate {}", label.to_lowercase()))
             .h(px(18.))
@@ -177,26 +203,39 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let scope = self.preferences.scope;
         let field = if let Some(input) = self.preferences.writing_areas.get(key) {
             input.clone()
         } else {
-            let value = self.preference(key, "").to_owned();
-            let field = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .default_value(value)
-                    .placeholder(placeholder)
-            });
+            let value = self.thread_preference(key, "").to_owned();
+            let field = cx.new(|cx| TextareaState::new(window, cx).default_value(value));
             cx.subscribe_in(
                 &field,
                 window,
-                move |this, field, event: &InputEvent, w, cx| {
+                move |this, field, event: &InputEvent, _, cx| {
                     if this.preferences.writing_areas.get(key) != Some(field) {
                         return;
                     }
                     if matches!(event, InputEvent::Blur) {
                         let value = field.read(cx).value();
-                        if this.preference(key, "") != value.trim() {
-                            this.apply_setting(key, value.trim(), w, cx);
+                        let trimmed = value.trim();
+                        let current = this
+                            .state
+                            .options
+                            .project_setting(scope, key)
+                            .unwrap_or("");
+                        if current != trimmed {
+                            let saved_key =
+                                scope.map_or_else(|| key.to_owned(), |id| format!("{key}.{id}"));
+                            if scope.is_none() && trimmed.is_empty() {
+                                this.state.options.preferences.remove(&saved_key);
+                            } else {
+                                this.state
+                                    .options
+                                    .preferences
+                                    .insert(saved_key, trimmed.to_owned());
+                            }
+                            this.save_settings();
                         }
                     }
                     cx.notify();
@@ -207,10 +246,13 @@ impl Workspace {
             field
         };
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let empty = field.read(cx).value().is_empty();
         div()
+            .relative()
             .flex_none()
             .mx(px(16.))
             .mb(px(14.))
+            .p(px(4.))
             .max_w(px(672.))
             .h(px(92.))
             .overflow_hidden()
@@ -222,6 +264,22 @@ impl Workspace {
                 self.edge()
             })
             .bg(self.surface())
+            .when(empty, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .left(px(11.))
+                        .right(px(11.))
+                        .top(px(6.))
+                        .bottom_0()
+                        .overflow_hidden()
+                        .whitespace_normal()
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .text_color(self.dim().opacity(0.8))
+                        .child(placeholder),
+                )
+            })
             .child(
                 Textarea::new(&field)
                     .aria_label(label)
@@ -234,29 +292,45 @@ impl Workspace {
     }
 
     fn writer_reset(&self, key: &'static str, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let scoped = self.preferences.scope.is_some();
+        let prefs = &self.state.options.preferences;
+        let saved = self.thread_setting_key(key);
+        let instructions_saved = self.thread_setting_key(INSTRUCTIONS);
         let (label, changed) = match key {
             STYLE => (
                 "commit and pull request writing",
-                self.preference(STYLE, MODES[0]) != MODES[0]
-                    || !self.preference(INSTRUCTIONS, "").is_empty(),
+                if scoped {
+                    prefs.contains_key(&saved) || prefs.contains_key(&instructions_saved)
+                } else {
+                    self.thread_preference(STYLE, MODES[0]) != MODES[0]
+                        || !self.thread_preference(INSTRUCTIONS, "").is_empty()
+                },
             ),
             REVIEW => (
                 "review guide instructions",
-                !self.preference(REVIEW, "").is_empty(),
+                if scoped {
+                    prefs.contains_key(&saved)
+                } else {
+                    !self.thread_preference(REVIEW, "").is_empty()
+                },
             ),
             _ => (
                 "pull request templates",
-                !self.pref_on("source.templates", true),
+                if scoped {
+                    prefs.contains_key(&saved)
+                } else {
+                    self.thread_preference("source.templates", "true") != "true"
+                },
             ),
         };
         changed.then(|| {
             self.settings_click(format!("reset-{key}"), cx, move |this, _, _| {
                 if key == STYLE {
                     this.preferences.writing_areas.remove(INSTRUCTIONS);
-                    this.state.options.preferences.remove(INSTRUCTIONS);
+                    this.state.options.preferences.remove(&instructions_saved);
                 }
                 this.preferences.writing_areas.remove(key);
-                this.state.options.preferences.remove(key);
+                this.state.options.preferences.remove(&saved);
                 this.save_settings();
             })
             .aria_label(format!("Reset {label} to default"))
@@ -266,7 +340,12 @@ impl Workspace {
     }
 
     pub(super) fn source_writing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mode = self.preference(STYLE, MODES[0]);
+        if self.preferences.hosting.writing_scope != Some(self.preferences.scope) {
+            self.preferences.writing_areas.clear();
+            self.preferences.hosting.open_menu = None;
+            self.preferences.hosting.writing_scope = Some(self.preferences.scope);
+        }
+        let mode = self.thread_preference(STYLE, MODES[0]);
         let desc = match mode {
             "Conventional Commits" => {
                 "Conventional Commit prefixes, with short pull request titles and descriptions."
@@ -281,7 +360,15 @@ impl Workspace {
         let mut first = col().flex_none().child(self.settings_row_with_reset(
             "Commit and pull request writing",
             desc,
-            self.choice(STYLE, mode, &MODES, 224., cx),
+            self.scoped_source_choice(
+                STYLE,
+                mode,
+                &MODES,
+                MODES[0],
+                224.,
+                "Commit and pull request writing",
+                cx,
+            ),
             self.writer_reset(STYLE, cx),
         ));
         if mode == MODES[2] {
@@ -296,18 +383,23 @@ impl Workspace {
         }
         rows.push(self.advanced("source-advanced", "Advanced", cx));
         if self.preferences.expanded.contains("source-advanced") {
-            let on = self.pref_on("source.templates", true);
+            let on = self.thread_preference("source.templates", "true") == "true";
+            let scoped = self.preferences.scope.is_some();
+            let templates_key = self.thread_setting_key("source.templates");
             rows.push(
                 self.settings_row_with_reset(
                     "Follow pull request templates",
                     "Use the repository’s pull request template when it has one.",
-                    self.settings_control("source.templates", cx, move |this, w, cx| {
-                        this.apply_setting(
-                            "source.templates",
-                            if on { "false" } else { "true" },
-                            w,
-                            cx,
-                        )
+                    self.settings_control("source.templates", cx, move |this, _, _| {
+                        if !scoped && !on {
+                            this.state.options.preferences.remove(&templates_key);
+                        } else {
+                            this.state.options.preferences.insert(
+                                templates_key.clone(),
+                                if on { "false" } else { "true" }.into(),
+                            );
+                        }
+                        this.save_settings();
                     })
                     .h(px(18.))
                     .child(self.toggle_track(on)),

@@ -272,9 +272,14 @@ impl Record {
             e.removing_worktrees.insert(path.clone());
             e.busy.insert(self.owner, path.clone());
         }
+        let remove_args: &[&str] = if policy == "Edited tracked files" {
+            &["worktree", "remove", "--force", "--", dest]
+        } else {
+            &["worktree", "remove", "--", dest]
+        };
         let result = self
             .check(&policy)
-            .and_then(|()| workspace::run(&self.repo, "git", &["worktree", "remove", "--", dest]));
+            .and_then(|()| workspace::run(&self.repo, "git", remove_args));
         if result.is_ok() {
             workspace::evict_worktree_watcher(path);
             workspace::invalidate_repo_cache(&self.repo);
@@ -347,10 +352,10 @@ impl Record {
                 .all(|line| line.starts_with("H ") && !line.starts_with("H 160000 ")),
             "The checkout has submodules or hidden index changes."
         );
-        let ignored = if policy == "Any local files" {
-            "--ignored"
-        } else {
-            "--ignored=no"
+        let (ignored, untracked) = match policy {
+            "Any local files" => ("--ignored", "--untracked-files=all"),
+            "Edited tracked files" => ("--ignored=no", "--untracked-files=no"),
+            _ => ("--ignored=no", "--untracked-files=all"),
         };
         let status = run(&[
             "-c",
@@ -358,7 +363,7 @@ impl Record {
             "status",
             "--porcelain=v1",
             ignored,
-            "--untracked-files=all",
+            untracked,
             "--ignore-submodules=none",
             "-z",
         ])?;

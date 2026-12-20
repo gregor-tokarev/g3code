@@ -229,7 +229,18 @@ impl ProviderForm {
         } else if self.provider == "Claude" {
             "claudeAgent".to_string()
         } else {
-            self.provider.to_ascii_lowercase()
+            let clean = self
+                .provider
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("_")
+                .to_ascii_lowercase();
+            if clean.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+                clean
+            } else {
+                format!("provider_{clean}")
+            }
         };
         let suffix = label
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -353,10 +364,6 @@ impl ProviderForm {
             let entry = entries.iter().find(|e| e.id == id.trim()).ok_or_else(|| {
                 anyhow::anyhow!("This agent ID is missing from the ACP Registry.")
             })?;
-            anyhow::ensure!(
-                !self.registry_program.read(cx).value().trim().is_empty(),
-                "Set an executable override for an agent already installed on this environment."
-            );
             return Ok(entry.name.clone());
         }
         anyhow::ensure!(
@@ -417,7 +424,7 @@ impl ProviderForm {
 }
 
 impl Workspace {
-    pub(super) fn show_provider_dialog(
+    pub(in crate::ui) fn show_provider_dialog(
         &mut self,
         more: bool,
         window: &mut Window,
@@ -506,11 +513,11 @@ impl Workspace {
                 .state
                 .providers
                 .iter()
-                .map(|p| {
+                .flat_map(|p| {
                     if p.name == "Claude" {
-                        "claudeAgent".into()
+                        vec![p.name.clone(), "claudeAgent".into()]
                     } else {
-                        p.name.clone()
+                        vec![p.name.clone()]
                     }
                 })
                 .collect(),
@@ -568,6 +575,17 @@ impl Workspace {
         };
         form.error = None;
         if form.step == 0 {
+            if !form.manual
+                && !self
+                    .state
+                    .providers
+                    .iter()
+                    .any(|p| !p.custom && p.name == form.provider)
+            {
+                form.error =
+                    Some("No native driver is installed. Use a local ACP command.".into());
+                return;
+            }
             match form.prepare(cx, &self.preferences.registry) {
                 Ok(label) => form.open_identity(label, window, cx),
                 Err(e) => form.error = Some(e.to_string()),
@@ -604,8 +622,14 @@ impl Workspace {
         let (executable, arguments, driver, auth_method) = if form.manual {
             if form.registry_source {
                 let method = form.auth_method.read(cx).value().trim().to_owned();
+                let program = form.registry_program.read(cx).value().trim().to_owned();
+                let program = if program.is_empty() {
+                    form.registry_id.read(cx).value().trim().to_owned()
+                } else {
+                    program
+                };
                 (
-                    form.registry_program.read(cx).value().trim().to_owned(),
+                    program,
                     vec![],
                     None,
                     (!method.is_empty()).then_some(method),

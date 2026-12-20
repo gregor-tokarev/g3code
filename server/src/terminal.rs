@@ -148,11 +148,23 @@ impl Terminals {
     }
 
     pub fn list(&self, thread: Id) -> Vec<Id> {
-        self.shells
+        let mut ids: Vec<Id> = self
+            .shells
             .keys()
             .filter(|(t, _)| *t == thread)
             .map(|(_, id)| *id)
-            .collect()
+            .collect();
+        #[cfg(unix)]
+        ids.sort_by_cached_key(|id| {
+            let created =
+                std::fs::symlink_metadata(self.directory.join(format!("{thread}_{id}.sock")))
+                    .ok()
+                    .and_then(|meta| meta.created().ok().or_else(|| meta.modified().ok()));
+            (created.is_none(), created, *id)
+        });
+        #[cfg(not(unix))]
+        ids.sort_unstable();
+        ids
     }
     pub fn scrollback(&self, thread: Id, id: Id) -> Result<Event> {
         let state = self

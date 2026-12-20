@@ -32,7 +32,8 @@ enum Focus {
 
 pub(in crate::ui) struct CustomSnooze {
     pub(in crate::ui) origin: Option<sidebar::SnoozeOrigin>,
-    pub(in crate::ui) preset_times: Vec<(String, String)>,
+    pub(in crate::ui) preset_times: Vec<(String, String, Option<i64>)>,
+    twenty_four: bool,
     date: NaiveDate,
     today: NaiveDate,
     // Zero-based indexes for the time columns. Chromium lists 12 before 01.
@@ -53,6 +54,7 @@ impl Default for CustomSnooze {
         Self {
             origin: None,
             preset_times: Vec::new(),
+            twenty_four: false,
             date: initial.date_naive(),
             today: now.date_naive(),
             time: [Some(hour % 12), Some(initial.minute()), Some(pm as u32)],
@@ -66,10 +68,10 @@ impl Default for CustomSnooze {
     }
 }
 
-fn part_label(column: usize, value: Option<u32>) -> String {
+fn part_label(column: usize, value: Option<u32>, twenty_four: bool) -> String {
     match (column, value) {
         (_, None) => "--".into(),
-        (0, Some(0)) => "12".into(),
+        (0, Some(0)) if !twenty_four => "12".into(),
         (2, Some(0)) => "AM".into(),
         (2, Some(_)) => "PM".into(),
         (_, Some(v)) => format!("{v:02}"),
@@ -77,10 +79,34 @@ fn part_label(column: usize, value: Option<u32>) -> String {
 }
 
 impl CustomSnooze {
-    pub(super) fn reset_dialog(&mut self) {
+    fn period(&self, column: usize) -> u32 {
+        if column == 0 && self.twenty_four {
+            24
+        } else {
+            PERIOD[column]
+        }
+    }
+
+    fn time_columns(&self) -> usize {
+        if self.twenty_four { 2 } else { 3 }
+    }
+
+    pub(super) fn reset_dialog(&mut self, twenty_four: bool) {
         let origin = self.origin.take();
+        let now = Local::now();
+        let initial = now + Duration::hours(1);
+        let time = if twenty_four {
+            [Some(initial.hour()), Some(initial.minute()), Some(0)]
+        } else {
+            let (pm, hour) = initial.hour12();
+            [Some(hour % 12), Some(initial.minute()), Some(pm as u32)]
+        };
         *self = Self {
             origin,
+            twenty_four,
+            date: initial.date_naive(),
+            today: now.date_naive(),
+            time,
             ..Self::default()
         };
     }
@@ -101,7 +127,12 @@ impl CustomSnooze {
             now.checked_add_signed(Duration::try_seconds(seconds.ceil() as i64)?)?
         } else {
             let [hour, minute, pm] = self.time;
-            let local = self.date.and_hms_opt(hour? + pm? * 12, minute?, 0)?;
+            let hour = if self.twenty_four {
+                hour?
+            } else {
+                hour? + pm? * 12
+            };
+            let local = self.date.and_hms_opt(hour, minute?, 0)?;
             // Reject missing local times in a DST gap, use the earlier occurrence in a fold.
             Local.from_local_datetime(&local).earliest()?
         };
@@ -125,6 +156,8 @@ impl CustomSnooze {
         use Focus::*;
         let targets: &[Focus] = if self.duration {
             &[Mode, Amount, Unit, Edit, Cancel, Snooze, Close]
+        } else if self.twenty_four {
+            &[Mode, Date, Time(0), Time(1), Edit, Cancel, Snooze, Close]
         } else {
             &[
                 Mode,
@@ -210,10 +243,11 @@ impl CustomSnooze {
     }
 
     fn scroll_clock(&mut self, column: usize, delta: i32) {
+        let period = self.period(column) as i32;
         if let Popup::Clock(ref mut top) = self.popup
             && column < 2
         {
-            top[column] = (top[column] as i32 + delta).rem_euclid(PERIOD[column] as i32) as u32;
+            top[column] = (top[column] as i32 + delta).rem_euclid(period) as u32;
         }
     }
 
@@ -224,14 +258,15 @@ impl CustomSnooze {
     }
 
     fn time_key(&mut self, column: usize, key: &str) -> bool {
-        let period = PERIOD[column];
+        let period = self.period(column);
+        let last_column = self.time_columns() - 1;
         let value = self.time[column].unwrap_or_default();
         match key {
             "left" | "right" => {
                 self.set_focus(Focus::Time(if key == "left" {
                     column.saturating_sub(1)
                 } else {
-                    (column + 1).min(2)
+                    (column + 1).min(last_column)
                 }));
             }
             "up" | "down" => {
@@ -248,25 +283,37 @@ impl CustomSnooze {
                     top[column] = v;
                 }
             }
-            "a" | "p" if column == 2 => self.pick_time(2, Some((key == "p") as u32)),
+            "a" | "p" if !self.twenty_four && column == 2 => {
+                self.pick_time(2, Some((key == "p") as u32))
+            }
             "backspace" | "delete" => self.pick_time(column, None),
             _ if column < 2 && key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => {
                 let d = u32::from(key.as_bytes()[0] - b'0');
                 let prev = self.digit.take();
                 let n = prev.unwrap_or(0) * 10 + d;
-                let n = if n >= [13, 60][column] { d } else { n };
+                let limit = if column == 0 {
+                    if self.twenty_four { 24 } else { 13 }
+                } else {
+                    60
+                };
+                let n = if n >= limit { d } else { n };
                 self.pick_time(
                     column,
-                    if column == 0 && n == 0 {
+                    if !self.twenty_four && column == 0 && n == 0 {
                         None
                     } else {
                         Some(n % period)
                     },
                 );
-                if prev.is_none() && d <= [1, 5][column] {
+                let max_first = if column == 0 {
+                    if self.twenty_four { 2 } else { 1 }
+                } else {
+                    5
+                };
+                if prev.is_none() && d <= max_first {
                     self.digit = Some(d);
                 } else {
-                    self.set_focus(Focus::Time(column + 1));
+                    self.set_focus(Focus::Time((column + 1).min(last_column)));
                 }
             }
             _ => return false,
@@ -317,6 +364,7 @@ impl Workspace {
             q.set_value((current + delta).max(0.).to_string(), window, cx);
             q.focus(window, cx);
         });
+        self.custom_snooze.error = None;
         self.custom_snooze.set_focus(Focus::Amount);
         cx.notify();
     }
@@ -335,7 +383,15 @@ impl Workspace {
         }
         if key == "escape" {
             if state.popup == Popup::Closed {
-                self.act(Act::Dismiss, window, cx);
+                if matches!(
+                    self.back_menu.last(),
+                    Some((Menu::Palette | Menu::PaletteThread(..), _))
+                ) && let Some(menu) = self.menu
+                {
+                    self.pop_palette(menu, true, window, cx);
+                } else {
+                    self.act(Act::Dismiss, window, cx);
+                }
             } else {
                 match state.popup {
                     Popup::Calendar(_) => state.set_focus(Focus::Date),
@@ -558,7 +614,8 @@ impl Workspace {
         );
         let focused = state.popup == Popup::Closed && matches!(state.focus, Some(Focus::Time(_)));
         let mut time = self.snooze_input(focused).pl(px(11.)).pr(px(7.));
-        for (i, part) in state.time.iter().enumerate() {
+        for i in 0..state.time_columns() {
+            let part = state.time[i];
             if i == 1 {
                 time = time.child(":");
             }
@@ -574,7 +631,7 @@ impl Workspace {
                 .when(focused && state.focus == Some(Focus::Time(i)), |s| {
                     s.bg(rgb(0x99c8ff)).text_color(rgb(0x141414))
                 })
-                .child(part_label(i, *part)),
+                .child(part_label(i, part, state.twenty_four)),
             );
         }
         time = time
@@ -678,8 +735,8 @@ impl Workspace {
             .when_some(state.error, |r, msg| {
                 r.child(
                     div()
-                        .text_size(px(16.))
-                        .line_height(px(24.))
+                        .text_size(px(14.))
+                        .line_height(px(20.))
                         .text_color(rgb(if self.state.options.light {
                             0xb91c1c
                         } else {
@@ -989,6 +1046,8 @@ impl Workspace {
         let light = self.state.options.light;
         let fg = rgb(if light { 0x222222 } else { 0xffffff });
         let bg = rgb(if light { 0xffffff } else { 0x3b3b3b });
+        let columns = self.custom_snooze.time_columns();
+        let width = if columns == 2 { 116. } else { 172. };
         let mut clock = self
             .snooze_popup("snooze-clock")
             .font_family(if cfg!(target_os = "linux") {
@@ -996,7 +1055,7 @@ impl Workspace {
             } else {
                 "Arial"
             })
-            .w(px(172.))
+            .w(px(width))
             .h(px(260.))
             .p(px(3.))
             .gap(px(4.))
@@ -1004,7 +1063,8 @@ impl Workspace {
             .bg(bg)
             .border_color(rgb(0x858585))
             .text_color(fg);
-        for i in 0..3 {
+        for i in 0..columns {
+            let period = self.custom_snooze.period(i);
             let mut column = col()
                 .id(("snooze-time-column", i))
                 .w(px(52.))
@@ -1018,8 +1078,8 @@ impl Workspace {
                         cx.notify();
                     }
                 }));
-            for j in 0..PERIOD[i].min(7) {
-                let value = (first[i] + j) % PERIOD[i];
+            for j in 0..period.min(7) {
+                let value = (first[i] + j) % period;
                 let selected = self.custom_snooze.time[i] == Some(value);
                 column = column.child(
                     self.snooze_button(format!("clock-{i}-{j}"), cx, move |s| {
@@ -1039,7 +1099,7 @@ impl Workspace {
                     .when(!selected, |r| {
                         r.hover(|s| s.bg(rgb(if light { 0xeeeeee } else { 0x555555 })))
                     })
-                    .child(part_label(i, Some(value))),
+                    .child(part_label(i, Some(value), self.custom_snooze.twenty_four)),
                 );
             }
             clock = clock.child(column);

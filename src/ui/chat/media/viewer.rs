@@ -313,16 +313,15 @@ impl Workspace {
             .on_scroll(cx.listener(|this, e: &ScrollEvent, w, cx| {
                 if let Some(m) = &mut this.media {
                     let delta = e.delta.pixel_delta(px(40.));
-                    if e.modifiers.control {
-                        m.zoom_to(
-                            w,
-                            m.viewer.zoom * (unscale_px(delta.y) * 0.01).exp(),
-                            Some(e.position),
-                        );
-                    } else {
-                        m.pan(w, point(-unscale_px(delta.x), -unscale_px(delta.y)));
+                    let dy = unscale_px(delta.y);
+                    if dy != 0. {
+                        let factor = if e.modifiers.control { 0.01 } else { 0.002 };
+                        m.zoom_to(w, m.viewer.zoom * (dy * factor).exp(), Some(e.position));
+                        cx.notify();
+                    } else if delta.x != px(0.) && m.viewer.zoom > 1. {
+                        m.pan(w, point(-unscale_px(delta.x), 0.));
+                        cx.notify();
                     }
-                    cx.notify();
                 }
                 cx.stop_propagation();
             }))

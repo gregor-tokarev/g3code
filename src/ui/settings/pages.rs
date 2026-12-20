@@ -81,25 +81,83 @@ impl Workspace {
             );
         }
         if rows.is_empty() {
-            rows.push(
+            let hint_card = |icon_name: &'static str, title: &'static str, detail: &'static str| {
                 col()
-                    .p(px(16.))
-                    .py(px(12.))
-                    .gap(px(6.))
+                    .flex_1()
+                    .min_w(px(180.))
+                    .p(px(14.))
+                    .gap(px(4.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(self.settings_line())
+                    .bg(self.surface())
                     .child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .font_weight(weight())
-                            .child(icon("archive").size(px(14.)))
-                            .child("No archived threads"),
+                            .child(icon(icon_name).size(px(14.)).text_color(self.dim()))
+                            .child(title),
                     )
                     .child(
                         small()
                             .line_height(px(18.))
                             .text_color(self.dim())
-                            .child("Archived threads will appear here."),
-                    ),
-            );
+                            .child(detail),
+                    )
+            };
+            let empty = col()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .pt(px(88.))
+                .pb(px(32.))
+                .gap(px(16.))
+                .child(
+                    row()
+                        .size(px(44.))
+                        .justify_center()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(self.settings_line())
+                        .bg(self.surface())
+                        .child(icon("archive").size(px(20.)).text_color(self.fg())),
+                )
+                .child(
+                    col()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("No archived threads"),
+                        )
+                        .child(
+                            div()
+                                .text_color(self.dim())
+                                .text_center()
+                                .child("Threads you archive stay here and can be restored at any time."),
+                        ),
+                )
+                .child(
+                    row()
+                        .mt(px(4.))
+                        .w_full()
+                        .max_w(px(440.))
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(hint_card(
+                            "archive",
+                            "Archive a thread",
+                            "From its menu in the sidebar.",
+                        ))
+                        .child(hint_card(
+                            "check-check",
+                            "Settled threads",
+                            "Cleared from Settled.",
+                        )),
+                );
+            return vec![self.scope_row(false, cx), empty];
         }
         vec![
             self.scope_row(false, cx),

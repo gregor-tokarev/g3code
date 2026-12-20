@@ -417,28 +417,18 @@ impl Workspace {
             .p(px(5.))
             .bg(self.surface())
             .gap(px(4.));
-        for (index, text) in [
-            "Provider",
-            "Identity",
-            if manual && wizard.registry_source {
-                "Sign in"
-            } else {
-                "Config"
-            },
-        ]
-        .iter()
-        .enumerate()
-        .take(if manual && !wizard.registry_source {
-            2
-        } else {
-            3
-        }) {
+        for (index, text) in ["Provider", "Identity", "Config"]
+            .iter()
+            .enumerate()
+            .take(if manual { 2 } else { 3 })
+        {
+            let blocked = step == 0 && !manual && !built_in && index > 0;
             tabs = tabs.child(
                 self.settings_control(
                     format!("provider-step-{index}"),
                     cx,
                     move |this, win, cx| {
-                        if pending || index == step {
+                        if pending || index == step || blocked {
                             return;
                         }
                         if index < step {
@@ -462,6 +452,7 @@ impl Workspace {
                         }
                     },
                 )
+                .when(blocked, |s| s.opacity(0.5).cursor_default())
                 .when(index == 0, |s| s.track_focus(&wizard.first_step))
                 .aria_label(*text)
                 .when(!phone, |s| s.justify_start())
@@ -672,7 +663,7 @@ impl Workspace {
                     let width = if window.viewport_size().width < px(560.) {
                         (unscale_px(window.viewport_size().width) - 72.).max(0.)
                     } else {
-                        224.
+                        264.
                     };
                     let key = "wizard-compaction";
                     let focused = self
@@ -861,7 +852,7 @@ impl Workspace {
                 )
             })
             .child(
-                self.settings_click("use-provider", cx, move |this, win, cx| {
+                self.settings_control("use-provider", cx, move |this, win, cx| {
                     if manual || step > 0 || (built_in && !codex) {
                         this.provider_advance(win, cx);
                     } else if codex {
@@ -877,6 +868,7 @@ impl Workspace {
                 .px(px(10.))
                 .text_color(rgb(0xffffff))
                 .bg(self.settings_accent())
+                .hover(|s| s.bg(self.settings_accent().opacity(0.9)))
                 .child(if pending {
                     "Adding…".to_string()
                 } else if step == 2 || (manual && step == 1) {
@@ -1112,6 +1104,8 @@ impl Workspace {
                 self.settings_click("new-provider", cx, |this, w, cx| {
                     this.show_provider_dialog(false, w, cx)
                 })
+                .aria_label("Add provider")
+                .tooltip(|w, cx| kit::component::tooltip::Tooltip::new("Add provider").build(w, cx))
                 .size(px(28.))
                 .child(icon("plus").size(px(14.))),
             )
@@ -1198,8 +1192,12 @@ impl Workspace {
                         .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
                         .aria_label(format!("Select {name}"))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
+                            if this.preferences.runtime.name != id {
+                                this.commit_runtime_fields(cx);
+                                this.focus.focus(w, cx);
+                            }
                             this.preferences.provider = Some(id.clone());
                             cx.notify();
                         }))
@@ -1237,7 +1235,7 @@ impl Workspace {
                                                     ),
                                                 )
                                                 .when_some(
-                                                    p.version.as_deref().filter(|_| enabled),
+                                                    p.version.as_deref(),
                                                     |r, v| {
                                                         r.child(
                                                             self.provider_version(v)
@@ -1323,7 +1321,7 @@ impl Workspace {
                                 .to_owned(),
                         ))
                         .child(spacer())
-                        .when_some(p.version.as_deref().filter(|_| enabled), |row, v| {
+                        .when_some(p.version.as_deref(), |row, v| {
                             row.child(self.provider_version(v))
                         })
                         .when(enabled && can_update && p.health.latest.is_some(), |s| {

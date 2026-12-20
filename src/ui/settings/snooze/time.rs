@@ -35,6 +35,8 @@ impl Workspace {
         let Some(preset) = self.snooze_presets().get(index).copied() else {
             return false;
         };
+        let twenty_four = self.uses_24_hour_clock();
+        let max_part = if twenty_four { 1 } else { 2 };
         let time = preset.time;
         let previous = self.preferences.snooze_digit.take();
         let mut advance = false;
@@ -43,7 +45,7 @@ impl Workspace {
                 if key == "left" && part > 0 {
                     w.focus_prev(cx);
                 }
-                if key == "right" && part < 2 {
+                if key == "right" && part < max_part {
                     w.focus_next(cx);
                 }
                 return true;
@@ -58,7 +60,7 @@ impl Workspace {
                     _ => time + Duration::hours(12),
                 }
             }
-            "a" | "p" if part == 2 => time
+            "a" | "p" if !twenty_four && part == 2 => time
                 .with_hour(time.hour() % 12 + if key == "p" { 12 } else { 0 })
                 .unwrap(),
             _ if part < 2 && key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => {
@@ -66,15 +68,23 @@ impl Workspace {
                 let first =
                     previous.filter(|(h, _, at)| h == focus && at.elapsed().as_millis() < 1000);
                 let number = first.as_ref().map_or(digit, |(_, n, _)| n * 10 + digit);
-                let max = if part == 0 { 12 } else { 59 };
+                let max = if part == 0 {
+                    if twenty_four { 23 } else { 12 }
+                } else {
+                    59
+                };
                 let number = if number > max { digit } else { number };
                 advance = first.is_some() || number > max / 10;
-                if part == 0 && number == 0 {
+                if part == 0 && !twenty_four && number == 0 {
                     self.preferences.snooze_digit = Some((focus.clone(), 0, Instant::now()));
                     return true;
                 }
                 let next = if part == 0 {
-                    time.with_hour(time.hour() / 12 * 12 + number % 12)
+                    if twenty_four {
+                        time.with_hour(number)
+                    } else {
+                        time.with_hour(time.hour() / 12 * 12 + number % 12)
+                    }
                 } else {
                     time.with_minute(number)
                 };
@@ -98,19 +108,24 @@ impl Workspace {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let twenty_four = self.uses_24_hour_clock();
         let mut parts =
             row()
                 .pl(px(9.))
                 .text_size(px(if self.preferences.phone { 16. } else { 14. }));
         let mut active = false;
-        for (i, (name, text)) in [
-            ("hour", time.format("%I").to_string()),
+        let mut segments = vec![
+            (
+                "hour",
+                time.format(if twenty_four { "%H" } else { "%I" })
+                    .to_string(),
+            ),
             ("minute", time.format("%M").to_string()),
-            ("period", time.format("%p").to_string()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        if !twenty_four {
+            segments.push(("period", time.format("%p").to_string()));
+        }
+        for (i, (name, text)) in segments.into_iter().enumerate() {
             let id: SharedString = format!("snooze-{name}-{index}").into();
             let focus = self.preferences.discovery.control(&id, cx);
             let selected = focus.is_focused(w);
@@ -180,14 +195,16 @@ impl Workspace {
                     .child(icon("clock").size(px(14.)).text_color(self.fg()))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         trigger.focus(w, cx);
-                        this.preferences.snooze_clock =
-                            Some((index, scheduled::Clock::for_time(time)));
+                        this.preferences.snooze_clock = Some((
+                            index,
+                            scheduled::Clock::for_time(time, this.uses_24_hour_clock()),
+                        ));
                         cx.stop_propagation();
                         cx.notify();
                     })),
             );
         if let Some((_, clock)) = clock {
-            value.child(self.time_picker(clock, false, false, w, cx))
+            value.child(self.time_picker(clock, false, twenty_four, w, cx))
         } else {
             value
         }

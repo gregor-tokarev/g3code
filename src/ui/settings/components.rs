@@ -42,7 +42,7 @@ fn chat_menu(key: &str) -> bool {
 
 pub(super) fn row_select(key: &str) -> bool {
     // Navigation entries is a menu of checkboxes, not a single-choice select.
-    chat_menu(key)
+    chat_diff_menu(key)
         || appearance_menu(key)
         || key == "runtime-auth"
         || general_menu(key) && key != "navigation"
@@ -57,8 +57,10 @@ fn chat_diff_control(key: &str) -> bool {
         || matches!(
             key,
             "rich-text"
+                | "resize-image-attachments"
                 | "advanced-chat"
                 | "skills"
+                | "open-threads-at-last-user-message"
                 | "reader-title"
                 | "space"
                 | "proactive-diff"
@@ -499,12 +501,16 @@ impl Workspace {
                             | "confirm-archive"
                             | "confirm-delete"
                             | "confirm-terminal"
+                            | "usage-limits-show-used"
                     )
             }
             _ => false,
         };
-        let sidebar =
-            id.starts_with("settings-") || matches!(id.as_ref(), "find-settings" | "clear-search");
+        let sidebar = id.starts_with("settings-")
+            || matches!(
+                id.as_ref(),
+                "find-settings" | "clear-search" | "close-compact-search"
+            );
         let navigation = sidebar || matches!(id.as_ref(), "close-settings" | "connect");
         let nav_inset = if id == "close-settings" { 2. } else { 0. };
         let control = (pane || navigation).then(|| self.preferences.discovery.control(&id, cx));
@@ -568,8 +574,10 @@ impl Workspace {
                 )
             })
             .when(reset.is_some(), |s| {
-                let retained = matches!(self.settings, Some("General" | "Chat" | "Appearance"))
-                    && control == self.preferences.nav_focus;
+                let retained = matches!(
+                    self.settings,
+                    Some("General" | "Chat" | "Diffs & pull requests" | "Appearance")
+                ) && control == self.preferences.nav_focus;
                 self.usage_hint(
                     s.when_else(
                         retained,
@@ -1154,7 +1162,7 @@ impl Workspace {
                 cx,
                 toggle_picker,
             )
-            .when(!general_menu(key) && !appearance_menu(key), |s| {
+            .when(!general_menu(key) && !appearance_menu(key) && !is_scope, |s| {
                 s.hover(|s| s.bg(self.over()))
             })
             .w(px(width))
@@ -1222,7 +1230,14 @@ impl Workspace {
             button = button.capture_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
                 let labels: Vec<_> = options
                     .iter()
-                    .map(|s| this.choice_label(key, s).to_lowercase())
+                    .map(|s| {
+                        let visible = if key == "diff-layout" && s == "Side by side" {
+                            "Split"
+                        } else {
+                            s.as_str()
+                        };
+                        this.choice_label(key, visible).to_lowercase()
+                    })
                     .collect();
                 if let Some(i) =
                     this.preferences
@@ -1267,8 +1282,15 @@ impl Workspace {
             }));
         }
         if key == "diff-colors" {
+            let light = self.state.options.light;
             let colors = if self.state.options.accessible_diff {
-                [0x509cff, 0xf79a2e]
+                if light {
+                    [0x2563eb, 0xea580c]
+                } else {
+                    [0x509cff, 0xf79a2e]
+                }
+            } else if light {
+                [0xdc2626, 0x059669]
             } else {
                 [0xff424a, 0x00b786]
             };
@@ -1550,8 +1572,8 @@ impl Workspace {
                         }
                         this.apply_setting(key, &name, win, cx)
                     })
-                    .when(!follow_pointer, |s| s.hover(move |s| s.bg(bg)))
                     .when(searchable, |s| s.hover(move |s| s.bg(selected_bg)))
+                    .when(!searchable && !follow_pointer, |s| s.hover(move |s| s.bg(bg)))
                     .when(follow_pointer, |s| {
                         s.on_hover(cx.listener(move |this, over: &bool, window, cx| {
                             let Some(picker) =
@@ -1820,6 +1842,7 @@ impl Workspace {
         self.preferences.inputs.remove("settle-days");
         self.preferences.inputs.remove("worktree-prefix");
         self.preferences.branch_instructions = None;
+        self.preferences.writing_areas.clear();
         self.preferences.cleanup = Default::default();
         self.preferences.default_source = None;
         self.preferences.title_instructions = None;
@@ -1870,6 +1893,9 @@ impl Workspace {
             };
             let changed = self.preferences.scope.map(|id| self.project_group_id(id)) != scope;
             self.restore_scope_focus(win, cx);
+            if changed {
+                self.flush_scoped_inputs(win, cx);
+            }
             self.select_scope(scope);
             // A different scope replaces the settings page in the desktop.
             // Enter must not reopen the old trigger after that navigation.
@@ -1972,6 +1998,11 @@ impl Workspace {
             | "branch-naming"
             | "branch-name-instructions"
             | "worktree-prefix"
+            | "source.style"
+            | "source.instructions"
+            | "source.templates"
+            | "source.guide-instructions"
+            | "source.merge-method"
                 if self.preferences.scope.is_some() =>
             {
                 saved_key = self.thread_setting_key(key);
@@ -1987,6 +2018,7 @@ impl Workspace {
                     saved_value = locale::code(value).to_owned();
                 }
             }
+            "shared-panel-width" if on => self.seed_shared_panel_width(),
             "notifications" => self.state.options.system_notifications = value != "Off",
             "quit-shortcut" => self.cancel_quit_hint(),
             "toasts" => self.state.options.in_app_notifications = on,

@@ -1,11 +1,125 @@
 use super::*;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static COMPOSER_MENU_SOURCE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+fn composer_menu_source() -> Option<&'static str> {
+    COMPOSER_MENU_SOURCE.with(Cell::get)
+}
+
+fn set_composer_menu_source(source: Option<&'static str>) {
+    COMPOSER_MENU_SOURCE.with(|cell| cell.set(source));
+}
+
+fn composer_menu_command(menu: Menu) -> Option<&'static str> {
+    match menu {
+        Menu::Models => Some("composer.model"),
+        Menu::Effort => Some("composer.effort"),
+        Menu::Permissions => Some("composer.permissions"),
+        Menu::Branches => Some("composer.branch"),
+        Menu::DraftWorkspace | Menu::Git => Some("composer.workspace"),
+        Menu::DraftHost => Some("composer.host"),
+        _ => None,
+    }
+}
+
+fn composer_on_edge(input: &TextareaState, top: bool) -> bool {
+    let range = input.selected_range();
+    if !range.is_empty() {
+        return false;
+    }
+    let text = input.value();
+    if text.is_empty() {
+        return true;
+    }
+    let caret = range.start.min(text.len());
+    if top {
+        if text[..caret].contains('\n') {
+            return false;
+        }
+        match (
+            input.range_to_bounds(&(caret..caret)),
+            input.range_to_bounds(&(0..0)),
+        ) {
+            (Some(caret_bounds), Some(start_bounds)) => {
+                (caret_bounds.origin.y - start_bounds.origin.y).abs() < raw_px(1.)
+            }
+            (Some(_), None) => false,
+            _ => true,
+        }
+    } else {
+        if text[caret..].contains('\n') {
+            return false;
+        }
+        let end = text.len();
+        match (
+            input.range_to_bounds(&(caret..caret)),
+            input.range_to_bounds(&(end..end)),
+        ) {
+            (Some(caret_bounds), Some(end_bounds)) => {
+                (caret_bounds.origin.y - end_bounds.origin.y).abs() < raw_px(1.)
+            }
+            (Some(_), None) => false,
+            _ => true,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_linux_x11_files(start: &std::path::Path) -> anyhow::Result<Option<Vec<PathBuf>>> {
+    let program = if std::path::Path::new("/usr/bin/zenity").is_file() {
+        "/usr/bin/zenity"
+    } else {
+        "zenity"
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args([
+        "--file-selection",
+        "--multiple",
+        "--separator=\n",
+        "--title=Attach",
+        "--ok-label=Open",
+    ]);
+    if start.is_dir() {
+        cmd.arg(format!("--filename={}/", start.display()));
+    }
+    let result = cmd
+        .env_remove("G3_TOKEN")
+        .env_remove("G3_READ_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env("GDK_BACKEND", "x11")
+        .env("GTK_USE_PORTAL", "0")
+        .env("GDK_DEBUG", "no-portals")
+        .output()?;
+    if result.status.code() == Some(1) {
+        return Ok(None);
+    }
+    anyhow::ensure!(result.status.success(), "Could not open the file picker");
+    let stdout = String::from_utf8(result.stdout)?;
+    let paths: Vec<PathBuf> = stdout
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    Ok((!paths.is_empty()).then_some(paths))
+}
 
 pub(super) struct QuitPress {
     started: Instant,
     down: bool,
     hold: bool,
     hint: String,
+    _timer: Task<()>,
+}
+
+impl QuitPress {
+    pub(super) fn hint(&self) -> &str {
+        &self.hint
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -270,10 +384,8 @@ impl Workspace {
             self.toggle_legacy_models(window, cx);
             return;
         }
-        let opens_settings = matches!(
-            action,
-            A::Settings(_) | A::Setting(..) | A::ProjectSettings(_)
-        );
+        let opens_settings = matches!(action, A::Settings(page) if page != "Create theme")
+            || matches!(action, A::Setting(..) | A::ProjectSettings(_));
         if self.finding_thread() {
             self.highlight = None;
             self.find = if opens_settings {
@@ -317,29 +429,28 @@ impl Workspace {
         }
         let side = self.model_picker.side.take().filter(|_| previous.is_some());
         if let (Some(menu), Act::Menu(next)) = (previous, &action) {
-            // A submenu can search the full palette, including another submenu.
-            // Save the query with its level so Back can unwind that route.
-            let filter = if matches!(menu, Menu::Palette | Menu::PaletteThread(..)) {
-                self.query.read(cx).value().to_string()
+            if matches!(menu, Menu::Projects | Menu::FilterProjects) && *next == Menu::AddProject {
+                self.back_menu.clear();
+                self.project_sources.source_filter.clear();
             } else {
-                if menu == Menu::AddProject
-                    && matches!(
-                        *next,
-                        Menu::Field(Field::Create | Field::Clone(_) | Field::Project)
-                    )
-                {
-                    self.project_sources.source_filter = self.query.read(cx).value().to_string();
-                }
-                String::new()
-            };
-            let parent = if matches!(menu, Menu::Projects | Menu::FilterProjects)
-                && *next == Menu::AddProject
-            {
-                Menu::Palette
-            } else {
-                menu
-            };
-            self.back_menu.push((parent, filter));
+                // A submenu can search the full palette, including another submenu.
+                // Save the query with its level so Back can unwind that route.
+                let filter = if matches!(menu, Menu::Palette | Menu::PaletteThread(..)) {
+                    self.query.read(cx).value().to_string()
+                } else {
+                    if menu == Menu::AddProject
+                        && matches!(
+                            *next,
+                            Menu::Field(Field::Create | Field::Clone(_) | Field::Project)
+                        )
+                    {
+                        self.project_sources.source_filter =
+                            self.query.read(cx).value().to_string();
+                    }
+                    String::new()
+                };
+                self.back_menu.push((menu, filter));
+            }
         } else if !matches!(action, Act::MenuBack) {
             self.back_menu.clear();
             self.project_sources.source_filter.clear();
@@ -366,12 +477,15 @@ impl Workspace {
         } else if detail_git && matches!(action, A::Dismiss) && window.last_input_was_keyboard() {
             self.area_focus.details.focus(window, cx);
         } else if matches!(previous, Some(Menu::Palette | Menu::Files | Menu::Contents))
-            && matches!(
+            && (matches!(
                 action,
                 A::Jump(..)
                     | A::Work(WorkspaceAction::Read(_))
                     | A::Menu(Menu::Files | Menu::Contents | Menu::Palette)
-            )
+            ) || (matches!(action, A::Dismiss)
+                && (self.inbox.is_some()
+                    || self.workflows.is_some()
+                    || self.settings.is_some())))
             && let Some(origin) = self
                 .area_focus
                 .palette_return
@@ -459,6 +573,10 @@ impl Workspace {
         self.toast = None;
         self.project_warning = None;
         self.recording = None;
+        set_composer_menu_source(match &action {
+            A::Menu(menu) | A::SideControl(_, menu) => composer_menu_command(*menu),
+            _ => None,
+        });
         if matches!(action, A::Dismiss) {
             self.thread_selection.dismiss();
         }
@@ -505,12 +623,6 @@ impl Workspace {
                 if !matches!(previous, Some(Menu::Palette | Menu::Appearance)) {
                     self.temporary_notice(format!("Appearance: {mode}"), cx);
                 }
-            }
-            A::Menu(menu @ (Menu::Themes | Menu::Appearance | Menu::AddProject))
-                if previous.is_none() =>
-            {
-                self.back_menu.push((Menu::Palette, String::new()));
-                self.show_menu(menu, window, cx);
             }
             A::Triage => {
                 self.create_draft(None, None, Some(InitialDraft { pull:None,text: "Help me investigate a G3 Code problem. Ask me what happened and how to reproduce it. Draft an issue for review before posting anything.\n\n".into(), source: None }));
@@ -601,18 +713,31 @@ impl Workspace {
                 self.resume_find(window, cx);
             }
             A::Jump(path, line) => {
-                self.jump = Some(path.clone());
-                self.jump_line = line;
-                self.workspace(WorkspaceAction::Read(path));
+                if self
+                    .selected
+                    .is_some_and(|id| self.jump_in_open_document(id, &path, line, window, cx))
+                {
+                    self.jump = None;
+                } else {
+                    self.jump = Some(path.clone());
+                    self.jump_line = line;
+                    self.workspace(WorkspaceAction::Read(path));
+                }
             }
             A::Filter(filter) => {
                 self.project_filter = filter.into_iter().collect();
+                self.save_project_filter();
                 if self.sidebar_drawer {
                     self.focus.focus(window, cx);
                 }
             }
-            A::Workflows => self.open_workflows(window, cx),
+            A::Workflows => {
+                self.forward.clear();
+                self.open_workflows(window, cx);
+            }
             A::Inbox(pulls) => {
+                self.forward.clear();
+                self.settings = None;
                 self.leave_workflows();
                 self.open_inbox(pulls, window, cx);
             }
@@ -636,6 +761,7 @@ impl Workspace {
             }
             A::Sidebar => self.sidebar = !self.sidebar,
             A::Home => {
+                self.settings = None;
                 if let Some(project) = self.home_project() {
                     self.new_thread(Some(project), window, cx);
                 } else {
@@ -647,8 +773,9 @@ impl Workspace {
             A::PinProject(id) => self.toggle_project_pin(id),
             A::FocusArea(forward) => self.focus_area(forward, window, cx),
             A::Settle(id, true) => {
-                if self.guard_document(id, window, cx) {
-                    self.organize_thread(id, Section::Settled, None, true);
+                let leave = !matches!(previous, Some(Menu::Title(_) | Menu::Header(_)));
+                if !leave || self.guard_document(id, window, cx) {
+                    self.organize_thread(id, Section::Settled, None, leave);
                 }
             }
             A::Request(Request::Edit(id, Edit::Organize(Section::Snoozed, wake)))
@@ -665,7 +792,10 @@ impl Workspace {
                 self.submit_organization(id, Edit::Unpin, false)
             }
             A::Request(Request::Edit(id, Edit::Organize(section, wake))) => {
-                let leave = section == Section::Snoozed && self.selected == Some(id);
+                let from_header = matches!(previous, Some(Menu::Title(_) | Menu::Header(_)));
+                let leave = self.selected == Some(id)
+                    && (section == Section::Archived
+                        || (section == Section::Snoozed && !from_header));
                 if !leave || self.guard_document(id, window, cx) {
                     self.organize_thread(id, section, wake, leave);
                 }
@@ -683,6 +813,13 @@ impl Workspace {
                 self.open_project_settings(id, window, cx);
                 if let Some(Menu::Thread(thread)) = previous {
                     self.area_focus.settings_row = Some((thread, cx.focus_handle()));
+                }
+            }
+            A::Settings("Create theme") => {
+                if self.theme_editor_open() {
+                    self.dismiss_theme_layer(window, cx);
+                } else {
+                    self.new_theme(window, cx);
                 }
             }
             A::Settings(page) => {
@@ -724,11 +861,20 @@ impl Workspace {
             A::Menu(menu @ Menu::Field(Field::Model | Field::Attach | Field::AttachFolder)) => {
                 self.composer_menu(menu, side, window, cx)
             }
+            A::Menu(Menu::Branches | Menu::DraftWorkspace)
+                if self.current().is_none_or(|t| t.project.is_none())
+                    || self.status.branch.is_empty() =>
+            {
+                set_composer_menu_source(None);
+            }
             A::Menu(menu) => self.show_menu(menu, window, cx),
             A::New(project)
                 if previous == Some(Menu::Projects)
                     && self.current().is_some_and(|t| t.project == project) => {}
-            A::New(project) => self.new_thread(project, window, cx),
+            A::New(project) => {
+                self.settings = None;
+                self.new_thread(project, window, cx);
+            }
             A::HostOpen(id) => self.switch_host(id, None, window, cx),
             A::HostProject(id, p)
                 if previous == Some(Menu::Projects) && self.current().is_some_and(|t| t.unsent) =>
@@ -769,22 +915,29 @@ impl Workspace {
                 {
                     self.new_thread((!id.is_nil()).then_some(*id), window, cx);
                 } else if !self.other_hosts(cx).is_empty() {
-                    self.back_menu.push((Menu::Palette, String::new()));
                     self.show_menu(Menu::NewThread, window, cx);
                 } else if projects.is_empty() {
                     if self.selected.is_some() {
                         self.new_thread(None, window, cx);
+                    } else {
+                        self.show_menu(Menu::NewThread, window, cx);
                     }
                 } else if let [id] = projects.as_slice() {
                     self.new_thread((!id.is_nil()).then_some(*id), window, cx);
                 } else {
-                    self.back_menu.push((Menu::Palette, String::new()));
                     self.show_menu(Menu::NewThread, window, cx);
                 }
             }
             A::OpenMatch(hit) => {
+                self.settings = None;
+                let target = hit.thread;
                 self.open_message_match(hit.thread, hit.message, hit.query, window, cx);
-                if self.finding_thread() && self.selected == Some(hit.thread) {
+                if self.selected == Some(target)
+                    && let Some(saved) = self.model_history.draft_permission(target)
+                {
+                    self.selection.permission = saved.permission.clone();
+                }
+                if self.finding_thread() && self.selected == Some(target) {
                     self.query.update(cx, |field, cx| {
                         field.focus(window, cx);
                         field.select_all(window, cx);
@@ -794,13 +947,25 @@ impl Workspace {
             A::Open(id) => {
                 self.settings = None;
                 self.select(id, true, window, cx);
+                if self.selected == Some(id)
+                    && let Some(saved) = self.model_history.draft_permission(id)
+                {
+                    self.selection.permission = saved.permission.clone();
+                }
             }
             A::Back | A::Forward => {
-                if self.inbox.is_some() || self.workflows.is_some() {
-                    self.act(Act::InboxBack, window, cx);
-                    return;
-                }
                 let back = matches!(action, A::Back);
+                if self.inbox.is_some() || self.workflows.is_some() {
+                    if back {
+                        self.act(Act::InboxBack, window, cx);
+                        return;
+                    }
+                    if self.forward.is_empty() {
+                        return;
+                    }
+                    self.leave_workflows();
+                    self.inbox = None;
+                }
                 let history = if back {
                     &mut self.back
                 } else {
@@ -821,6 +986,11 @@ impl Workspace {
                     }
                     if let Some(id) = target {
                         self.select(id, false, window, cx);
+                        if self.selected == Some(id)
+                            && let Some(saved) = self.model_history.draft_permission(id)
+                        {
+                            self.selection.permission = saved.permission.clone();
+                        }
                     } else {
                         self.open_home(false, window, cx);
                     }
@@ -862,28 +1032,12 @@ impl Workspace {
                     self.request(Request::Edit(id, edit));
                 }
             }
-            A::Request(req @ Request::Edit(id, Edit::Rewind(_) | Edit::RewindWithFiles { .. })) => {
-                if self.selected != Some(id)
-                    || !self.composer.read(cx).value().is_empty()
-                    || self.replies.contains_key(&id)
-                    || self.attachments.get(&id).is_some_and(|v| !v.is_empty())
-                {
-                    self.toast = Some(
-                        "Stash or discard your draft and attachments before rewinding.".into(),
-                    );
-                } else {
-                    if self.waiting_for_rewind(id, cx) {
-                        return;
-                    }
-                    self.save_draft();
-                    match self.client.send(req) {
-                        Ok(key) => {
-                            self.rewinding.insert(key, id);
-                        }
-                        Err(e) => self.toast = Some(e.to_string()),
-                    }
-                }
-            }
+            A::Request(
+                req @ Request::Edit(
+                    id,
+                    Edit::Rewind(key) | Edit::RewindWithFiles { key, .. },
+                ),
+            ) => self.rewind_thread(id, key, req, cx),
             A::Request(req @ Request::Edit(id, Edit::PlanWorktree(Some(_))))
                 if self.current().is_some_and(|t| {
                     t.id == id
@@ -1007,14 +1161,63 @@ impl Workspace {
             A::Browse(_) | A::BrowseFolder => {
                 let project = matches!(action, A::Browse(true));
                 let folder = matches!(action, A::BrowseFolder);
-                let paths = cx.prompt_for_paths(PathPromptOptions {
-                    files: !project && !folder,
-                    directories: project || folder,
-                    multiple: !project && !folder,
-                    prompt: Some(if project { "Add project" } else { "Attach" }.into()),
-                });
                 let selected = side.or(self.selected).map(|id| self.queue_owner(id));
+                #[cfg(target_os = "linux")]
+                let native = {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let parent = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+                        Ok(RawWindowHandle::Xcb(h)) => h.window.get(),
+                        Ok(RawWindowHandle::Xlib(h)) => h.window as u32,
+                        _ => 0,
+                    };
+                    let start = self
+                        .current()
+                        .map(|t| t.cwd.clone())
+                        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                        .unwrap_or_default();
+                    if project || folder {
+                        Some(cx.background_executor().spawn(async move {
+                            crate::gtk_folder::select(parent, &start)
+                                .map(|picked| picked.map(|path| vec![path]))
+                        }))
+                    } else if parent != 0 {
+                        Some(
+                            cx.background_executor()
+                                .spawn(async move { pick_linux_x11_files(&start) }),
+                        )
+                    } else {
+                        None
+                    }
+                };
                 cx.spawn_in(window, async move |weak, cx| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(task) = native
+                        && let Ok(picked) = task.await
+                    {
+                        let _ = weak.update_in(cx, |this, _, cx| {
+                            if let Some(paths) = picked {
+                                for path in paths {
+                                    if project {
+                                        this.request(Request::AddProject(path));
+                                    } else if let Some(id) = selected {
+                                        this.add_file(id, path, cx);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    let Ok(paths) = weak.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: !project && !folder,
+                            directories: project || folder,
+                            multiple: !project && !folder,
+                            prompt: Some(if project { "Add project" } else { "Attach" }.into()),
+                        })
+                    }) else {
+                        return;
+                    };
                     let result = paths.await;
                     let _ = weak.update_in(cx, |this, window, cx| {
                         match result {
@@ -1029,7 +1232,8 @@ impl Workspace {
                             }
                             Ok(Ok(None)) => {}
                             _ if project
-                                || (side.is_none() && selected == this.selected)
+                                || (side.is_none()
+                                    && selected == this.selected.map(|id| this.queue_owner(id)))
                                 || side.is_some_and(|id| this.panel == Some(Panel::Side(id))) =>
                             {
                                 let field = if project {
@@ -1102,6 +1306,11 @@ impl Workspace {
             }
             A::Review(id) => {
                 self.select(id, true, window, cx);
+                if self.selected == Some(id)
+                    && let Some(saved) = self.model_history.draft_permission(id)
+                {
+                    self.selection.permission = saved.permission.clone();
+                }
                 self.settings = None;
                 self.panel = Some(Panel::Document);
             }
@@ -1134,13 +1343,7 @@ impl Workspace {
             A::OpenFolder if self.client.remote => {
                 self.toast = Some("Remote workspace. Use the server’s file panel.".into())
             }
-            A::OpenFolder => {
-                if let Some(t) = self.current()
-                    && let Err(e) = open::that_detached(&t.cwd)
-                {
-                    self.toast = Some(e.to_string());
-                }
-            }
+            A::OpenFolder => self.open_in_preferred_editor(window, cx),
             A::Submit => {}
         }
         if let Some((before, query)) = pick
@@ -1159,10 +1362,24 @@ impl Workspace {
             }
         } else if !self.choose_queued(&selection) {
             if self.selection.permission != selection.permission
-                && let Some(id) = self.current().filter(|t| t.unsent).map(|t| t.id)
+                && let Some(id) = self.selected
             {
                 self.model_history
                     .remember_permission(id, &selection.permission, true);
+                if let Some(t) = self
+                    .state
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.id == id && !t.unsent)
+                {
+                    t.selection.permission = selection.permission.clone();
+                }
+            }
+            if self.selection.plan != selection.plan
+                && let Some(id) = self.selected
+                && let Some(t) = self.state.threads.iter_mut().find(|t| t.id == id)
+            {
+                t.selection.plan = selection.plan;
             }
             self.remember_model(&selection);
             self.selection = selection;
@@ -1173,7 +1390,12 @@ impl Workspace {
         self.request(Request::Settings(self.server_settings()));
     }
     pub(super) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_some() && self.settings.is_none() {
+        self.composer_scroll_collapsed.set(None);
+        if self.selected.is_some()
+            && self.settings.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+        {
             self.queue_input().update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.focus.focus(window, cx);
@@ -1186,6 +1408,122 @@ impl Workspace {
             true
         } else {
             false
+        }
+    }
+
+    fn rewind_thread(&mut self, id: Id, key: Id, req: Request, cx: &mut Context<Self>) {
+        if self.selected != Some(id) || self.waiting_for_rewind(id, cx) {
+            return;
+        }
+        if self.submissions.values().any(|s| s.0 == id) {
+            self.still_sending(cx);
+            return;
+        }
+        let rollback = matches!(
+            req,
+            Request::Edit(
+                _,
+                Edit::RewindWithFiles {
+                    rollback_files: true,
+                    ..
+                }
+            )
+        );
+        let Some(thread) = self.state.threads.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        if self
+            .state
+            .threads
+            .iter()
+            .any(|t| t.is_running_delegation(id))
+        {
+            self.toast = Some("Wait for the delegated agents to finish or stop them first.".into());
+            return;
+        }
+        if thread.running || !thread.queue.is_empty() {
+            self.toast = Some("Finish the current turn and queue first.".into());
+            return;
+        }
+        let Some(target) = self
+            .messages
+            .iter()
+            .find(|m| m.id == key && matches!(m.role, api::Role::User))
+        else {
+            self.toast = Some("Prompt no longer exists.".into());
+            return;
+        };
+        if rollback {
+            if self
+                .state
+                .threads
+                .iter()
+                .any(|other| other.cwd == thread.cwd && other.running)
+            {
+                self.toast = Some(
+                    "Finish other operations in this workspace before restoring files.".into(),
+                );
+                return;
+            }
+            if thread.rollback_turns(&self.messages, key).is_none() {
+                self.toast = Some(
+                    "No complete file snapshot is available for this prompt and all later turns. Rewind messages only instead."
+                        .into(),
+                );
+                return;
+            }
+        }
+        let existing_files = self.attachments.get(&id).cloned().unwrap_or_default();
+        if existing_files.len() + target.files.len() > 100 {
+            self.toast = Some("Attach up to 100 files per prompt.".into());
+            return;
+        }
+        let existing_body = self.composer.read(cx).value().to_string();
+        let has_reply = self.replies.contains_key(&id);
+        let has_local_draft = !existing_body.is_empty() || has_reply || !existing_files.is_empty();
+        let has_server_draft = !thread.draft.is_empty() || !thread.draft_files.is_empty();
+        let rewound_has_text = {
+            let body =
+                ReplyTo::split(&target.text).map_or(target.text.as_str(), |(_, body)| body);
+            !body.is_empty()
+        };
+        if has_local_draft || has_server_draft || self.drafts.contains_key(&id) {
+            self.draft_generation += 1;
+            if let Err(e) = self
+                .client
+                .send(Request::Edit(id, Edit::Compose(String::new(), Vec::new())))
+            {
+                self.toast = Some(e.to_string());
+                return;
+            }
+            if !existing_body.is_empty() || has_reply {
+                // `Event::Rewound` joins the rewound prompt and the pending draft with
+                // `merge_prompts` (a single `\n`). Prefix an extra `\n` when both sides
+                // have body text so the merged draft separates them with `\n\n`.
+                let tail = if !existing_body.is_empty() && rewound_has_text {
+                    format!("\n{existing_body}")
+                } else {
+                    existing_body.clone()
+                };
+                let text = self.reply_prompt(id, &tail);
+                self.drafts.insert(id, LocalDraft { text, saving: None });
+            } else {
+                self.drafts.remove(&id);
+            }
+        } else {
+            self.save_draft();
+        }
+        match self.client.send(req) {
+            Ok(serial) => {
+                self.rewinding.insert(serial, id);
+            }
+            Err(e) => {
+                if !existing_body.is_empty() || has_reply {
+                    let text = self.reply_prompt(id, &existing_body);
+                    self.drafts.insert(id, LocalDraft { text, saving: None });
+                }
+                self.toast = Some(e.to_string());
+            }
         }
     }
     fn clear_submitted(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
@@ -1248,6 +1586,35 @@ impl Workspace {
         let (cmd, arg) = trimmed
             .split_once(char::is_whitespace)
             .unwrap_or((trimmed, ""));
+        if trimmed.eq_ignore_ascii_case("/plan")
+            || trimmed.eq_ignore_ascii_case("/default")
+            || trimmed.eq_ignore_ascii_case("/usage-limits")
+        {
+            if !files.is_empty()
+                || self.replies.contains_key(&id)
+                || self.questions.contains_key(&id)
+            {
+                self.toast =
+                    Some("Use this command in a separate message without attachments.".into());
+                cx.notify();
+                return;
+            }
+            self.clear_submitted(id, window, cx);
+            if trimmed.eq_ignore_ascii_case("/usage-limits") {
+                self.act(Act::Settings("Usage"), window, cx);
+            } else {
+                let plan = trimmed.eq_ignore_ascii_case("/plan");
+                self.apply_selection(
+                    None,
+                    Selection {
+                        plan,
+                        ..self.selection.clone()
+                    },
+                );
+                cx.notify();
+            }
+            return;
+        }
         if matches!(cmd, "/side" | "/btw") || trimmed == "/clear" {
             if !files.is_empty()
                 || self.replies.contains_key(&id)
@@ -1284,6 +1651,14 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let files = match self.prepare_image_attachments(files) {
+            Ok(files) => files,
+            Err(error) => {
+                self.toast = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let text = self.reply_prompt(id, &text);
         let command =
             ProviderCommand::for_driver(self.driver_for(&self.selection.provider), &text, &files);
@@ -1375,20 +1750,29 @@ impl Workspace {
         }
     }
     pub(super) fn cancel_quit_hint(&mut self) {
-        if let Some(press) = self.quit_key.take()
-            && self.toast.as_ref() == Some(&press.hint)
-        {
-            self.toast = None;
-        }
+        self.quit_key = None;
     }
 
     pub(super) fn release_quit_key(&mut self, cx: &mut Context<Self>) {
-        if let Some(press) = &mut self.quit_key {
-            press.down = false;
-            if press.hold && self.toast.as_ref() == Some(&press.hint) {
-                self.toast = None;
-                cx.notify();
-            }
+        const HOLD_LINGER: Duration = Duration::from_millis(1500);
+        let Some(press) = &mut self.quit_key else {
+            return;
+        };
+        if !press.down {
+            return;
+        }
+        press.down = false;
+        if press.hold {
+            let started = press.started;
+            press._timer = cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(HOLD_LINGER).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.quit_key.as_ref().is_some_and(|p| p.started == started) {
+                        this.cancel_quit_hint();
+                        cx.notify();
+                    }
+                });
+            });
         }
     }
 
@@ -1413,18 +1797,11 @@ impl Workspace {
         let started = Instant::now();
         let key = shortcuts::label("Mod+Q");
         let hint = if hold {
-            format!("Hold {key} to quit")
+            format!("Hold {key} to quit, or press twice")
         } else {
             format!("Press {key} again to quit")
         };
-        self.toast = Some(hint.clone());
-        self.quit_key = Some(QuitPress {
-            started,
-            down: true,
-            hold,
-            hint,
-        });
-        cx.spawn_in(window, async move |weak, cx| {
+        let timer = cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
                 .timer(if hold { HOLD } else { DOUBLE_PRESS })
                 .await;
@@ -1439,8 +1816,14 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.quit_key = Some(QuitPress {
+            started,
+            down: true,
+            hold,
+            hint,
+            _timer: timer,
+        });
         cx.notify();
     }
 
@@ -1503,6 +1886,7 @@ impl Workspace {
             || self.recall != 0
             || self.resources.popup_open()
             || self.terminal_state.popup_open()
+            || self.panel_popup_open()
             || self.github_prompt.visible()
             || self.preferences.dialog_visible()
             || self.settings_action_open()
@@ -1520,6 +1904,100 @@ impl Workspace {
         }
         self.bound_command(&shortcuts::chord(k), window, cx)
             .is_none()
+    }
+
+    fn terminal_focused(&self, window: &Window) -> bool {
+        self.console.is_some()
+            && self.focus.is_focused(window)
+            && self.settings.is_none()
+            && self.menu.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && !self.welcome
+    }
+
+    fn handle_composer_menu_shortcut(
+        &mut self,
+        k: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.menu else {
+            return false;
+        };
+        if self.settings.is_some()
+            || self.welcome
+            || self.model_picker.setting.is_some()
+            || !matches!(
+                menu,
+                Menu::Models
+                    | Menu::Permissions
+                    | Menu::Branches
+                    | Menu::DraftWorkspace
+                    | Menu::Git
+                    | Menu::DraftHost
+            )
+        {
+            return false;
+        }
+        let Some(cmd) = self.bound_command(&shortcuts::chord(k), window, cx) else {
+            return false;
+        };
+        if !matches!(
+            cmd,
+            "composer.model"
+                | "composer.effort"
+                | "composer.permissions"
+                | "composer.branch"
+                | "composer.workspace"
+                | "composer.host"
+        ) {
+            return false;
+        }
+        let same = match cmd {
+            "composer.model" => menu == Menu::Models,
+            "composer.effort" => {
+                menu == Menu::Models && composer_menu_source() == Some("composer.effort")
+            }
+            "composer.permissions" => {
+                menu == Menu::Permissions
+                    || (menu == Menu::Models
+                        && composer_menu_source() == Some("composer.permissions"))
+            }
+            "composer.branch" => menu == Menu::Branches,
+            "composer.workspace" => matches!(menu, Menu::DraftWorkspace | Menu::Git),
+            "composer.host" => menu == Menu::DraftHost,
+            _ => false,
+        };
+        if same {
+            self.act(Act::Dismiss, window, cx);
+            return true;
+        }
+        let Some(Act::Menu(target)) = self.shortcut(k, window, cx) else {
+            return true;
+        };
+        if matches!(target, Menu::Models | Menu::Effort | Menu::Permissions)
+            && !self.has_picker_trigger(window, cx)
+        {
+            return true;
+        }
+        let side = self.model_picker.side;
+        self.act(Act::Dismiss, window, cx);
+        if target == Menu::Permissions {
+            if let Some(id) = side {
+                self.act(Act::SideControl(id, Menu::Permissions), window, cx);
+            } else {
+                self.permissions_shortcut(window, cx);
+                set_composer_menu_source(Some("composer.permissions"));
+            }
+        } else if let Some(id) = side
+            && matches!(target, Menu::Models | Menu::Effort)
+        {
+            self.act(Act::SideControl(id, target), window, cx);
+        } else {
+            self.act(Act::Menu(target), window, cx);
+        }
+        true
     }
 
     pub(super) fn key(&mut self, e: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1660,7 +2138,9 @@ impl Workspace {
             window.prevent_default();
             return;
         }
-        if let Some(delta) = self.ui_scale_shortcut(k, window, cx) {
+        if !self.terminal_focused(window)
+            && let Some(delta) = self.ui_scale_shortcut(k, window, cx)
+        {
             self.adjust_ui_scale(delta, window, cx);
             cx.stop_propagation();
             window.prevent_default();
@@ -1695,6 +2175,41 @@ impl Workspace {
             }
             return;
         }
+        if self.menu.is_none()
+            && self.settings.is_none()
+            && !self.welcome
+            && self.theme_editor_open()
+        {
+            if key == "escape" {
+                // `capture_key_down` on `#theme-editor` still runs in
+                // `finish_dispatch_key_event` after `intercept_keystrokes`
+                // stops propagation. Defer our fallback to the end of this
+                // effect cycle and only invoke `theme_key` if `#theme-editor`
+                // did not already handle and prevent default for this Escape.
+                let stroke = k.clone();
+                let weak = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    if !window.default_prevented() {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.menu.is_none()
+                                && this.settings.is_none()
+                                && !this.welcome
+                                && this.theme_editor_open()
+                            {
+                                this.theme_key(&stroke, window, cx);
+                            }
+                        });
+                    }
+                });
+                cx.stop_propagation();
+                return;
+            }
+            if self.theme_key(k, window, cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+        }
         if self.workflows.is_some()
             && self.menu.is_none()
             && self.settings.is_none()
@@ -1703,6 +2218,23 @@ impl Workspace {
                 && (key != "escape" || self.completion.is_some()))
         {
             if self.workflow_key(key, primary, window, cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+            } else if self
+                .workflows
+                .as_ref()
+                .is_some_and(|page| !page.confirming())
+                && let Some(
+                    action @ (Act::Settings(_)
+                    | Act::Menu(Menu::Themes | Menu::Palette)
+                    | Act::Appearance(_)
+                    | Act::Sidebar
+                    | Act::FocusArea(_)
+                    | Act::Back),
+                ) = self.shortcut(k, window, cx)
+            {
+                self.act(action, window, cx);
                 cx.stop_propagation();
                 window.prevent_default();
                 cx.notify();
@@ -1727,6 +2259,23 @@ impl Workspace {
             window.prevent_default();
             return;
         }
+        if self.menu.is_some_and(|menu| {
+            matches!(
+                menu,
+                Menu::Appearance
+                    | Menu::Themes
+                    | Menu::AddProject
+                    | Menu::NewThread
+                    | Menu::PaletteThread(..)
+                    | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
+            ) || self.back_menu.iter().any(|(parent, _)| *parent == Menu::Palette)
+        }) && self.bound_command(&shortcuts::chord(k), window, cx) == Some("palette.open")
+        {
+            self.act(Act::Dismiss, window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if self.settings_action_open() {
             if self.editor_key(k, window, cx) {
                 cx.stop_propagation();
@@ -1741,19 +2290,6 @@ impl Workspace {
         {
             cx.stop_propagation();
             window.prevent_default();
-            return;
-        }
-        if key == "escape"
-            && self.menu.is_none()
-            && self.settings.is_none()
-            && self.renaming.is_none()
-            && !self.thread_selection.is_empty()
-            && self.area_focus.rows.focused_handle(window).is_some()
-        {
-            self.thread_selection.clear();
-            cx.stop_propagation();
-            window.prevent_default();
-            cx.notify();
             return;
         }
         if self.menu.is_none()
@@ -1818,13 +2354,13 @@ impl Workspace {
             }
             return;
         }
-        let terminal = self.console.is_some()
-            && self.focus.is_focused(window)
-            && self.settings.is_none()
-            && self.menu.is_none();
+        let terminal = self.terminal_focused(window);
         if self.menu.is_none()
             && (self.settings.is_some() || self.welcome)
-            && (self.scope_pin_key(k, cx) || self.settings_key(k, primary, window, cx))
+            && (self.scope_pin_key(k, cx)
+                || self.keybindings_find_key(k, primary, window, cx)
+                || self.settings_key(k, primary, window, cx)
+                || self.settings_global_shortcut(k, window, cx))
         {
             cx.stop_propagation();
             window.prevent_default();
@@ -1849,6 +2385,23 @@ impl Workspace {
             if self.inbox_key(key, primary, window, cx) {
                 cx.stop_propagation();
                 window.prevent_default();
+            } else if self
+                .inbox
+                .as_ref()
+                .is_some_and(|page| page.target.is_none() && !page.saving)
+                && let Some(
+                    action @ (Act::Settings(_)
+                    | Act::Menu(Menu::Themes | Menu::Palette)
+                    | Act::Appearance(_)
+                    | Act::Sidebar
+                    | Act::FocusArea(_)
+                    | Act::Back),
+                ) = self.shortcut(k, window, cx)
+            {
+                self.act(action, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
             }
             return;
         }
@@ -1866,6 +2419,11 @@ impl Workspace {
                 window.focus_next(cx);
             }
             cx.notify();
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if self.handle_composer_menu_shortcut(k, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -1909,6 +2467,18 @@ impl Workspace {
         }
         let shortcut = if self.menu.is_none() && self.settings.is_none() && !self.welcome {
             self.shortcut(k, window, cx).filter(|action| {
+                if terminal {
+                    if matches!(action, Act::OpenFolder | Act::UiScale(_)) {
+                        return false;
+                    }
+                    if matches!(action, Act::Open(_))
+                        && self
+                            .bound_command(&shortcuts::chord(k), window, cx)
+                            .is_some_and(|cmd| cmd.starts_with("thread.jump."))
+                    {
+                        return false;
+                    }
+                }
                 if matches!(action, Act::Stash) {
                     return self.composer.read(cx).focus_handle(cx).is_focused(window)
                         || self.side_input_focused(window, cx)
@@ -1933,6 +2503,7 @@ impl Workspace {
         }
         if matches!(shortcut, Some(Act::Menu(Menu::Permissions))) {
             self.permissions_shortcut(window, cx);
+            set_composer_menu_source(Some("composer.permissions"));
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -1971,13 +2542,38 @@ impl Workspace {
                 return;
             }
             if matches!(key, "up" | "down")
-                && (self.recall > 0 || (key == "up" && self.composer.read(cx).value().is_empty()))
+                && !approving
+                && self.selected.is_none_or(|id| {
+                    self.attachments.get(&id).is_none_or(Vec::is_empty)
+                        && !self.questions.contains_key(&id)
+                })
+                && {
+                    let input = self.composer.read(cx);
+                    (self.recall > 0
+                        || (key == "up" && input.value().is_empty() && input.tokens().is_empty()))
+                        && composer_on_edge(input, key == "up")
+                }
             {
                 self.recall(key == "up", window, cx);
                 cx.stop_propagation();
                 window.prevent_default();
                 return;
             }
+        }
+        if key == "escape"
+            && self.menu.is_none()
+            && self.settings.is_none()
+            && !self.welcome
+            && self.renaming.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && !self.thread_selection.is_empty()
+        {
+            self.thread_selection.clear();
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return;
         }
         if self.draft_strip_key(k, window, cx) {
             cx.stop_propagation();
@@ -2031,6 +2627,29 @@ impl Workspace {
         }
         let action = if self.menu.is_some() {
             match key {
+                "escape"
+                    if !self.back_menu.is_empty()
+                        && matches!(
+                            self.menu,
+                            Some(
+                                Menu::Field(
+                                    Field::Import
+                                        | Field::Labels(_)
+                                        | Field::Attach
+                                        | Field::AttachFolder
+                                        | Field::Schedule
+                                        | Field::ProjectName(_)
+                                        | Field::Compare
+                                        | Field::CommitDiff
+                                        | Field::Promote(_)
+                                        | Field::Model
+                                        | Field::LinkPull(_)
+                                ) | Menu::Scripts
+                            )
+                        ) =>
+                {
+                    Some(Act::MenuBack)
+                }
                 "escape" => Some(Act::Dismiss),
                 "backspace"
                     if !self.back_menu.is_empty() && self.query.read(cx).value().is_empty() =>
@@ -2168,6 +2787,46 @@ impl Workspace {
                     self.focus_composer(window, cx);
                 }
             }
+        } else if !primary
+            && !mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.function
+            && self.settings.is_none()
+            && self.menu.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && !self.welcome
+            && self.renaming.is_none()
+            && self.focus.is_focused(window)
+            && !self.terminal_focused(window)
+            && self
+                .selected
+                .is_some_and(|id| self.composer_scroll_collapsed.get() == Some(id))
+            && let Some(ch) = k.key_char.as_deref()
+            && !ch.is_empty()
+            && !matches!(
+                key,
+                "enter"
+                    | "escape"
+                    | "tab"
+                    | "backspace"
+                    | "delete"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+            )
+        {
+            self.composer_scroll_collapsed.set(None);
+            let input = self.queue_input().clone();
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.replace_text_in_range(None, ch, window, cx);
+            });
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
         }
     }
     pub(super) fn activate(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {

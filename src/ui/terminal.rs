@@ -6,6 +6,98 @@ mod screen;
 mod tabs;
 use screen::{CellPosition, Metrics};
 
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SavedTerminalLayout {
+    #[serde(default)]
+    height: Option<f32>,
+    #[serde(default)]
+    threads: HashMap<Id, SavedThreadTerminals>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SavedThreadTerminals {
+    #[serde(default)]
+    open: bool,
+    #[serde(default)]
+    active: Option<Id>,
+    #[serde(default)]
+    tabs: Vec<SavedTerminalTab>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SavedTerminalTab {
+    id: Id,
+    number: usize,
+    group: Id,
+    #[serde(default)]
+    stacked: bool,
+    #[serde(default)]
+    in_panel: bool,
+    rows: u16,
+    cols: u16,
+}
+
+static SAVED_LAYOUT: std::sync::OnceLock<
+    std::sync::Mutex<Option<(PathBuf, SavedTerminalLayout)>>,
+> = std::sync::OnceLock::new();
+
+fn read_terminal_layout(path: &std::path::Path) -> SavedTerminalLayout {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_terminal_layout(path: &std::path::Path, layout: &SavedTerminalLayout) {
+    let tmp = path.with_extension(format!("{}.tmp", Id::new_v4()));
+    if let Ok(bytes) = serde_json::to_vec(layout)
+        && (std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err())
+    {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+fn ensure_terminal_layout(dir: Option<&std::path::Path>) -> SavedTerminalLayout {
+    let cache = SAVED_LAYOUT.get_or_init(|| std::sync::Mutex::new(None));
+    let Ok(mut guard) = cache.lock() else {
+        return SavedTerminalLayout::default();
+    };
+    if let Some(dir) = dir {
+        let path = dir.join("terminal-layout.json");
+        if guard.as_ref().is_none_or(|(p, _)| p != &path) {
+            let layout = read_terminal_layout(&path);
+            *guard = Some((path, layout.clone()));
+            return layout;
+        }
+        return guard.as_ref().unwrap().1.clone();
+    }
+    if let Some((_, layout)) = guard.as_ref() {
+        return layout.clone();
+    }
+    if let Some(home) = std::env::var_os("G3_HOME").map(PathBuf::from) {
+        let path = home.join("terminal-layout.json");
+        let layout = read_terminal_layout(&path);
+        *guard = Some((path, layout.clone()));
+        return layout;
+    }
+    SavedTerminalLayout::default()
+}
+
+fn store_terminal_layout(dir: &std::path::Path, layout: &SavedTerminalLayout) {
+    let path = dir.join("terminal-layout.json");
+    let cache = SAVED_LAYOUT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|(p, prev)| p == &path && prev == layout)
+        {
+            return;
+        }
+        *guard = Some((path.clone(), layout.clone()));
+    }
+    write_terminal_layout(&path, layout);
+}
+
 #[derive(Default)]
 pub(super) struct TerminalState {
     pub(super) height: Option<f32>,
@@ -25,6 +117,12 @@ pub(super) struct TerminalState {
     last_active: HashMap<Id, Id>,
     drawer: Option<Id>,
     side: Option<Id>,
+    layout_loaded: bool,
+    tracked_thread: Option<Id>,
+    restored_thread: Option<Id>,
+    saved_layout: SavedTerminalLayout,
+    was_resizing: bool,
+    save_height_task: Option<Task<()>>,
 }
 
 impl TerminalState {
@@ -51,6 +149,145 @@ struct FrameFocus {
 type TerminalGroup = (Id, Vec<(usize, Id)>, bool);
 const MAX_SPLIT: usize = 4;
 const SCROLLBACK_ROWS: usize = 5000;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellStyle {
+    fg: vt100::Color,
+    bg: vt100::Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl CellStyle {
+    fn plain() -> Self {
+        Self {
+            fg: vt100::Color::Default,
+            bg: vt100::Color::Default,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
+            inverse: false,
+        }
+    }
+
+    fn of(cell: &vt100::Cell) -> Self {
+        Self {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        }
+    }
+
+    fn write_sgr(self, out: &mut Vec<u8>) {
+        use std::io::Write;
+        out.extend_from_slice(b"\x1b[0");
+        if self.bold {
+            out.extend_from_slice(b";1");
+        }
+        if self.dim {
+            out.extend_from_slice(b";2");
+        }
+        if self.italic {
+            out.extend_from_slice(b";3");
+        }
+        if self.underline {
+            out.extend_from_slice(b";4");
+        }
+        if self.inverse {
+            out.extend_from_slice(b";7");
+        }
+        match self.fg {
+            vt100::Color::Default => {}
+            vt100::Color::Idx(i @ 0..=7) => {
+                let _ = write!(out, ";{}", 30 + i);
+            }
+            vt100::Color::Idx(i @ 8..=15) => {
+                let _ = write!(out, ";{}", 90 + (i - 8));
+            }
+            vt100::Color::Idx(i) => {
+                let _ = write!(out, ";38;5;{i}");
+            }
+            vt100::Color::Rgb(r, g, b) => {
+                let _ = write!(out, ";38;2;{r};{g};{b}");
+            }
+        }
+        match self.bg {
+            vt100::Color::Default => {}
+            vt100::Color::Idx(i @ 0..=7) => {
+                let _ = write!(out, ";{}", 40 + i);
+            }
+            vt100::Color::Idx(i @ 8..=15) => {
+                let _ = write!(out, ";{}", 100 + (i - 8));
+            }
+            vt100::Color::Idx(i) => {
+                let _ = write!(out, ";48;5;{i}");
+            }
+            vt100::Color::Rgb(r, g, b) => {
+                let _ = write!(out, ";48;2;{r};{g};{b}");
+            }
+        }
+        out.push(b'm');
+    }
+}
+
+fn parser_history_rows(parser: &mut vt100::Parser) -> usize {
+    let screen = parser.screen_mut();
+    let saved = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let rows = screen.scrollback();
+    screen.set_scrollback(saved);
+    rows
+}
+
+fn emit_row_slice(
+    screen: &vt100::Screen,
+    row: u16,
+    from: u16,
+    to: u16,
+    current_style: &mut CellStyle,
+    out: &mut Vec<u8>,
+) {
+    for col in from..to {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let style = CellStyle::of(cell);
+        if style != *current_style {
+            style.write_sgr(out);
+            *current_style = style;
+        }
+        if cell.contents().is_empty() {
+            out.push(b' ');
+        } else {
+            out.extend_from_slice(cell.contents().as_bytes());
+        }
+    }
+}
+
+fn row_content_end(screen: &vt100::Screen, row: u16, width: u16) -> u16 {
+    let plain = CellStyle::plain();
+    for col in (0..width).rev() {
+        if let Some(cell) = screen.cell(row, col)
+            && (cell.is_wide_continuation()
+                || !cell.contents().is_empty()
+                || CellStyle::of(cell) != plain)
+        {
+            return col + 1;
+        }
+    }
+    0
+}
+
 pub(super) struct Console {
     pub id: Id,
     pub thread: Id,
@@ -62,6 +299,8 @@ pub(super) struct Console {
     pub(super) group: Id,
     stacked: bool,
     pub(super) in_panel: bool,
+    reattached: bool,
+    created_at: std::time::Instant,
 }
 impl Console {
     fn history_rows(&mut self) -> usize {
@@ -74,94 +313,205 @@ impl Console {
     }
 
     pub fn new(id: Id, thread: Id, existing: &[Self]) -> Self {
-        let used: HashSet<_> = existing
+        let layout = ensure_terminal_layout(None);
+        let saved_thread = layout.threads.get(&thread);
+        let saved_tab = saved_thread.and_then(|t| t.tabs.iter().find(|tab| tab.id == id));
+        let mut used: HashSet<usize> = existing
             .iter()
             .filter(|t| t.thread == thread)
             .map(|t| t.number)
             .collect();
-        let number = (1..).find(|n| !used.contains(n)).unwrap();
+        let (number, rows, cols, group, stacked, in_panel, reattached) = if let Some(tab) =
+            saved_tab
+        {
+            let number = if tab.number > 0 && !used.contains(&tab.number) {
+                tab.number
+            } else {
+                (1..).find(|n| !used.contains(n)).unwrap()
+            };
+            (
+                number,
+                tab.rows.clamp(2, 500),
+                tab.cols.clamp(2, 1000),
+                tab.group,
+                tab.stacked,
+                tab.in_panel,
+                true,
+            )
+        } else {
+            if let Some(st) = saved_thread {
+                for tab in &st.tabs {
+                    if tab.number > 0 {
+                        used.insert(tab.number);
+                    }
+                }
+            }
+            let number = (1..).find(|n| !used.contains(n)).unwrap();
+            (number, 13, 80, id, false, false, false)
+        };
         Self {
             id,
             thread,
             number,
             process: None,
-            parser: vt100::Parser::new_with_callbacks(13, 80, SCROLLBACK_ROWS, Default::default()),
+            parser: vt100::Parser::new_with_callbacks(
+                rows,
+                cols,
+                SCROLLBACK_ROWS,
+                Default::default(),
+            ),
             end: 0,
             wheel_remainder: 0.,
-            group: id,
-            stacked: false,
-            in_panel: false,
+            group,
+            stacked,
+            in_panel,
+            reattached,
+            created_at: std::time::Instant::now(),
         }
     }
 
-    // vt100 truncates rows on a resize. Rebuild the logical lines for
-    // a shell at the end of its output. Screen applications redraw on SIGWINCH.
+    // vt100 truncates rows on set_size. Rebuild both scrollback and viewport
+    // logical lines cell-by-cell on primary screen so resizing horizontally
+    // never chops output regardless of cursor position or trailing text.
     fn resize(&mut self, rows: u16, cols: u16) {
-        let screen = self.parser.screen();
-        let (height, width) = screen.size();
-        let (row, col) = screen.cursor_position();
-        let mut replay = Vec::new();
-        if self.end > 0
-            && !screen.alternate_screen()
-            && screen.scrollback() == 0
-            && !screen.hide_cursor()
-            && (col..width).all(|c| {
-                screen
-                    .cell(row, c)
-                    .is_none_or(|cell| cell.contents().is_empty())
-            })
-            && screen
-                .rows(0, width)
-                .skip(usize::from(row) + 1)
-                .all(|line| line.is_empty())
-        {
-            for (index, line) in screen
-                .rows_formatted(0, width)
-                .take(usize::from(row) + 1)
-                .enumerate()
-            {
-                if index != 0 && !screen.row_wrapped(index as u16 - 1) {
-                    replay.extend_from_slice(b"\r\n");
-                }
-                replay.extend_from_slice(b"\x1b[0m");
-                // The last row can hold output from a process that won't repaint
-                // on SIGWINCH. Let it wrap with the rest of the logical line.
-                replay.extend(line);
-            }
-            replay.extend(screen.attributes_formatted());
-            let screen = self.parser.screen_mut();
-            if rows > height {
-                // A taller shell pulls rows out of history. vt100 can view
-                // these rows but cannot remove them from the back of history.
-                // Rebuild the grid in order so Select all sees each row once.
-                screen.set_scrollback(usize::MAX);
-                if screen.scrollback() > 0 {
-                    let mut expanded = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
-                    while screen.scrollback() > 0 {
-                        let left = screen.scrollback();
-                        let count = left.min(usize::from(height));
-                        for (r, line) in screen.rows_formatted(0, width).take(count).enumerate() {
-                            expanded.process(b"\x1b[0m");
-                            expanded.process(&line);
-                            if !screen.row_wrapped(r as u16) {
-                                expanded.process(b"\r\n");
-                            }
-                        }
-                        screen.set_scrollback(left - count);
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let (height, width) = self.parser.screen().size();
+        if height == rows && width == cols {
+            return;
+        }
+        if self.end == 0 || self.parser.screen().alternate_screen() {
+            self.parser.screen_mut().set_size(rows, cols);
+            return;
+        }
+        let screen = self.parser.screen_mut();
+        let saved_scrollback = screen.scrollback();
+        screen.set_scrollback(0);
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let hide_cursor = screen.hide_cursor();
+        let input_mode = screen.input_mode_formatted();
+        let live_attrs = screen.attributes_formatted();
+        let last_non_empty = (0..height)
+            .rev()
+            .find(|&r| row_content_end(screen, r, width) > 0)
+            .unwrap_or(0);
+        let last_row = cursor_row.max(last_non_empty).min(height.saturating_sub(1));
+
+        let mut expanded = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
+        let mut buf = Vec::with_capacity(4096);
+        let mut current_style = CellStyle::plain();
+
+        // 1. Replay all scrollback rows from oldest to newest.
+        screen.set_scrollback(usize::MAX);
+        let mut remaining = screen.scrollback();
+        while remaining > 0 {
+            let count = remaining.min(usize::from(height));
+            for r in 0..count as u16 {
+                let wrapped = screen.row_wrapped(r);
+                let mut limit = if wrapped {
+                    width
+                } else {
+                    row_content_end(screen, r, width)
+                };
+                if wrapped && width > 0 {
+                    let last_empty = screen.cell(r, width - 1).is_some_and(|c| {
+                        c.contents().is_empty() && CellStyle::of(c) == CellStyle::plain()
+                    });
+                    let next_wide = if usize::from(r + 1) < count {
+                        screen.cell(r + 1, 0).is_some_and(vt100::Cell::is_wide)
+                    } else {
+                        false
+                    };
+                    if last_empty && next_wide {
+                        limit = width - 1;
                     }
-                    expanded.process(&screen.input_mode_formatted());
-                    // Preserve any partial input sequence in the live parser.
-                    expanded.process(&replay);
-                    std::mem::swap(expanded.screen_mut(), screen);
-                    return;
+                }
+                emit_row_slice(screen, r, 0, limit, &mut current_style, &mut buf);
+                if !wrapped {
+                    if current_style != CellStyle::plain() {
+                        buf.extend_from_slice(b"\x1b[0m");
+                        current_style = CellStyle::plain();
+                    }
+                    buf.extend_from_slice(b"\r\n");
                 }
             }
+            expanded.process(&buf);
+            buf.clear();
+            remaining -= count;
+            screen.set_scrollback(remaining);
         }
-        self.parser.screen_mut().set_size(rows, cols);
-        if !replay.is_empty() {
-            self.parser.process(b"\x1b[0m\x1b[H\x1b[2J");
-            self.parser.process(&replay);
+
+        // 2. Replay live viewport rows 0..=last_row, capturing exact reflowed cursor position.
+        screen.set_scrollback(0);
+        let mut abs_cursor = None;
+        let mut has_trailing = false;
+        for r in 0..=last_row {
+            let wrapped = screen.row_wrapped(r) && r < last_row;
+            let mut limit = if wrapped {
+                width
+            } else {
+                row_content_end(screen, r, width)
+            };
+            if r == cursor_row {
+                limit = limit.max(cursor_col.min(width));
+            }
+            if wrapped && width > 0 {
+                let last_empty = screen.cell(r, width - 1).is_some_and(|c| {
+                    c.contents().is_empty() && CellStyle::of(c) == CellStyle::plain()
+                });
+                let next_wide = screen.cell(r + 1, 0).is_some_and(vt100::Cell::is_wide);
+                if last_empty && next_wide {
+                    limit = width - 1;
+                }
+            }
+            if r == cursor_row {
+                let split = cursor_col.min(limit);
+                emit_row_slice(screen, r, 0, split, &mut current_style, &mut buf);
+                expanded.process(&buf);
+                buf.clear();
+                let (er, ec) = expanded.screen().cursor_position();
+                let hist = parser_history_rows(&mut expanded);
+                if split < limit || r < last_row {
+                    has_trailing = true;
+                }
+                let (ar, ac) = if ec >= cols && (split < limit || wrapped) {
+                    (hist + usize::from(er) + 1, 0)
+                } else {
+                    (hist + usize::from(er), ec)
+                };
+                abs_cursor = Some((ar, ac));
+                emit_row_slice(screen, r, split, limit, &mut current_style, &mut buf);
+            } else {
+                emit_row_slice(screen, r, 0, limit, &mut current_style, &mut buf);
+            }
+            if !wrapped && r < last_row {
+                if current_style != CellStyle::plain() {
+                    buf.extend_from_slice(b"\x1b[0m");
+                    current_style = CellStyle::plain();
+                }
+                buf.extend_from_slice(b"\r\n");
+            }
         }
+        expanded.process(&buf);
+        buf.clear();
+
+        // 3. Restore cursor coordinates, attributes, input modes, and scrollback offset.
+        if has_trailing && let Some((abs_row, abs_col)) = abs_cursor {
+            let final_history = parser_history_rows(&mut expanded);
+            let target_row = abs_row
+                .saturating_sub(final_history)
+                .min(usize::from(rows - 1)) as u16;
+            let target_col = abs_col.min(cols.saturating_sub(1));
+            let cup = format!("\x1b[{};{}H", target_row + 1, target_col + 1);
+            expanded.process(cup.as_bytes());
+        }
+        expanded.process(&input_mode);
+        expanded.process(&live_attrs);
+        if hide_cursor {
+            expanded.process(b"\x1b[?25l");
+        }
+        expanded.screen_mut().set_scrollback(saved_scrollback);
+        std::mem::swap(expanded.screen_mut(), screen);
     }
 }
 fn color(c: vt100::Color, default: Rgba) -> Rgba {
@@ -186,6 +536,193 @@ fn color(c: vt100::Color, default: Rgba) -> Rgba {
     }
 }
 impl Workspace {
+    pub(in crate::ui) fn sync_terminal_layout(&mut self) {
+        let dir = self.client.recovery_dir.parent().map(std::path::Path::to_path_buf);
+        if !self.terminal_state.layout_loaded
+            && let Some(dir) = &dir
+        {
+            let layout = ensure_terminal_layout(Some(dir));
+            if self.terminal_state.height.is_none() {
+                self.terminal_state.height = layout.height.map(|h| h.clamp(180., 2000.));
+            }
+            self.terminal_state.saved_layout = layout;
+            self.terminal_state.layout_loaded = true;
+        }
+        if self.selected != self.terminal_state.tracked_thread {
+            self.terminal_state.tracked_thread = self.selected;
+            self.terminal_state.restored_thread = None;
+        }
+        if let Some(thread) = self.selected {
+            self.sort_thread_consoles(thread);
+            if self.terminal_state.restored_thread != Some(thread) {
+                let has_drawer = self
+                    .consoles
+                    .iter()
+                    .any(|c| c.thread == thread && !c.in_panel);
+                if has_drawer {
+                    self.terminal_state.restored_thread = Some(thread);
+                    let saved = self.terminal_state.saved_layout.threads.get(&thread);
+                    if saved.is_some_and(|s| s.open)
+                        && !self.terminal_in_panel()
+                        && self.console.is_none()
+                    {
+                        let active = saved
+                            .and_then(|s| s.active)
+                            .filter(|id| {
+                                self.consoles.iter().any(|c| {
+                                    c.id == *id && c.thread == thread && !c.in_panel
+                                })
+                            })
+                            .or_else(|| {
+                                self.consoles
+                                    .iter()
+                                    .find(|c| c.thread == thread && !c.in_panel)
+                                    .map(|c| c.id)
+                            });
+                        self.console = active;
+                        if let Some(id) = active {
+                            self.terminal_state.last_active.insert(thread, id);
+                        }
+                    }
+                } else if self.console.is_some() {
+                    self.terminal_state.restored_thread = Some(thread);
+                }
+            }
+        }
+        if !self.terminal_state.resizing {
+            let can_save_thread = self.selected.is_some_and(|thread| {
+                self.terminal_state.restored_thread == Some(thread)
+                    || self.consoles.iter().any(|c| c.thread == thread)
+            });
+            if can_save_thread || self.terminal_state.was_resizing {
+                self.persist_terminal_layout();
+            }
+        }
+        self.terminal_state.was_resizing = self.terminal_state.resizing;
+    }
+
+    fn sort_thread_consoles(&mut self, thread: Id) {
+        let positions: Vec<usize> = self
+            .consoles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.thread == thread).then_some(i))
+            .collect();
+        if positions.len() < 2 {
+            return;
+        }
+        let saved_order: Vec<Id> = self
+            .terminal_state
+            .saved_layout
+            .threads
+            .get(&thread)
+            .map(|s| s.tabs.iter().map(|t| t.id).collect())
+            .unwrap_or_default();
+        let mut sorted_indices = positions.clone();
+        sorted_indices.sort_by(|&a, &b| {
+            let ca = &self.consoles[a];
+            let cb = &self.consoles[b];
+            let pa = saved_order
+                .iter()
+                .position(|id| *id == ca.id)
+                .unwrap_or(usize::MAX);
+            let pb = saved_order
+                .iter()
+                .position(|id| *id == cb.id)
+                .unwrap_or(usize::MAX);
+            pa.cmp(&pb)
+                .then_with(|| ca.number.cmp(&cb.number))
+                .then_with(|| ca.id.as_bytes().cmp(cb.id.as_bytes()))
+        });
+        if sorted_indices == positions {
+            return;
+        }
+        let mut slots: Vec<Option<Console>> = self.consoles.drain(..).map(Some).collect();
+        let mut ordered = Vec::with_capacity(positions.len());
+        for idx in sorted_indices {
+            if let Some(c) = slots[idx].take() {
+                ordered.push(c);
+            }
+        }
+        let mut iter = ordered.into_iter();
+        for pos in positions {
+            slots[pos] = iter.next();
+        }
+        self.consoles = slots.into_iter().flatten().collect();
+    }
+
+    fn persist_terminal_layout(&mut self) {
+        let Some(dir) = self.client.recovery_dir.parent().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let mut layout = self.terminal_state.saved_layout.clone();
+        if let Some(height) = self.terminal_state.height {
+            layout.height = Some(height.round());
+        }
+        if let Some(thread) = self.selected {
+            let has_consoles = self.consoles.iter().any(|c| c.thread == thread);
+            if has_consoles || self.terminal_state.restored_thread == Some(thread) {
+                let drawer_active = if self.terminal_in_panel() {
+                    self.terminal_state.drawer
+                } else {
+                    self.console.filter(|id| {
+                        self.consoles
+                            .iter()
+                            .any(|c| c.id == *id && c.thread == thread && !c.in_panel)
+                    })
+                };
+                if let Some(id) = drawer_active {
+                    self.terminal_state.last_active.insert(thread, id);
+                }
+                let tabs: Vec<SavedTerminalTab> = self
+                    .consoles
+                    .iter()
+                    .filter(|c| c.thread == thread)
+                    .map(|c| {
+                        let (rows, cols) = c.parser.screen().size();
+                        SavedTerminalTab {
+                            id: c.id,
+                            number: c.number,
+                            group: c.group,
+                            stacked: c.stacked,
+                            in_panel: c.in_panel,
+                            rows,
+                            cols,
+                        }
+                    })
+                    .collect();
+                let active = drawer_active.or_else(|| {
+                    self.terminal_state
+                        .last_active
+                        .get(&thread)
+                        .copied()
+                        .filter(|id| tabs.iter().any(|t| t.id == *id && !t.in_panel))
+                });
+                if tabs.is_empty() {
+                    layout.threads.remove(&thread);
+                } else {
+                    layout.threads.insert(
+                        thread,
+                        SavedThreadTerminals {
+                            open: drawer_active.is_some(),
+                            active,
+                            tabs,
+                        },
+                    );
+                }
+            }
+        }
+        if self.loaded {
+            layout
+                .threads
+                .retain(|id, _| self.state.threads.iter().any(|t| t.id == *id));
+        }
+        if layout != self.terminal_state.saved_layout {
+            self.terminal_state.saved_layout = layout.clone();
+            store_terminal_layout(&dir, &layout);
+        }
+    }
+
     pub(super) fn terminal_label(&self, id: Id, index: usize) -> String {
         self.consoles
             .iter()
@@ -205,6 +742,7 @@ impl Workspace {
         };
         let closed = self.consoles.remove(index);
         self.terminal_state.selections.remove(&id);
+        let closed_thread = closed.thread;
         let side = closed.in_panel && Some(closed.thread) == self.selected;
         if side && !self.consoles.iter().any(|t| t.group == closed.group) {
             if self.console == Some(id) {
@@ -215,10 +753,14 @@ impl Workspace {
                 self.terminal_state.side = None;
             }
             self.close_tab(Panel::TerminalTab(closed.group), window, cx);
+            self.persist_terminal_layout();
             return;
         }
         let background = side && !self.terminal_in_panel();
         if self.console != Some(id) && !(background && self.terminal_state.side == Some(id)) {
+            if Some(closed_thread) == self.selected {
+                self.persist_terminal_layout();
+            }
             return;
         }
         // Prefer a sibling in the same split before moving to another tab.
@@ -239,6 +781,10 @@ impl Workspace {
         }
         if !background && self.console.is_none() && self.focus.is_focused(window) {
             self.focus_composer(window, cx);
+        }
+        if Some(closed_thread) == self.selected {
+            self.terminal_state.restored_thread = Some(closed_thread);
+            self.persist_terminal_layout();
         }
     }
     pub(super) fn terminal_in_panel(&self) -> bool {
@@ -390,6 +936,7 @@ impl Workspace {
                 term.stacked = stacked;
             }
         }
+        self.persist_terminal_layout();
         cx.notify();
     }
 
@@ -421,11 +968,13 @@ impl Workspace {
             && !new
         {
             self.terminal_state.last_active.insert(thread, id);
+            self.terminal_state.restored_thread = Some(thread);
             if in_panel {
                 self.hide_panel(window, cx);
             } else {
                 self.console = None;
             }
+            self.persist_terminal_layout();
             self.focus_composer(window, cx);
             return;
         }
@@ -437,6 +986,8 @@ impl Workspace {
                 .max_by_key(|t| self.terminal_state.last_active.get(&thread) == Some(&t.id))
         {
             self.console = Some(t.id);
+            self.terminal_state.restored_thread = Some(thread);
+            self.persist_terminal_layout();
         } else {
             let id = Id::new_v4();
             match self.client.send(Request::Terminal(
@@ -454,6 +1005,8 @@ impl Workspace {
                     let mut term = Console::new(id, thread, &self.consoles);
                     term.in_panel = in_panel;
                     self.consoles.push(term);
+                    self.terminal_state.restored_thread = Some(thread);
+                    self.persist_terminal_layout();
                 }
                 Err(error) => {
                     self.toast = Some(error.to_string());
@@ -498,6 +1051,7 @@ impl Workspace {
         }
         let value = input::key(k, screen.application_cursor());
         if !value.is_empty() {
+            screen.set_scrollback(0);
             self.write_terminal(value.into_bytes());
         }
     }
@@ -600,6 +1154,7 @@ impl Workspace {
         .min_h_0()
         .min_w_0()
         .overflow_hidden();
+        let mut resized_any = false;
         for (i, (_, id)) in members.iter().enumerate() {
             // Split tracks meet at rounded pixel edges. Only the subsequent
             // pane pays for the one-pixel divider inside that track.
@@ -633,12 +1188,19 @@ impl Workspace {
             {
                 self.terminal_state.selections.remove(id);
             }
-            if term.parser.screen().size() != (rows, cols) {
+            if term.end > 0 {
+                term.reattached = false;
+            }
+            let waiting_scrollback = term.reattached
+                && term.end == 0
+                && term.created_at.elapsed() < std::time::Duration::from_millis(250);
+            if !waiting_scrollback && term.parser.screen().size() != (rows, cols) {
                 term.resize(rows, cols);
                 let req =
                     Request::Terminal(term.thread, term.id, TerminalAction::Resize { rows, cols });
                 self.request(req);
                 self.terminal_state.selections.remove(id);
+                resized_any = true;
             }
             let history = self.consoles[index].history_rows();
             if *id == active {
@@ -671,6 +1233,20 @@ impl Workspace {
                     .border_color(self.edge())
                 }),
             );
+        }
+        if resized_any && !self.terminal_state.resizing {
+            self.persist_terminal_layout();
+        } else if self.terminal_state.resizing
+            && self.terminal_state.height.map(f32::round) != self.terminal_state.saved_layout.height
+        {
+            self.terminal_state.save_height_task = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let _ = weak.update(cx, |this, _| {
+                    this.persist_terminal_layout();
+                });
+            }));
         }
         let mut shell = row()
             .items_stretch()

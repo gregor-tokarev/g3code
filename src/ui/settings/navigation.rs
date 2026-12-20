@@ -349,7 +349,44 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let compact = window.viewport_size().width < px(768.) && !self.preferences.compact_search;
+        let narrow = unscale_px(window.viewport_size().width) < 768.;
+        if narrow && self.preferences.compact_search {
+            let overlay_scope = self
+                .preferences
+                .discovery
+                .control(&"compact-search-scope".into(), cx)
+                .tab_stop(false);
+            let overlay_end = self
+                .preferences
+                .discovery
+                .control(&"compact-search-end".into(), cx)
+                .tab_stop(false);
+            let first = self
+                .preferences
+                .discovery
+                .control(&"close-compact-search".into(), cx);
+            if reverse {
+                if !overlay_scope.contains_focused(window, cx) || first.is_focused(window) {
+                    overlay_end.focus(window, cx);
+                }
+                window.focus_prev(cx);
+            } else if overlay_scope.contains_focused(window, cx) {
+                window.focus_next(cx);
+            }
+            if !overlay_scope.contains_focused(window, cx) {
+                first.focus(window, cx);
+            }
+            if self
+                .settings_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                self.preferences.tabs.set_offset(Point::default());
+            }
+            return;
+        }
+        let compact = narrow && !self.preferences.compact_search;
         let first = if compact {
             self.preferences
                 .discovery
@@ -385,18 +422,27 @@ impl Workspace {
             .control(&format!("settings-{page}").into(), cx)
     }
 
-    fn focus_section(&self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.section_focus(page, cx).focus(window, cx);
+    fn scroll_section_tab(&self, page: &str, window: &Window) {
+        let active_page = match page {
+            "Open source licenses" => "About",
+            "Diagnostics" => "Maintenance",
+            name => name,
+        };
         let tabs = self.settings_matches("");
-        if let Some(i) = tabs.iter().position(|(_, name, _)| *name == page) {
+        if let Some(i) = tabs.iter().position(|(_, name, _)| *name == active_page) {
             let compact =
-                window.viewport_size().width < px(768.) && !self.preferences.compact_search;
+                unscale_px(window.viewport_size().width) < 768. && !self.preferences.compact_search;
             let groups = tabs[..=i]
                 .iter()
                 .filter(|(_, name, _)| section_group(name, compact).is_some())
                 .count();
             self.preferences.tabs.scroll_to_item(1 + i + groups);
         }
+    }
+
+    fn focus_section(&self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.section_focus(page, cx).focus(window, cx);
+        self.scroll_section_tab(page, window);
     }
 
     pub(in crate::ui) fn navigate_settings(
@@ -433,6 +479,9 @@ impl Workspace {
         self.preferences.compact_search = false;
         self.clear_search(window, cx);
         self.act(Act::Settings(page), window, cx);
+        if search_jump {
+            self.scroll_section_tab(page, window);
+        }
         // Routing isn't available here. As on a single-machine desktop,
         // the sharing search result opens the Environments overview.
         if label.is_empty() || (label == page && !search_jump) || label == "Pull request sharing" {
@@ -525,12 +574,16 @@ impl Workspace {
             | "Terminal close confirmation"
             | "Quit shortcut" => 2,
             "Project grouping" | "Project order" | "Working section" | "Navigation entries" => 1,
-            "Language" | "Time format" | "Tool calls in chat" | "Zen mode" => 3,
+            "Show usage consumed"
+            | "Language"
+            | "Time format"
+            | "Open threads at your last message" => 3,
+            "Tool calls in chat" | "Zen mode" => 4,
             "Show skills in slash menu" => {
                 self.preferences.expanded.insert("advanced-chat");
                 0
             }
-            "Screen reader window title" => 4,
+            "Screen reader announcements" | "Screen reader window title" => 5,
             "Interface"
             | "Interface scale"
             | "Contrast"
@@ -668,12 +721,46 @@ impl Workspace {
             cx.notify();
             return true;
         }
-        if self.theme_key(key, window, cx) {
+        if self.preferences.dialog.is_none() && self.labs_warning_pending() {
+            let back = self
+                .preferences
+                .discovery
+                .control(&"labs-go-back".into(), cx);
+            let accept = self
+                .preferences
+                .discovery
+                .control(&"labs-accept".into(), cx);
+            match key {
+                "tab" if !primary && !stroke.modifiers.alt => {
+                    if back.is_focused(window) {
+                        accept.focus(window, cx);
+                    } else {
+                        back.focus(window, cx);
+                    }
+                }
+                "escape" => {
+                    self.act(Act::Settings("General"), window, cx);
+                }
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        if self.theme_key(stroke, window, cx) {
+            return true;
+        }
+        if !self.theme_editor_open()
+            && self.preferences.dialog.is_none()
+            && self.preferences.picker.is_none()
+            && self.recording.is_none()
+            && self.bound_command(&shortcuts::chord(stroke), window, cx) == Some("theme.editor")
+        {
+            self.new_theme(window, cx);
             return true;
         }
         if self.settings == Some("About")
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.about_popup_key(key, shift, window, cx)
         {
             return true;
@@ -728,6 +815,26 @@ impl Workspace {
             && key == "tab"
         {
             self.preferences.discovery.advance(shift, window, cx);
+            cx.notify();
+            return true;
+        }
+        if self.welcome
+            && self.settings.is_none()
+            && self.preferences.dialog.is_none()
+            && self.preferences.codex_login.is_none()
+            && self.preferences.discovery.importing.is_none()
+            && self.preferences.discovery.from_settings
+            && !primary
+            && !stroke.modifiers.alt
+            && key == "escape"
+        {
+            if self.preferences.install.is_some() || !self.preferences.discovery.installs.is_empty()
+            {
+                self.preferences.install = None;
+                self.preferences.discovery.installs.clear();
+            } else {
+                self.cancel_welcome_to_settings(window, cx);
+            }
             cx.notify();
             return true;
         }
@@ -821,7 +928,7 @@ impl Workspace {
             return true;
         }
         if self.settings == Some("Usage") {
-            return self.usage_key(key, window, cx);
+            return self.usage_key(stroke, window, cx);
         }
         if self.settings == Some("Appearance")
             && !primary
@@ -874,7 +981,7 @@ impl Workspace {
         if key == "tab"
             && !primary
             && !shift
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.settings == Some("Providers")
             && self.preferences.dialog.is_none()
             && self
@@ -885,7 +992,7 @@ impl Workspace {
         {
             self.preferences.picker = None;
             self.preferences.tabs.set_offset(Point::default());
-            if window.viewport_size().width < px(768.) && !self.preferences.compact_search {
+            if unscale_px(window.viewport_size().width) < 768. && !self.preferences.compact_search {
                 self.preferences
                     .discovery
                     .control(&"find-settings".into(), cx)
@@ -898,9 +1005,10 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
+            && self.preferences.dialog.is_none()
             && self.preferences.compact_search
-            && window.viewport_size().width < px(768.)
+            && unscale_px(window.viewport_size().width) < 768.
             && self.settings_search.read(cx).value().is_empty()
             && self
                 .settings_search
@@ -922,7 +1030,7 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
-            && !window.modifiers().alt
+            && !stroke.modifiers.alt
             && self.preferences.dialog.is_none()
             && self.preferences.picker.is_none()
             && shift
@@ -943,21 +1051,17 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
-            && !window.modifiers().alt
-            && (self.row_settings()
-                || self.focus.is_focused(window)
-                || self
-                    .preferences
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| t.focus.is_focused(window)))
+            && !stroke.modifiers.alt
+            && self.settings.is_some()
             && self.preferences.dialog.is_none()
+            && !self.theme_editor_open()
+            && !self.preferences.keys.open()
+            && self.recording.is_none()
             && let Some(scope) = self.preferences.row_scope.get()
-            && self
-                .preferences
-                .picker
-                .as_ref()
-                .is_none_or(|p| components::row_menu(p.key) || p.key == "thread-details")
+            && self.preferences.picker.as_ref().is_none_or(|p| {
+                !matches!(p.key, "scope" | "machine" | "checkout" | "runtime-auth")
+                    && !components::thread_choice(p.key)
+            })
         {
             // Shift+Tab from a menu returns to the trigger. From the first
             // control it wraps to the last control inside the settings modal.
@@ -1020,11 +1124,15 @@ impl Workspace {
                     if matches!(p.key, "scope" | "machine" | "checkout" | "runtime-auth")
                         || components::thread_choice(p.key) =>
                 {
-                    // Let the native focus chain advance from the trigger.
                     self.preferences.picker = None;
                     self.restore_scope_focus(window, cx);
+                    if !shift
+                        && let Some(scope) = self.preferences.row_scope.get()
+                    {
+                        self.cycle_preference_controls(scope, false, window, cx);
+                    }
                     cx.notify();
-                    return shift;
+                    return true;
                 }
                 _ if !p.options.is_empty()
                     && (typed.is_some() || matches!(key, "home" | "end" | "up" | "down")) =>
@@ -1116,6 +1224,9 @@ impl Workspace {
                 {
                     self.preferences.wizard = None;
                 }
+                if self.preferences.dialog == Some(Dialog::DeviceHost) {
+                    self.preferences.devices.clear_form();
+                }
                 self.preferences.dialog = None;
             }
         } else if self.settings.is_some() {
@@ -1124,10 +1235,11 @@ impl Workspace {
                 && let Some(days) = self.preferences.inputs.get("settle-days")
                 && days.read(cx).focus_handle(cx).is_focused(window)
             {
-                let stored = self.thread_preference("settle-days", "14").to_owned();
+                let stored = self.thread_preference("settle-days", SETTLE_DAYS).to_owned();
                 let draft = days.read(cx).value();
                 if key != "escape" {
-                    let value = draft.trim().parse::<i32>().unwrap_or_default();
+                    let fallback = stored.trim().parse::<i32>().unwrap_or(7);
+                    let value = draft.trim().parse::<i32>().unwrap_or(fallback);
                     let delta = if key == "up" { 1 } else { -1 };
                     let next = value.saturating_add(delta).clamp(1, 90);
                     self.preferences.settle_days_dirty |= next != value;
@@ -1141,28 +1253,60 @@ impl Workspace {
                     return true;
                 }
             }
+            if self.settings == Some("Browser")
+                && key == "escape"
+                && self.cancel_browser_input(window, cx)
+            {
+                cx.notify();
+                return true;
+            }
             let search = self.settings_search.read(cx).value();
             let focused = self
                 .settings_search
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window);
+            let text_input = window
+                .context_stack()
+                .iter()
+                .any(|ctx| ctx.contains("Input"))
+                || self.preferences.input_focused(window, cx)
+                || self.preferences.browser.input_focused(window, cx);
+            let mods = stroke.modifiers;
             let slash = key == "/"
                 && !focused
-                && (self.focus.is_focused(window)
-                    || self
-                        .preferences
-                        .target
-                        .as_ref()
-                        .is_some_and(|t| t.focus.is_focused(window))
-                    || matches!(
-                        self.settings,
-                        Some("General" | "Chat" | "Diffs & pull requests")
-                    )
-                    || self
-                        .settings_matches("")
-                        .iter()
-                        .any(|(_, page, _)| self.section_focus(page, cx).is_focused(window)));
+                && !primary
+                && !mods.control
+                && !mods.platform
+                && !mods.alt
+                && !text_input
+                && self.recording.is_none()
+                && !self.theme_editor_open()
+                && !self.preferences.keys.open()
+                && self.preferences.thread_traits.is_none()
+                && self.preferences.default_source.is_none()
+                && !self.preferences.models.menu_open()
+                && !self.preferences.fonts.size_menu_open()
+                && self.preferences.task_menu.is_none();
+            if (!text_input || primary || mods.alt)
+                && self.recording.is_none()
+                && !self.theme_editor_open()
+                && !self.preferences.themes.modal()
+                && !self.preferences.keys.open()
+                && self.preferences.thread_traits.is_none()
+                && self.preferences.default_source.is_none()
+                && !self.preferences.models.menu_open()
+                && !self.preferences.fonts.size_menu_open()
+                && self.preferences.task_menu.is_none()
+                && self.bound_command(&shortcuts::chord(stroke), window, cx) == Some("usage.open")
+            {
+                self.flush_scoped_inputs(window, cx);
+                self.preferences.compact_search = false;
+                self.clear_search(window, cx);
+                self.act(Act::Settings("Usage"), window, cx);
+                cx.notify();
+                return true;
+            }
             // Result navigation keeps focus on Search even when it scrolls off
             // screen. Reveal the caret before the input handles its own keys.
             if focused && matches!(key, "left" | "right" | "home" | "end") {
@@ -1172,11 +1316,7 @@ impl Workspace {
             }
             if slash || (primary && key == "f") {
                 self.preferences.compact_search = true;
-                if focused || window.viewport_size().width >= px(768.) {
-                    self.preferences.reveal_search_caret();
-                } else {
-                    self.preferences.tabs.set_offset(Point::default());
-                }
+                self.preferences.tabs.set_offset(Point::default());
                 self.settings_search.update(cx, |q, cx| {
                     q.focus(window, cx);
                     q.select_all(window, cx);
@@ -1184,6 +1324,16 @@ impl Workspace {
             } else if key == "escape" && focused && !search.is_empty() {
                 self.clear_search(window, cx);
                 self.settings_search.update(cx, |q, cx| q.focus(window, cx));
+            } else if key == "escape"
+                && self.preferences.compact_search
+                && unscale_px(window.viewport_size().width) < 768.
+            {
+                self.clear_search(window, cx);
+                self.preferences.compact_search = false;
+                self.preferences
+                    .discovery
+                    .control(&"find-settings".into(), cx)
+                    .focus(window, cx);
             } else if key == "escape" {
                 self.dismiss_settings(window, cx);
                 return true;
@@ -1206,7 +1356,7 @@ impl Workspace {
                 }
             } else if matches!(key, "up" | "down" | "home" | "end")
                 && !primary
-                && !window.modifiers().alt
+                && !stroke.modifiers.alt
                 && !focused
                 && search.is_empty()
             {
@@ -1538,9 +1688,46 @@ impl Workspace {
             .border_color(divider)
             .text_color(muted)
             .children(self.theme_marker("sidebar"))
+            .when(expanded, |s| {
+                s.child(
+                    row()
+                        .flex_none()
+                        .h(px(48.))
+                        .px(px(12.))
+                        .gap(px(8.))
+                        .border_b_1()
+                        .border_color(divider)
+                        .child(
+                            self.settings_control("close-compact-search", cx, |this, window, cx| {
+                                this.clear_search(window, cx);
+                                this.preferences.compact_search = false;
+                                this.preferences
+                                    .discovery
+                                    .control(&"find-settings".into(), cx)
+                                    .focus(window, cx);
+                            })
+                            .map(|s| self.nav_hover(s, "close-compact-search".into(), cx))
+                            .px(px(6.))
+                            .h(px(28.))
+                            .gap(px(6.))
+                            .text_color(self.fg())
+                            .aria_label("Back to settings")
+                            .child(icon("arrow-left").size(px(14.)).text_color(muted))
+                            .child(self.settings_text("Back")),
+                        )
+                        .child(spacer())
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(weight())
+                                .text_color(muted)
+                                .child(self.settings_text(page)),
+                        ),
+                )
+            })
             .child(tabs)
             .child(scroll_fade(self.preferences.tabs.clone(), background))
-            .when(!compact && !expanded, |s| {
+            .when(!compact, |s| {
                 let offline = self.preferences.environment.offline();
                 let label = if !offline {
                     "Sign in to G3 Connect"
@@ -1623,8 +1810,9 @@ impl Workspace {
             0.
         };
         let top = (if width >= 1024. { 40_f32 } else { 52_f32 }).max(min_top);
-        let panel_width = (width - 2. * margin).min(1280.);
-        let panel_height = (height - margin - top).min(960.);
+        let cap = 1. / scale::current().min(1.);
+        let panel_width = (width - 2. * margin).min(1280. * cap);
+        let panel_height = (height - margin - top).min(960. * cap);
         if page == "Usage" {
             return self.usage_overlay(panel_width, panel_height, top - margin, window, cx);
         }
@@ -1823,9 +2011,6 @@ impl Workspace {
                             .h_full()
                             .when(expanded, |s| s.ml(px(split)))
                             .child(header)
-                            .when(page == "Projects" && !self.needs_overview_scope(), |s| {
-                                s.child(self.project_import(padding, cx))
-                            })
                             .child(
                                 div()
                                     .relative()
@@ -1840,16 +2025,35 @@ impl Workspace {
                             ),
                     )
                     // Keep the page mounted under the compact search. Paint
-                    // the list last, but tab through it before the page.
+                    // the list last, and trap keyboard Tab navigation inside it.
                     .when(expanded, |s| {
+                        let overlay_scope = self
+                            .preferences
+                            .discovery
+                            .control(&"compact-search-scope".into(), cx)
+                            .tab_stop(false);
+                        let overlay_end = self
+                            .preferences
+                            .discovery
+                            .control(&"compact-search-end".into(), cx)
+                            .tab_stop(false);
                         s.child(
                             self.settings_nav(page, false, true, cx)
+                                .track_focus(&overlay_scope)
                                 .absolute()
                                 .inset_0()
                                 .occlude()
                                 .tab_group()
                                 .tab_index(-1)
-                                .tab_stop(false),
+                                .tab_stop(false)
+                                .child(
+                                    div()
+                                        .id("compact-search-tab-end")
+                                        .track_focus(&overlay_end)
+                                        .tab_index(0)
+                                        .tab_stop(false)
+                                        .size_0(),
+                                ),
                         )
                     })
                     .child(
@@ -1945,16 +2149,75 @@ impl Workspace {
                     s.child(self.settings_dialog(d, window, cx))
                 }
             })
+            .when(
+                self.preferences.dialog.is_none() && self.labs_warning_pending(),
+                |s| s.child(self.labs_warning_dialog(window, cx)),
+            )
+    }
+
+    // Commit and detach project-scoped text inputs synchronously while
+    // `preferences.scope` is still set, so deferred Blur events on close
+    // or scope switches cannot write edits into global "All projects".
+    pub(super) fn flush_scoped_inputs(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.preferences.title_instructions.take() {
+            let value = field.read(cx).value();
+            let trimmed = value.trim();
+            if self.thread_preference("title-instructions", "") != trimmed {
+                self.apply_setting("title-instructions", trimmed, win, cx);
+            }
+        }
+        if let Some(field) = self.preferences.inputs.remove("settle-days") {
+            let value = field.read(cx).value();
+            let dirty = std::mem::take(&mut self.preferences.settle_days_dirty);
+            let valid = value
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|n| (1..=90).contains(n));
+            if dirty && let Some(days) = valid {
+                let next = days.to_string();
+                self.apply_setting("settle-days", &next, win, cx);
+            }
+        }
+        if let Some(field) = self.preferences.branch_instructions.take() {
+            let value = field.read(cx).value();
+            let trimmed = value.trim();
+            if self.thread_preference("branch-name-instructions", "") != trimmed {
+                self.apply_setting("branch-name-instructions", trimmed, win, cx);
+            }
+        }
+        if let Some(field) = self.preferences.inputs.remove("worktree-prefix") {
+            let value = field.read(cx).value();
+            let trimmed = value.trim();
+            if self.thread_preference("worktree-prefix", "g3") != trimmed {
+                self.apply_setting("worktree-prefix", trimmed, win, cx);
+            }
+        }
+        for (key, field) in std::mem::take(&mut self.preferences.writing_areas) {
+            let value = field.read(cx).value();
+            let trimmed = value.trim();
+            if self.thread_preference(key, "") != trimmed {
+                if self.preferences.scope.is_none() && trimmed.is_empty() {
+                    self.state.options.preferences.remove(key);
+                    self.save_settings();
+                } else {
+                    self.apply_setting(key, trimmed, win, cx);
+                }
+            }
+        }
     }
 
     pub(super) fn dismiss_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.flush_scoped_inputs(win, cx);
+        self.preferences.cleanup = Default::default();
+        self.preferences.devices.clear_form();
         if let Some((id, previous)) = self.preferences.previous_thread_default.take()
             && self.selected == Some(id)
         {
             self.refresh_selected_draft(Some(&previous), cx);
         }
         self.preferences.themes.leave_settings();
-        self.preferences.pairing = Default::default();
+        self.preferences.pairing.clear_draft();
         self.preferences.scope = None;
         self.preferences.this_machine = false;
         self.preferences.provider_setup_targeted = false;

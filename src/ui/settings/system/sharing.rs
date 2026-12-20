@@ -346,7 +346,7 @@ impl Workspace {
                             .child("Use in another app (MCP)"),
                         )
                         .child(
-                            self.settings_button("revoke-clients", cx, move |this, _, _| {
+                            self.flat_settings_button("revoke-clients", cx, move |this, _, _| {
                                 if !can_revoke {
                                     return;
                                 }
@@ -356,15 +356,20 @@ impl Workspace {
                                 this.preferences.expanded.remove("invitation-copied");
                                 this.preferences.expanded.remove("mcp-copied");
                             })
+                            .when(self.state.options.light, |s| s.bg(self.outline_fill()))
                             .h(button_height)
                             .text_size(button_text)
                             .px(px(6.5))
                             .text_color(rgb(0xf85454))
                             .when(can_revoke, |s| {
+                                let hover_bg = self.over();
                                 self.sharing_focus(s, "revoke-clients", 2., cx)
+                                    .hover(move |s| s.bg(hover_bg))
                             })
                             .when(!can_revoke, |s| {
-                                s.cursor_default().hover(move |s| s.bg(disabled_fill))
+                                s.opacity(0.45)
+                                    .cursor_default()
+                                    .hover(move |s| s.bg(disabled_fill))
                             })
                             .child("Revoke others"),
                         )

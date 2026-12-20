@@ -1,5 +1,5 @@
 use super::*;
-use g3_server::search_filter::MAX_QUERY;
+use g3_server::search_filter::{Filters, MAX_QUERY};
 mod files;
 use std::{ops::Range, path::Path};
 use unicode_normalization::UnicodeNormalization;
@@ -165,17 +165,24 @@ impl Workspace {
         self.search.debounce = None;
         self.search.request = None;
         self.search.error = None;
-        self.search.contents = Default::default();
-        self.search.rendered_matches = 0;
-        self.search.focused_match = None;
-        self.search.syntax.clear();
-        self.search.highlighter = None;
-        self.cursor = 0;
-        self.menu_scroll.set_offset(Point::default());
         if self.search.owner.is_none() || text.trim().is_empty() {
+            self.search.contents = Default::default();
+            self.search.rendered_matches = 0;
+            self.search.focused_match = None;
+            self.search.syntax.clear();
+            self.search.highlighter = None;
+            self.cursor = 0;
+            self.menu_scroll.set_offset(Point::default());
             return;
         }
         if text.encode_utf16().count() > MAX_QUERY {
+            self.search.contents = Default::default();
+            self.search.rendered_matches = 0;
+            self.search.focused_match = None;
+            self.search.syntax.clear();
+            self.search.highlighter = None;
+            self.cursor = 0;
+            self.menu_scroll.set_offset(Point::default());
             self.search.error = Some(format!("Search is limited to {MAX_QUERY} characters."));
             return;
         }
@@ -217,9 +224,26 @@ impl Workspace {
                 }
                 api::Event::Workspace(_, WorkspaceResult::Contents(results)) => {
                     self.search.contents.clone_from(results);
+                    self.search.rendered_matches = 0;
+                    self.search.focused_match = None;
+                    self.search.syntax.clear();
+                    self.search.highlighter = None;
+                    self.cursor = 0;
+                    self.menu_scroll.set_offset(Point::default());
                     self.extend_search_results(MATCH_BATCH, cx);
                 }
-                api::Event::Error(message) => self.search.error = Some(message.clone()),
+                api::Event::Error(message) => {
+                    if self.menu == Some(Menu::Contents) {
+                        self.search.contents = Default::default();
+                        self.search.rendered_matches = 0;
+                        self.search.focused_match = None;
+                        self.search.syntax.clear();
+                        self.search.highlighter = None;
+                        self.cursor = 0;
+                        self.menu_scroll.set_offset(Point::default());
+                    }
+                    self.search.error = Some(message.clone());
+                }
                 _ => {}
             }
         }
@@ -334,8 +358,10 @@ impl Workspace {
         }
         if let Some(i) = active {
             if matches!(key.key.as_str(), "enter" | "space") {
-                let hit = &matches[i];
-                self.act(Act::Jump(hit.path.clone(), hit.line), window, cx);
+                if !self.search.loading() {
+                    let hit = &matches[i];
+                    self.act(Act::Jump(hit.path.clone(), hit.line), window, cx);
+                }
             } else if Self::dialog_scroll_key(&self.menu_scroll, &key.key, key.modifiers.shift) {
                 self.reveal_file_scrollbar(cx);
                 cx.notify();
@@ -457,8 +483,12 @@ impl Workspace {
             }
             return true;
         }
+        let palette_submenu = self.in_palette_submenu();
         if !key.modifiers.modified()
-            || !(child || self.menu == Some(Menu::Palette) || (self.menu.is_none() && self.welcome))
+            || !(child
+                || self.menu == Some(Menu::Palette)
+                || palette_submenu
+                || (self.menu.is_none() && self.welcome))
         {
             return false;
         }
@@ -472,7 +502,7 @@ impl Workspace {
         .find(|(id, _)| command == Some(*id)) else {
             return false;
         };
-        if self.menu == Some(target) {
+        if self.menu == Some(target) || (target == Menu::Palette && palette_submenu) {
             self.act(Act::Dismiss, window, cx);
         } else {
             self.switch_search_dialog(target, window, cx);
@@ -694,9 +724,15 @@ impl Workspace {
         controls
     }
 
+    pub(super) fn has_file_highlight_query(&self, query: &str) -> bool {
+        let (filtered, _) = Filters::files(relative_query(query));
+        !filtered.trim().is_empty()
+    }
+
     pub(super) fn file_label(&self, text: String, query: &str) -> StyledText {
         let text = panels::path_label(&text);
-        let query = relative_query(query).split_whitespace().collect::<String>();
+        let (filtered, _) = Filters::files(relative_query(query));
+        let query = filtered.split_whitespace().collect::<String>();
         let hits = highlight_ranges(&text, &query);
         StyledText::new(text).with_highlights(hits.into_iter().map(|range| {
             (
@@ -802,31 +838,60 @@ impl Workspace {
                 let files = if total == 1 { "file" } else { "files" };
                 format!("{count}{plus} {results} in {total} {files}")
             };
+            let spinner = if loading {
+                let glyph = icon("loader-circle").size(px(12.)).text_color(self.dim());
+                Some(if cx.reduce_motion() {
+                    glyph.into_any_element()
+                } else {
+                    glyph
+                        .with_animation(
+                            "content-search-spin",
+                            Animation::new(std::time::Duration::from_millis(800)).repeat(),
+                            |glyph, phase| {
+                                glyph.with_transformation(Transformation::rotate(radians(
+                                    phase * std::f32::consts::TAU,
+                                )))
+                            },
+                        )
+                        .into_any_element()
+                })
+            } else {
+                None
+            };
             panel = panel.child(
                 row()
                     .flex_none()
                     .h(px(36.))
                     .px(px(12.))
+                    .gap(px(8.))
                     .text_size(px(12.))
-                    .text_color(if error { rgb(0xe7000b) } else { self.dim() })
+                    .text_color(if error && !loading {
+                        rgb(0xe7000b)
+                    } else {
+                        self.dim()
+                    })
                     .border_b_1()
                     .border_color(self.edge())
+                    .children(spinner)
                     .child(label),
             );
         }
         if matches.is_empty() {
+            let empty_message = if self.current().is_none() {
+                Some("Open a project to search its files.")
+            } else if !searched {
+                Some("Type to search across your project.")
+            } else if !loading && self.search.error.is_none() {
+                Some("No results found.")
+            } else {
+                None
+            };
             return panel.child(
                 row()
                     .flex_1()
                     .justify_center()
                     .text_color(self.dim())
-                    .child(if self.current().is_none() {
-                        "Open a project to search its files."
-                    } else if searched && !loading && self.search.error.is_none() {
-                        "No results found."
-                    } else {
-                        "Type to search across your project."
-                    }),
+                    .when_some(empty_message, |r, message| r.child(message)),
             );
         }
         let mut list = col()
@@ -889,14 +954,23 @@ impl Workspace {
                         }),
                 ),
             );
+            let match_row = if loading {
+                row()
+                    .id(format!("file-match-{index}"))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .cursor_default()
+            } else {
+                self.button_base(
+                    format!("file-match-{index}"),
+                    Act::Jump(path.to_owned(), hit.line),
+                    cx,
+                )
+            };
             list = list.child(
                 item.child(
-                    self.button_base(
-                        format!("file-match-{index}"),
-                        Act::Jump(path.to_owned(), hit.line),
-                        cx,
-                    )
-                    .justify_start()
+                    match_row
+                        .justify_start()
                     .gap(px(12.))
                     .w_full()
                     .h(px(28.))

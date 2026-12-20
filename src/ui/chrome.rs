@@ -3,6 +3,39 @@ use super::*;
 pub(super) mod project_icons;
 
 pub(super) const PULL_REQUEST_ICON: &str = "git-pull-request-arrow";
+const DEFAULT_SIDEBAR_WIDTH: f32 = 256.;
+const SIDEBAR_WIDTH_FILE: &str = "chat_thread_sidebar_width";
+const TITLE_MENU_OPEN_DELAY_MS: u64 = 400;
+
+struct PendingTitleMenu {
+    workspace: EntityId,
+    thread: Id,
+    _task: Task<()>,
+}
+
+thread_local! {
+    static PENDING_TITLE_MENU: std::cell::RefCell<Option<PendingTitleMenu>> =
+        const { std::cell::RefCell::new(None) };
+    static HYDRATED_SIDEBAR_WIDTH: std::cell::RefCell<HashSet<EntityId>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+fn cancel_pending_title_menu(workspace: EntityId) {
+    PENDING_TITLE_MENU.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|p| p.workspace == workspace) {
+            *slot = None;
+        }
+    });
+}
+
+fn has_pending_title_menu(workspace: EntityId) -> bool {
+    PENDING_TITLE_MENU.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|p| p.workspace == workspace)
+    })
+}
 
 pub(super) struct ChromeAssets;
 
@@ -567,6 +600,134 @@ impl Workspace {
         self.navigation_tool(name, action, icon(name), false, cx)
     }
 
+    fn has_reachable_history(&self, back: bool) -> bool {
+        let history = if back { &self.back } else { &self.forward };
+        history.iter().any(|&target| {
+            let reachable = match target {
+                Some(id) => self.state.threads.iter().any(|t| t.id == id),
+                None => self.state.projects.is_empty(),
+            };
+            reachable && target != self.selected
+        })
+    }
+
+    pub(super) fn load_sidebar_width(client: &Client) -> Option<f32> {
+        let dir = client.recovery_dir.parent()?;
+        std::fs::read_to_string(dir.join(SIDEBAR_WIDTH_FILE))
+            .ok()?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|w| w.is_finite() && *w >= 208.)
+    }
+
+    fn hydrate_sidebar_width(&mut self, workspace: EntityId) {
+        let first = HYDRATED_SIDEBAR_WIDTH.with(|seen| seen.borrow_mut().insert(workspace));
+        if !first {
+            return;
+        }
+        if (self.sidebar_width - DEFAULT_SIDEBAR_WIDTH).abs() < f32::EPSILON
+            && let Some(width) = Self::load_sidebar_width(&self.client)
+        {
+            self.sidebar_width = width;
+        }
+    }
+
+    fn save_sidebar_width(&mut self) {
+        if let Some(dir) = self.client.recovery_dir.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            if let Err(error) =
+                std::fs::write(dir.join(SIDEBAR_WIDTH_FILE), self.sidebar_width.to_string())
+            {
+                self.toast = Some(format!("Could not save the sidebar width. {error}"));
+            }
+        }
+    }
+
+    fn clear_sidebar_width(&mut self) {
+        if let Some(dir) = self.client.recovery_dir.parent() {
+            let path = dir.join(SIDEBAR_WIDTH_FILE);
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                self.toast = Some(format!("Could not reset the sidebar width. {error}"));
+            }
+        }
+    }
+
+    fn finish_sidebar_resize(&mut self) -> bool {
+        if !self.resizing {
+            return false;
+        }
+        self.resizing = false;
+        self.save_sidebar_width();
+        true
+    }
+
+    fn schedule_title_menu(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity_id();
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(TITLE_MENU_OPEN_DELAY_MS))
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let still_pending = PENDING_TITLE_MENU.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|p| p.workspace == workspace && p.thread == id)
+                    {
+                        *slot = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if still_pending
+                    && this.selected == Some(id)
+                    && this.renaming.is_none()
+                    && this.menu.is_none()
+                    && this.settings.is_none()
+                    && this.inbox.is_none()
+                    && this.workflows.is_none()
+                    && this
+                        .state
+                        .threads
+                        .iter()
+                        .any(|t| t.id == id && !t.unsent)
+                {
+                    this.activate(Act::Menu(Menu::Title(id)), window, cx);
+                }
+            });
+        });
+        PENDING_TITLE_MENU.with(|slot| {
+            *slot.borrow_mut() = Some(PendingTitleMenu {
+                workspace,
+                thread: id,
+                _task: task,
+            });
+        });
+    }
+
+    fn prune_pending_title_menu(&self, window: &Window, workspace: EntityId) {
+        PENDING_TITLE_MENU.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let invalid = slot.as_ref().is_some_and(|pending| {
+                pending.workspace == workspace
+                    && (self.selected != Some(pending.thread)
+                        || self.renaming.is_some()
+                        || self.menu.is_some()
+                        || self.settings.is_some()
+                        || self.inbox.is_some()
+                        || self.workflows.is_some()
+                        || !window.is_window_active())
+            });
+            if invalid {
+                *slot = None;
+            }
+        });
+    }
+
     pub(super) fn navigation_tool(
         &self,
         name: &'static str,
@@ -580,25 +741,12 @@ impl Workspace {
                 s.size(px(14.))
             })
             .when(illustrated, |s| s.text_color(rgba(0xffffffe6)));
-        if (matches!(action, Act::Back)
-            && self.back.is_empty()
-            && self.inbox.is_none()
-            && self.workflows.is_none())
-            || (matches!(action, Act::Forward) && self.forward.is_empty())
-        {
-            return row()
-                .id(name)
-                .flex_none()
-                .size(px(28.))
-                .justify_center()
-                .opacity(0.64)
-                .child(glyph);
-        }
         let (tip, command, above) = match (&action, name) {
             (Act::Sidebar, _) => ("Toggle main sidebar", "sidebar.toggle", false),
             (Act::Back, _) => ("Go back", "navigation.back", false),
             (Act::Forward, _) => ("Go forward", "navigation.forward", false),
-            (Act::Menu(Menu::FilterProjects), _) => ("Projects", "", false),
+            (Act::Menu(Menu::FilterProjects), _) => ("Filter threads by project", "", false),
+            (Act::Menu(Menu::AddProject), _) => ("New project", "", false),
             (Act::NewDefault, _) => ("New thread", "chat.newAlternate", false),
             (Act::Settings("General"), _) => ("Settings", "", true),
             (Act::Settings("Usage"), _) => ("Usage", "", true),
@@ -614,6 +762,44 @@ impl Workspace {
             (Act::Menu(Menu::Attachments), "paperclip") => ("Attach files or a folder", "", true),
             _ => ("", "", false),
         };
+        let disabled_opacity = if (matches!(action, Act::Back)
+            && !self.has_reachable_history(true)
+            && self.inbox.is_none()
+            && self.workflows.is_none())
+            || (matches!(action, Act::Forward) && !self.has_reachable_history(false))
+        {
+            Some(0.64)
+        } else if matches!(action, Act::NewDefault) && self.state.projects.is_empty() {
+            Some(0.4)
+        } else {
+            None
+        };
+        if let Some(opacity) = disabled_opacity {
+            let button = row()
+                .id(name)
+                .flex_none()
+                .size(px(28.))
+                .justify_center()
+                .cursor_default()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    row()
+                        .size_full()
+                        .justify_center()
+                        .opacity(opacity)
+                        .child(glyph),
+                );
+            if tip.is_empty() {
+                return button;
+            }
+            return self.with_hint(
+                button.aria_label(tip),
+                name,
+                self.shortcut_hint(tip, command),
+                above,
+                cx,
+            );
+        }
         let button = self
             .button_base(name, action, cx)
             .when_some(self.area_focus.navigation.get(name), |s, focus| {
@@ -788,6 +974,7 @@ impl Workspace {
         let vp = window.viewport_size();
         scale::current().to_bits().hash(&mut h);
         self.sidebar_width.to_bits().hash(&mut h);
+        self.resizing.hash(&mut h);
         f32::from(vp.width).to_bits().hash(&mut h);
         f32::from(vp.height).to_bits().hash(&mut h);
         window.is_window_active().hash(&mut h);
@@ -804,8 +991,8 @@ impl Workspace {
             (now() / 60).hash(&mut h);
         }
         self.selected.hash(&mut h);
-        self.back.is_empty().hash(&mut h);
-        self.forward.is_empty().hash(&mut h);
+        self.has_reachable_history(true).hash(&mut h);
+        self.has_reachable_history(false).hash(&mut h);
         self.disconnected.hash(&mut h);
         self.welcome.hash(&mut h);
         self.settings.is_some().hash(&mut h);
@@ -1189,20 +1376,28 @@ impl Workspace {
                             s.child(
                                 self.scope_trigger(window, cx)
                                     .track_focus(&self.area_focus.project_filter)
-                                    .focus(|s| s.border_2().border_color(rgb(0x3265f5))),
+                                    .focus_visible(|s| s.shadow(self.inset_focus_ring(1.))),
                             )
+                            .child(self.navigation_tool(
+                                "folder-plus",
+                                Act::Menu(Menu::AddProject),
+                                icon("folder-plus"),
+                                false,
+                                cx,
+                            ))
                         },
                     )
-                    .child(self.tool("square-pen", Act::NewDefault, cx).opacity(
-                        if self.selected.is_none() && self.state.projects.is_empty() {
-                            0.55
-                        } else {
-                            1.
-                        },
+                    .child(self.navigation_tool(
+                        "square-pen",
+                        Act::NewDefault,
+                        icon("square-pen"),
+                        false,
+                        cx,
                     )),
             )
             .child(list)
             .children(self.pressure_notice(cx))
+            .children(self.thread_undo_notice(cx))
             .child(
                 row()
                     .h(px(48.))
@@ -1230,22 +1425,77 @@ impl Workspace {
                     .when(!full_page && self.nav_enabled("Usage"), |s| {
                         s.child(self.tool("chart-no-axes-column", Act::Settings("Usage"), cx))
                     })
-                    .child(self.thread_undo_notice(cx))
+                    .child(spacer())
                     .child(self.sidebar_update_pill(cx)),
             )
             .when(!compact, |s| {
+                let resizing = self.resizing;
+                let accent = self.scheme_color(
+                    "accent",
+                    rgb(if self.state.options.light {
+                        0x1b4ed8
+                    } else {
+                        0x346bf1
+                    }),
+                );
+                let rail_highlight = if resizing {
+                    accent.opacity(0.6)
+                } else {
+                    self.fg().opacity(0.22)
+                };
+                let rail = div()
+                    .id("sidebar-resize")
+                    .aria_label("Resize Sidebar")
+                    .group("sidebar-resize")
+                    .relative()
+                    .size_full()
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.hint = None;
+                            if e.click_count >= 2 {
+                                this.resizing = false;
+                                this.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+                                this.clear_sidebar_width();
+                            } else {
+                                this.resizing = true;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(2.))
+                            .w(px(2.))
+                            .when(resizing, |s| s.bg(rail_highlight))
+                            .when(!resizing, |s| {
+                                s.group_hover("sidebar-resize", move |s| s.bg(rail_highlight))
+                            }),
+                    );
+                let rail = if resizing {
+                    rail
+                } else {
+                    self.placed_hint(
+                        rail,
+                        "sidebar-resize".into(),
+                        self.localized("Drag to resize sidebar").to_owned(),
+                        Anchor::LeftCenter,
+                        cx,
+                    )
+                };
                 s.child(
                     div()
                         .absolute()
                         .right(px(-2.))
                         .top_0()
                         .bottom_0()
-                        .w(px(5.))
-                        .cursor_col_resize()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, _| this.resizing = true),
-                        ),
+                        .w(px(6.))
+                        .child(rail),
                 )
             })
     }
@@ -1269,7 +1519,11 @@ impl Workspace {
         if let Some(t) = self.current() {
             let id = t.id;
             let project_name = self.project_name(t.project);
-            let tip = format!("New thread in {project_name}");
+            let tip = if t.project.is_some_and(|p| !p.is_nil()) {
+                format!("New thread in {project_name}")
+            } else {
+                "New thread without a project".to_owned()
+            };
             let context = |s: Stateful<Div>| {
                 s.when(self.renaming.is_none(), |s| {
                     s.on_mouse_down(
@@ -1356,13 +1610,45 @@ impl Workspace {
                     .when(!t.unsent, |r| {
                         let title_focused = self.area_focus.keyboard_hint == Some("title")
                             || (self.menu == Some(Menu::Title(t.id)) && self.menu_navigated);
+                        let title_bounds = bounds.clone();
+                        let title_button = row()
+                            .id("title")
+                            .cursor_pointer()
+                            .justify_center()
+                            .flex_none()
+                            .h(px(28.))
+                            .rounded(px(7.))
+                            .font_weight(weight())
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                cancel_pending_title_menu(cx.entity_id());
+                                match event {
+                                    ClickEvent::Mouse(click) => {
+                                        let rect = title_bounds.get();
+                                        let on_chevron = rect.size.width > px(0.)
+                                            && click.up.position.x >= rect.right() - px(18.);
+                                        if on_chevron {
+                                            this.activate(Act::Menu(Menu::Title(id)), window, cx);
+                                        } else if event.click_count() >= 2 {
+                                            if !event.modifiers().modified() {
+                                                this.activate(Act::Rename(id, true), window, cx);
+                                            }
+                                        } else {
+                                            if this.hint.take().is_some() {
+                                                cx.notify();
+                                            }
+                                            this.schedule_title_menu(id, window, cx);
+                                        }
+                                    }
+                                    ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => {
+                                        this.activate(Act::Menu(Menu::Title(id)), window, cx);
+                                    }
+                                }
+                            }));
                         r.child(
                             self.with_hint(
-                                context(self.button_base(
-                                    "title",
-                                    Act::Menu(Menu::Title(t.id)),
-                                    cx,
-                                )),
+                                context(title_button),
                                 "title",
                                 t.title.clone(),
                                 false,
@@ -1416,9 +1702,11 @@ impl Workspace {
             if self.panel.is_some() && !self.panel_sheet(window) {
                 return header.pr(px(12.));
             }
+            let terminal_open = self.console.is_some() && !self.terminal_in_panel();
             header = header
                 .child(
                     self.tool("panel-bottom", Act::Terminal, cx)
+                        .when(terminal_open, |s| s.bg(self.surface()))
                         .when(compact, |s| s.ml(px(4.))),
                 )
                 .child(
@@ -1538,6 +1826,11 @@ pub(super) fn drag_region(cx: &Context<Workspace>) -> Div {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hydrate_sidebar_width(cx.entity_id());
+        if self.resizing && !window.is_window_active() {
+            self.finish_sidebar_resize();
+        }
+        self.prune_pending_title_menu(window, cx.entity_id());
         self.sync_ui_scale(window, cx);
         self.sync_language(window, cx);
         if self.menu.is_some()
@@ -1647,6 +1940,16 @@ impl Render for Workspace {
             .clamp(11., 24.);
         let mut root = row()
             .id("workspace")
+            .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                let workspace = cx.entity_id();
+                if has_pending_title_menu(workspace)
+                    && (e.button != MouseButton::Left
+                        || e.click_count >= 2
+                        || !this.title_bounds.get().contains(&e.position))
+                {
+                    cancel_pending_title_menu(workspace);
+                }
+            }))
             .when(
                 matches!(
                     self.area_focus.keyboard_hint,
@@ -1679,37 +1982,34 @@ impl Render for Workspace {
             .font_family(face.to_string())
             .text_size(px(size * 0.875))
             .line_height(px(20.))
-            .when(
-                self.stash_drawer.held.is_some() || self.quit_key.is_some(),
-                |s| {
-                    s.on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                        if !(if cfg!(target_os = "macos") {
-                            event.platform
-                        } else {
-                            event.control
-                        }) {
-                            this.release_quit_key(cx);
-                        }
-                        // macOS may suppress the letter key-up while Command is pressed.
-                        let modifier_released = |key: &mut Keystroke| {
-                            let m = key.modifiers;
-                            (m.platform && !event.platform)
-                                || (m.control && !event.control)
-                                || (m.alt && !event.alt)
-                                || (m.shift && !event.shift)
-                        };
-                        this.stash_drawer.held.take_if(modifier_released);
-                    }))
-                    .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                        this.stash_drawer
-                            .held
-                            .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
-                        if event.keystroke.key == "q" {
-                            this.release_quit_key(cx);
-                        }
-                    }))
-                },
-            )
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if this.quit_key.is_some()
+                    && !(if cfg!(target_os = "macos") {
+                        event.platform
+                    } else {
+                        event.control
+                    })
+                {
+                    this.release_quit_key(cx);
+                }
+                // macOS may suppress the letter key-up while Command is pressed.
+                let modifier_released = |key: &mut Keystroke| {
+                    let m = key.modifiers;
+                    (m.platform && !event.platform)
+                        || (m.control && !event.control)
+                        || (m.alt && !event.alt)
+                        || (m.shift && !event.shift)
+                };
+                this.stash_drawer.held.take_if(modifier_released);
+            }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                this.stash_drawer
+                    .held
+                    .take_if(|held| held.key.eq_ignore_ascii_case(&event.keystroke.key));
+                if this.quit_key.is_some() && event.keystroke.key.eq_ignore_ascii_case("q") {
+                    this.release_quit_key(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, win, cx| {
                 if this.move_thread_drag(e, win, cx) {
                     return;
@@ -1725,14 +2025,26 @@ impl Render for Workspace {
                 }
                 this.drag_panels(e, win, cx);
                 if this.resizing {
-                    let (min, max) = this.sidebar_limits(win);
-                    this.sidebar_width = unscale_px(e.position.x).clamp(min, max);
-                    cx.notify();
+                    if !e.dragging() {
+                        if this.finish_sidebar_resize() {
+                            cx.notify();
+                        }
+                    } else {
+                        let (min, max) = this.sidebar_limits(win);
+                        this.sidebar_width = unscale_px(e.position.x).clamp(min, max);
+                        cx.notify();
+                    }
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
                 this.release_thread_drag(event, window, cx);
                 this.release_tab_drag(event, window, cx);
+                if event.button == MouseButton::Left {
+                    this.title_press = None;
+                    if this.finish_sidebar_resize() {
+                        cx.notify();
+                    }
+                }
             }))
             // An occluding sheet or a keyboard event during a drag can
             // suppress hover until the next pointer move. Still finish a
@@ -1742,13 +2054,20 @@ impl Render for Workspace {
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
                     this.release_thread_drag(event, window, cx);
                     this.release_tab_drag(event, window, cx);
+                    this.title_press = None;
+                    if this.finish_sidebar_resize() {
+                        cx.notify();
+                    }
+                    this.end_panel_drag();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.title_press = None;
-                    this.resizing = false;
+                    if this.finish_sidebar_resize() {
+                        cx.notify();
+                    }
                     this.end_panel_drag();
                 }),
             )
@@ -1776,7 +2095,11 @@ impl Render for Workspace {
         }
         if self.client.chooser {
             let chooser = self.environment_chooser(window, cx);
-            return window_state::resize_edges(root.child(chooser), window);
+            let mut view = root.child(chooser);
+            if let Some(overlay) = self.quit_hold_overlay() {
+                view = view.child(deferred(overlay).priority(10));
+            }
+            return window_state::resize_edges(view, window);
         }
         if self.welcome && self.settings.is_none() {
             root = root.child(self.welcome_page(window, cx));
@@ -1915,6 +2238,7 @@ impl Render for Workspace {
         if self.inbox.is_none()
             && self.workflows.is_none()
             && !self.settings_action_open()
+            && !(self.panel.is_some() && self.panel_sheet(window))
             && let Some(overlay) = self.details_overlay(window, cx)
         {
             root = root.child(overlay);
@@ -1927,7 +2251,11 @@ impl Render for Workspace {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(rgba(0x000000cc))
+                        .bg(if self.state.options.light {
+                            self.bg().opacity(0.6)
+                        } else {
+                            rgba(0x000000cc)
+                        })
                         .child(self.sidebar_view(window, cx))
                         .child(
                             div().id("dismiss-sidebar").h_full().flex_1().on_click(
@@ -2118,6 +2446,9 @@ impl Render for Workspace {
         if let Some(badge) = self.ui_scale_badge() {
             root = root.child(deferred(badge).priority(10));
         }
+        if let Some(overlay) = self.quit_hold_overlay() {
+            root = root.child(deferred(overlay).priority(10));
+        }
         if let Some(warning) = self.keybindings_warning(cx) {
             root = root.child(warning);
         } else if let Some(text) = &self.toast
@@ -2194,6 +2525,36 @@ pub(super) fn antigravity_icon() -> Img {
 }
 
 impl Workspace {
+    fn quit_hold_overlay(&self) -> Option<Stateful<Div>> {
+        let press = self.quit_key.as_ref()?;
+        Some(
+            row()
+                .id("quit-hold-overlay")
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.22))
+                .justify_center()
+                .px(px(16.))
+                .child(
+                    row()
+                        .justify_center()
+                        .max_w_full()
+                        .rounded_full()
+                        .bg(self.fg().opacity(0.95))
+                        .text_color(self.bg())
+                        .px(px(32.))
+                        .py(px(16.))
+                        .text_size(px(24.))
+                        .line_height(px(32.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_center()
+                        .shadow_xl()
+                        .child(press.hint().to_owned()),
+                ),
+        )
+    }
+
     pub(super) fn driver_for<'a>(&'a self, name: &'a str) -> &'a str {
         self.state
             .providers

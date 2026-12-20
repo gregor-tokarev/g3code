@@ -76,13 +76,27 @@ impl Workspace {
                 .detach();
             })
             .child("Open folder");
-        let mut sections = vec![self.scope_row(true, cx)];
+        let back = self
+            .settings_button("back-maintenance", cx, |this, win, cx| {
+                this.act(Act::Settings("Maintenance"), win, cx)
+            })
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+            .child(icon("arrow-left").size(px(14.)).text_color(self.dim()))
+            .child("Back");
+        let top = row()
+            .flex_none()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(self.scope_row(true, cx))
+            .child(div().px(self.settings_inset()).child(back));
+        let mut sections = vec![top];
         sections.extend(self.resource_monitor(cx));
         sections.extend([
-            self.settings_heading("Diagnostics").child(spacer()).child(
-                self.border_button("back-maintenance", Act::Settings("Maintenance"), cx)
-                    .child("Back"),
-            ),
+            self.settings_heading("Diagnostics"),
             self.settings_card()
                 .p(px(16.))
                 .gap(px(12.))
@@ -161,23 +175,158 @@ impl Workspace {
         )
     }
 
+    pub(super) fn labs_warning_pending(&self) -> bool {
+        self.settings == Some("Labs") && !self.pref_on("labsWarningAccepted", false)
+    }
+
+    pub(super) fn labs_warning_dialog(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let light = self.state.options.light;
+        let sheet = window.viewport_size().width < px(640.);
+        let back = self
+            .preferences
+            .discovery
+            .control(&"labs-go-back".into(), cx);
+        let accept = self
+            .preferences
+            .discovery
+            .control(&"labs-accept".into(), cx);
+        let body = col()
+            .id("labs-warning-confirmation")
+            .w(px(512.))
+            .max_w_full()
+            .rounded(px(16.))
+            .overflow_hidden()
+            .border_1()
+            .min_h_0()
+            .max_h(window.viewport_size().height - px(if sheet { 48. } else { 32. }))
+            .when(sheet, |s| {
+                s.w_full()
+                    .rounded_none()
+                    .border_0()
+                    .border_t_1()
+                    .text_center()
+            })
+            .shadow(vec![BoxShadow {
+                color: rgba(if light { 0x000000a6 } else { 0x000000e6 }).into(),
+                offset: point(px(0.), px(24.)),
+                blur_radius: px(if light { 32. } else { 36. }),
+                spread_radius: px(if light { -24. } else { -20. }),
+                inset: false,
+            }])
+            .border_color(if light {
+                self.edge()
+            } else {
+                self.settings_line()
+            })
+            .bg(self.bg())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                col()
+                    .p(px(24.))
+                    .min_h_0()
+                    .when(sheet, |s| s.pb(px(16.)))
+                    .gap(px(8.))
+                    .child(
+                        title(self.localized("Labs features are not stable").to_owned())
+                            .text_size(px(20.))
+                            .flex_none()
+                            .line_height(px(28.)),
+                    )
+                    .child(
+                        div()
+                            .text_color(self.dim())
+                            .line_height(px(21.))
+                            .child(self.tr("Features in Labs are experimental. They may change, break, or go away without notice, and they can act on your threads and machines.")),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(self.settings_line())
+                    .bg(if light {
+                        self.scheme_color("surface", rgb(0xf9f9fa))
+                    } else {
+                        self.scheme_color("surface", rgb(0x080808))
+                    })
+                    .px(px(24.))
+                    .py(px(16.))
+                    .justify_end()
+                    .gap(px(8.))
+                    .when(sheet, |s| {
+                        s.flex_col_reverse().items_stretch().text_size(px(16.))
+                    })
+                    .child(
+                        self.settings_button("labs-go-back", cx, |this, win, cx| {
+                            this.act(Act::Settings("General"), win, cx);
+                        })
+                        .track_focus(&back)
+                        .tab_index(0)
+                        .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                        .px(px(12.))
+                        .h(px(if sheet { 36. } else { 32. }))
+                        .child(self.tr("Go back")),
+                    )
+                    .child(
+                        self.settings_click("labs-accept", cx, |this, win, cx| {
+                            this.state
+                                .options
+                                .preferences
+                                .insert("labsWarningAccepted".into(), "true".into());
+                            this.save_settings();
+                            this.focus.focus(win, cx);
+                        })
+                        .track_focus(&accept)
+                        .tab_index(0)
+                        .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                        .px(px(12.))
+                        .h(px(if sheet { 36. } else { 32. }))
+                        .bg(self.settings_accent())
+                        .text_color(rgb(0xffffff))
+                        .child(self.tr("I understand")),
+                    ),
+            );
+        col()
+            .id("labs-warning-dialog")
+            .absolute()
+            .inset_0()
+            .items_center()
+            .justify_center()
+            .when(sheet, |s| s.justify_end())
+            .occlude()
+            .bg(self.dialog_tint(true, 0x000000b0))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(body)
+    }
+
     pub(super) fn labs_preferences(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let workflows = self.workflow_labs(window, cx);
-        vec![self.scope_row(false,cx),self.section("Beta",vec![
-            self.toggle("group","Boring sidebar (group by project)","Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",self.state.options.group_by_project,cx),
-            self.settings_row("Guest links","Share a thread with a guest who watches it live in a browser and sends messages you approve. Sign in to G3 Connect to use guest links.",
-                self.settings_button("guest-connect",cx,|this,_,_|this.preferences.dialog=Some(Dialog::Connect))
-                    .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
-                    .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
-                    .child("Sign in")),
-            self.links_toggle(cx),
-            workflows,
-            self.prompt_suggestions_row(cx),
-            self.gateway_row(cx),
-        ])]
+        let pending = self.labs_warning_pending();
+        let beta = self
+            .section(
+                "Beta",
+                vec![
+                    self.toggle("group","Boring sidebar (group by project)","Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",self.state.options.group_by_project,cx),
+                    self.settings_row("Guest links","Share a thread with a guest who watches it live in a browser and sends messages you approve. Sign in to G3 Connect to use guest links.",
+                        self.settings_button("guest-connect",cx,|this,_,_|this.preferences.dialog=Some(Dialog::Connect))
+                            .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
+                            .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                            .child("Sign in")),
+                    self.links_toggle(cx),
+                    workflows,
+                    self.prompt_suggestions_row(cx),
+                    self.gateway_row(cx),
+                ],
+            )
+            .when(pending, |s| s.opacity(0.35));
+        vec![self.scope_row(false, cx).when(pending, |s| s.opacity(0.35)), beta]
     }
 }

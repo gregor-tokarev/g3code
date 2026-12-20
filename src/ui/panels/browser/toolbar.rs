@@ -154,12 +154,13 @@ impl Workspace {
                 )
             });
         let recording = b.recording.is_some();
+        let device_open = self.active_preview_size().is_some();
         row()
             .flex_none()
             .h(px(28.))
             .px(px(8.))
             .gap(px(4.))
-            .mb(px(12.))
+            .mb(px(if device_open { 4. } else { 12. }))
             .child(controls)
             .when_some(
                 b.chosen
@@ -278,6 +279,7 @@ impl Workspace {
                         this.panel_state.browser.more_keyboard_focus = false;
                         this.panel_state.browser.menu_cursor = None;
                         this.panel_state.browser.appearance_cursor = None;
+                        this.panel_state.browser.device_menu_open = false;
                         this.panel_state.toggle(Popup::Preview);
                         if let Some(handle) = &this.panel_state.browser.more_focus {
                             handle.focus(window, cx);
@@ -285,5 +287,179 @@ impl Workspace {
                         cx.notify();
                     })),
             )
+    }
+
+    pub(super) fn browser_device_toolbar(
+        &self,
+        size: (u32, u32),
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let b = &self.panel_state.browser;
+        let over = if self.state.options.light {
+            self.over()
+        } else {
+            self.surface()
+        };
+        let preset_label = self.active_device_preset();
+        let preset_trigger = row()
+            .id("preview-device-preset")
+            .aria_label("Browser device preset")
+            .flex_none()
+            .h(px(24.))
+            .px(px(7.))
+            .gap(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(self.edge())
+            .when(b.device_menu_open, |s| s.bg(over))
+            .cursor_pointer()
+            .hover(move |s| s.bg(over))
+            .text_size(px(12.))
+            .text_color(self.fg())
+            .child(icon("smartphone").size(px(13.)).text_color(self.dim()))
+            .child(div().max_w(px(120.)).truncate().child(preset_label))
+            .child(icon("chevron-down").size(px(12.)).text_color(self.dim()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.panel_state.popup = None;
+                this.panel_state.browser.device_menu_open =
+                    !this.panel_state.browser.device_menu_open;
+                cx.notify();
+            }));
+        let dimensions = row()
+            .id("preview-device-dimensions")
+            .aria_label("Viewport dimensions")
+            .flex_none()
+            .h(px(24.))
+            .px(px(7.))
+            .rounded(px(6.))
+            .bg(self.surface())
+            .border_1()
+            .border_color(self.edge())
+            .text_size(px(12.))
+            .text_color(self.fg())
+            .child(format!("{} × {}", size.0, size.1));
+        row()
+            .id("browser-device-toolbar")
+            .aria_label("Browser device toolbar")
+            .flex_none()
+            .h(px(32.))
+            .px(px(8.))
+            .gap(px(6.))
+            .border_t_1()
+            .border_b_1()
+            .border_color(self.edge())
+            .bg(if self.state.options.light {
+                self.surface()
+            } else {
+                self.bg()
+            })
+            .child(preset_trigger)
+            .child(dimensions)
+            .child(
+                self.preview_button(
+                    "preview-device-rotate",
+                    "rotate-cw",
+                    "Rotate orientation",
+                    true,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.rotate_preview_device(cx))),
+            )
+            .child(spacer())
+            .child(
+                self.preview_button(
+                    "preview-device-close",
+                    "x",
+                    "Close device toolbar",
+                    true,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.close_device_toolbar(cx))),
+            )
+    }
+
+    pub(super) fn browser_device_menu(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let active = self.active_device_preset();
+        let over = self.over();
+        let mut items = col()
+            .id("preview-device-menu-list")
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .gap(px(2.))
+            .child(
+                row()
+                    .id("preview-device-responsive")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(active == options::DEVICE_RESPONSIVE, |s| s.bg(over))
+                    .hover(move |s| s.bg(over))
+                    .text_size(px(13.))
+                    .child(div().flex_1().truncate().child(options::DEVICE_RESPONSIVE))
+                    .when(active == options::DEVICE_RESPONSIVE, |s| {
+                        s.child(icon("check").size(px(13.)).text_color(self.fg()))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_device_preset(options::DEVICE_RESPONSIVE, None, cx);
+                    })),
+            )
+            .child(div().h(px(1.)).mx(px(4.)).my(px(2.)).bg(self.edge()))
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .text_size(px(11.))
+                    .font_weight(weight())
+                    .text_color(self.dim())
+                    .child("Standard"),
+            );
+        for (i, &(label, w, h)) in options::DEVICE_PRESETS.iter().enumerate() {
+            let selected = active == label;
+            items = items.child(
+                row()
+                    .id(("preview-device-preset-item", i))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(over))
+                    .hover(move |s| s.bg(over))
+                    .text_size(px(13.))
+                    .child(div().flex_1().truncate().child(label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(self.dim())
+                            .child(format!("{w} × {h}")),
+                    )
+                    .when(selected, |s| {
+                        s.child(icon("check").size(px(13.)).text_color(self.fg()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_device_preset(label, Some((w, h)), cx);
+                    })),
+            );
+        }
+        col()
+            .id("preview-device-menu")
+            .absolute()
+            .top(px(66.))
+            .left(px(8.))
+            .occlude()
+            .w(px(244.))
+            .p(px(4.))
+            .rounded(px(8.))
+            .bg(self.surface())
+            .border_1()
+            .border_color(self.edge())
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(items)
     }
 }

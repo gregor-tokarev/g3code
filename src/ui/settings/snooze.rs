@@ -141,7 +141,7 @@ impl Preset {
         (self.minutes / self.editor_unit().0).to_string()
     }
 
-    fn wake(self, now: DateTime<Local>) -> Option<Wake> {
+    fn wake(self, now: DateTime<Local>, twenty_four: bool) -> Option<Wake> {
         let (wake, label, day_named) = if self.day == 0 {
             let (factor, index) = unit(self.minutes);
             let amount = self.minutes / factor;
@@ -179,10 +179,11 @@ impl Preset {
             };
             (wake, label, gap <= 1 || self.day != 3)
         };
-        let fmt = if day_named || now.date_naive() == wake.date_naive() {
-            "%-I:%M %p"
-        } else {
-            "%a %-I:%M %p"
+        let fmt = match (day_named || now.date_naive() == wake.date_naive(), twenty_four) {
+            (true, true) => "%H:%M",
+            (false, true) => "%a %H:%M",
+            (true, false) => "%-I:%M %p",
+            (false, false) => "%a %-I:%M %p",
         };
         Some(Wake {
             time: wake.timestamp(),
@@ -192,10 +193,10 @@ impl Preset {
     }
 }
 
-fn wakes(presets: &[Preset], now: DateTime<Local>) -> Vec<Wake> {
+fn wakes(presets: &[Preset], now: DateTime<Local>, twenty_four: bool) -> Vec<Wake> {
     let mut result = presets
         .iter()
-        .filter_map(|p| p.wake(now))
+        .filter_map(|p| p.wake(now, twenty_four))
         .collect::<Vec<_>>();
     result.sort_by_key(|w| w.time / 60);
     result.dedup_by_key(|w| w.time / 60);
@@ -220,15 +221,20 @@ impl Workspace {
             })
             .unwrap_or_else(|| candidates()[..5].to_vec());
         let now = Local::now();
-        presets.sort_by_key(|p| p.wake(now).map_or(i64::MAX, |w| w.time / 60));
+        let twenty_four = self.uses_24_hour_clock();
+        presets.sort_by_key(|p| p.wake(now, twenty_four).map_or(i64::MAX, |w| w.time / 60));
         presets
     }
 
     pub(in crate::ui) fn snooze_options(&self) -> Vec<(String, String, Option<i64>)> {
-        let mut entries = wakes(&self.snooze_presets(), Local::now())
-            .into_iter()
-            .map(|w| (w.label, w.when, Some(w.time)))
-            .collect::<Vec<_>>();
+        let mut entries = wakes(
+            &self.snooze_presets(),
+            Local::now(),
+            self.uses_24_hour_clock(),
+        )
+        .into_iter()
+        .map(|w| (w.label, w.when, Some(w.time)))
+        .collect::<Vec<_>>();
         entries.push(("Indefinitely".into(), String::new(), None));
         entries
     }
@@ -263,7 +269,8 @@ impl Workspace {
     fn settle_snooze_rows(&mut self) {
         let mut presets = self.snooze_presets();
         let now = Local::now();
-        presets.sort_by_key(|p| p.wake(now).map_or(i64::MAX, |w| w.time / 60));
+        let twenty_four = self.uses_24_hour_clock();
+        presets.sort_by_key(|p| p.wake(now, twenty_four).map_or(i64::MAX, |w| w.time / 60));
         if self
             .preferences
             .snooze_rows
@@ -321,12 +328,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let twenty_four = self.uses_24_hour_clock();
         if let Some((_, clock)) = &mut self.preferences.snooze_clock {
             match key {
-                "escape" if clock.revert_time() => {}
+                "escape" if clock.revert_time(twenty_four) => {}
                 "escape" => self.close_snooze_clock(false),
                 "enter" | "space" => self.close_snooze_clock(true),
-                _ => clock.time_key(key, window.modifiers().shift, false),
+                _ => clock.time_key(key, window.modifiers().shift, twenty_four),
             }
             return true;
         }
@@ -511,6 +519,7 @@ impl Workspace {
             p.time = clock.time();
         }
         let now = Local::now();
+        let twenty_four = self.uses_24_hour_clock();
         let edited = self.snooze_changed();
         let reset = edited.then(|| {
             self.settings_click("reset-snooze", cx, |this, window, cx| {
@@ -564,7 +573,7 @@ impl Workspace {
                 let values = units(p.minutes / factor);
                 line = line.child(self.choice(UNIT_KEYS[index], values[idx], &values, 144., cx));
             }
-            let preview = match p.wake(now) {
+            let preview = match p.wake(now, twenty_four) {
                 None => row().child("Passed for today"),
                 Some(_) if presets[..index].iter().any(|v| v.same(&p)) => {
                     row().child("Duplicate of an option above")
@@ -612,7 +621,7 @@ impl Workspace {
                 ),
             );
         }
-        let ordered = wakes(&presets, now);
+        let ordered = wakes(&presets, now, twenty_four);
         let menu = ordered
             .iter()
             .map(|w| {

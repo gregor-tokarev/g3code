@@ -426,9 +426,6 @@ impl Workspace {
         }
         match (primary, key) {
             (true, "s") if page.draft.is_some() => self.workflow_save(cx),
-            (true, "b") => self.act(Act::Sidebar, w, cx),
-            (true, "k") => self.act(Act::Menu(Menu::Palette), w, cx),
-            (true, ",") => self.act(Act::Settings("General"), w, cx),
             (true, "r") => self.workflow_send(Command::List),
             (_, "escape" | "[") if (key == "escape" || primary) && page.creating => {
                 page.creating = false;
@@ -446,7 +443,7 @@ impl Workspace {
         true
     }
 
-    fn workflow_button(
+    fn workflow_button_base(
         &self,
         id: impl Into<SharedString>,
         cx: &Context<Self>,
@@ -464,12 +461,20 @@ impl Workspace {
             .cursor_pointer()
             .font_weight(weight())
             .whitespace_nowrap()
-            .hover(|d| d.bg(self.over()))
             .on_click(cx.listener(move |this, _, w, cx| {
                 action(this, w, cx);
                 cx.notify();
                 cx.stop_propagation();
             }))
+    }
+    fn workflow_button(
+        &self,
+        id: impl Into<SharedString>,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.workflow_button_base(id, cx, action)
+            .hover(|d| d.bg(self.over()))
     }
     fn workflow_border(&self) -> Rgba {
         if self.state.options.light {
@@ -507,7 +512,7 @@ impl Workspace {
                 )
             })
             .child(
-                self.workflow_button("wf-home", cx, |this, w, cx| {
+                self.workflow_button_base("wf-home", cx, |this, w, cx| {
                     this.workflow_route(false, w, cx)
                 })
                 .text_color(if page.definitions {

@@ -191,11 +191,7 @@ impl Workspace {
         let id = self.theme_for_mode(light).strip_prefix("user:")?;
         let saved = self.saved_themes();
         let theme = saved.iter().find(|t| t.id == id)?;
-        theme
-            .colors(theme.single().unwrap_or(light))?
-            .get(role)
-            .copied()
-            .map(rgb)
+        theme.colors(light)?.get(role).copied().map(rgb)
     }
 
     fn write_theme_library(&mut self, items: &[Saved]) {
@@ -251,7 +247,11 @@ impl Workspace {
         cx.notify();
     }
 
-    fn dismiss_theme_layer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn theme_editor_open(&self) -> bool {
+        self.preferences.themes.draft.is_some()
+    }
+
+    pub(in crate::ui) fn dismiss_theme_layer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.preferences.themes;
         if state.remove.take().is_none() && state.import.take().is_none() {
             state.draft = None;
@@ -286,16 +286,25 @@ impl Workspace {
         self.dismiss_theme_layer(w, cx);
     }
 
-    pub(super) fn theme_key(
+    pub(in crate::ui) fn theme_key(
         &mut self,
-        key: &str,
+        stroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let s = &mut self.preferences.themes;
-        if !s.modal() && s.draft.is_none() {
+        let key = stroke.key.as_str();
+        if !self.preferences.themes.modal() && self.preferences.themes.draft.is_none() {
             return false;
         }
+        if self.preferences.themes.draft.is_some()
+            && self.preferences.themes.import.is_none()
+            && self.preferences.themes.remove.is_none()
+            && self.bound_command(&shortcuts::chord(stroke), window, cx) == Some("theme.editor")
+        {
+            self.dismiss_theme_layer(window, cx);
+            return true;
+        }
+        let s = &mut self.preferences.themes;
         if let Some(form) = &s.import
             && form.key(key, window, cx)
         {
@@ -380,7 +389,7 @@ impl Workspace {
                 .px(px(12.))
                 .child("Cancel");
             let remove = self
-                .settings_click("theme-remove-confirm", cx, move |s, w, cx| {
+                .settings_control("theme-remove-confirm", cx, move |s, w, cx| {
                     s.remove_saved(w, cx)
                 })
                 .tab_index(0)
@@ -552,7 +561,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        if self.preferences.themes.draft.is_none() {
+        let notice = self
+            .preferences
+            .themes
+            .notice
+            .as_ref()
+            .is_some_and(|(_, _, start)| start.elapsed().as_secs() < 5);
+        if self.preferences.themes.draft.is_none() && !notice {
             return vec![];
         }
         let mut layers: Vec<_> = self.theme_marker("screen").into_iter().collect();
@@ -566,6 +581,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hint = None;
         self.preferences.themes.trigger = w.focused(cx);
         self.preferences.themes.notice = None;
         self.preferences.themes.removing.clear();

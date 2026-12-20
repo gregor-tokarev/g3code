@@ -12,15 +12,15 @@ pub(super) const PERIODS: [(&str, usize); 4] = [
 const USAGE_PROVIDERS: [&str; 8] = [
     "Codex",
     "Claude",
-    "Grok Build (legacy ACP)",
     "Grok Build",
+    "Grok Build (legacy ACP)",
     "OpenCode",
     "Antigravity",
     "Pi",
     "Muse Code",
 ];
 
-fn provider_label(name: &str) -> &str {
+pub(super) fn provider_label(name: &str) -> &str {
     if name == "Claude" {
         "Claude Code"
     } else {
@@ -325,28 +325,25 @@ impl Workspace {
 
     pub(super) fn usage_key(
         &mut self,
-        key: &str,
+        stroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let press = Keystroke {
-            key: key.to_owned(),
-            modifiers: window.modifiers(),
-            ..Default::default()
-        };
+        let key = stroke.key.as_str();
+        let mods = stroke.modifiers;
         if let Some(filter) = self.preferences.usage.menu {
-            return self.usage_filter_key(filter, &press, window, cx);
+            return self.usage_filter_key(filter, stroke, window, cx);
         }
         if self.preferences.usage.prices.is_some() {
             return self.price_key(key, window, cx);
         }
         if key == "tab"
-            && !window.modifiers().platform
-            && !window.modifiers().control
+            && !mods.platform
+            && !mods.control
             && let Some((scope, end)) = &self.preferences.usage.scope
         {
             let first = &self.preferences.usage.triggers[&Filter::Environment];
-            if window.modifiers().shift {
+            if mods.shift {
                 if !scope.contains_focused(window, cx) || first.is_focused(window) {
                     end.focus(window, cx);
                 }
@@ -400,9 +397,9 @@ impl Workspace {
             cx.notify();
             return true;
         }
-        let command = self.bound_command(&shortcuts::chord(&press), window, cx);
+        let command = self.bound_command(&shortcuts::chord(stroke), window, cx);
         if command.is_some_and(|name| name.starts_with("thread.jump."))
-            && let Some(action @ Act::Open(_)) = self.shortcut(&press, window, cx)
+            && let Some(action @ Act::Open(_)) = self.shortcut(stroke, window, cx)
         {
             self.dismiss_settings(window, cx);
             self.act(action, window, cx);
@@ -418,17 +415,15 @@ impl Workspace {
             if view.model.take().is_none() {
                 self.dismiss_settings(window, cx);
             }
-        } else if view.model.is_some() {
-            return false;
         } else {
             let value = match command {
                 Some("usage.cost") => "Cost",
                 Some("usage.tokens") => "Tokens",
                 Some("usage.limits") => "Limits",
-                Some("usage.period.day") => PERIODS[0].0,
-                Some("usage.period.week") => PERIODS[1].0,
-                Some("usage.period.month") => PERIODS[2].0,
-                Some("usage.period.quarter") => PERIODS[3].0,
+                Some("usage.period.day") if view.metric != Metric::Limits => PERIODS[0].0,
+                Some("usage.period.week") if view.metric != Metric::Limits => PERIODS[1].0,
+                Some("usage.period.month") if view.metric != Metric::Limits => PERIODS[2].0,
+                Some("usage.period.quarter") if view.metric != Metric::Limits => PERIODS[3].0,
                 Some("usage.open") => {
                     self.dismiss_settings(window, cx);
                     cx.notify();

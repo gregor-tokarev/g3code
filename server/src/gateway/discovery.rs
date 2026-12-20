@@ -21,6 +21,113 @@ static ARG: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+fn is_safe_path_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.len() > 256
+        || !(segment.starts_with('/')
+            || segment.starts_with("~/")
+            || segment.starts_with("./")
+            || segment.starts_with("../"))
+    {
+        return false;
+    }
+    if segment.contains("://")
+        || segment.contains('@')
+        || segment.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = segment.to_ascii_lowercase();
+    !lower.ends_with(".pem")
+        && !lower.ends_with(".key")
+        && !lower.ends_with(".p12")
+        && !lower.ends_with(".pfx")
+        && !lower.ends_with(".env")
+        && !lower.contains("id_rsa")
+        && !lower.contains("id_ed25519")
+        && !lower.contains("netrc")
+        && !lower.contains("secret")
+        && !lower.contains("credential")
+        && !lower.contains("password")
+        && !lower.contains("token")
+}
+
+// Allowlist-only literal import: require an explicitly safe variable name
+// before preserving any literal so unknown credentials (e.g. PGPASSWORD, PIN)
+// always remain masked secrets.
+fn is_safe_literal(key: &str, value: &str, http: bool) -> bool {
+    if SIMPLE.is_match(value) {
+        return true;
+    }
+    if value.is_empty() || value.len() > 256 || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if http {
+        return matches!(
+            key.to_ascii_lowercase().as_str(),
+            "accept" | "accept-language" | "content-type" | "user-agent"
+        ) && !ARG.is_match(value);
+    }
+    if matches!(
+        key,
+        "PATH" | "NODE_PATH" | "PYTHONPATH" | "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH"
+    ) {
+        return value
+            .split(':')
+            .all(|seg| seg.is_empty() || is_safe_path_segment(seg));
+    }
+    if matches!(
+        key,
+        "HOME"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "GOPATH"
+            | "GOROOT"
+            | "VIRTUAL_ENV"
+            | "UV_CACHE_DIR"
+            | "NPM_CONFIG_CACHE"
+    ) {
+        return is_safe_path_segment(value);
+    }
+    matches!(
+        key,
+        "SHELL"
+            | "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TZ"
+            | "TERM"
+            | "COLORTERM"
+            | "NO_COLOR"
+            | "FORCE_COLOR"
+            | "NODE_ENV"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "LOG_LEVEL"
+            | "DEBUG"
+            | "VERBOSE"
+            | "PORT"
+            | "HOST"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "NODE_OPTIONS"
+            | "CI"
+            | "BROWSER"
+            | "CONDA_DEFAULT_ENV"
+            | "PYTHONUNBUFFERED"
+            | "PYTHONDONTWRITEBYTECODE"
+    ) && !value.contains("://")
+        && !value.contains('@')
+        && !ARG.is_match(value)
+}
+
 fn file(path: PathBuf, codex: bool) -> Option<Value> {
     let info = path.symlink_metadata().ok()?;
     if !info.is_file() || info.len() > 4 * 1024 * 1024 {
@@ -97,7 +204,7 @@ fn parse(name: &str, agent: &'static str, def: &Value) -> Option<Found> {
     };
     for (key, val) in def[field].as_object().into_iter().flatten() {
         if let Some(value) = val.as_str() {
-            let safe = SIMPLE.is_match(value);
+            let safe = is_safe_literal(key, value, http);
             add(key, if safe { value.into() } else { String::new() }, !safe);
         }
     }
@@ -148,7 +255,7 @@ impl Server {
             ("Claude", dir("CLAUDE_CONFIG_DIR", "").join(".claude.json")),
             ("Codex", dir("CODEX_HOME", ".codex").join("config.toml")),
             (
-                "Grok Build",
+                "Cursor",
                 dir("CURSOR_CONFIG_DIR", ".cursor").join("mcp.json"),
             ),
             ("Kiro", home.join(".kiro/settings/mcp.json")),

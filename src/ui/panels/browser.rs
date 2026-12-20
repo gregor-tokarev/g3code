@@ -43,8 +43,55 @@ pub(super) struct Browser {
     zoom: Option<u16>,
     zoom_hint: Option<Task<()>>,
     device_toolbar: Option<bool>,
+    device_size: Option<(u32, u32)>,
+    device_preset: Option<&'static str>,
+    device_menu_open: bool,
+    device_scale: Option<u32>,
+    refresh: Option<Task<()>>,
+    force_refresh: bool,
     floating: Option<floating::Mini>,
     detached: Option<WindowHandle<floating::PreviewWindow>>,
+}
+
+fn unsupported_address_scheme(input: &str) -> Option<String> {
+    let text = input.trim();
+    let (scheme, rest) = text.split_once(':')?;
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let lower = scheme.to_ascii_lowercase();
+    if matches!(lower.as_str(), "http" | "https") {
+        return None;
+    }
+    if rest.starts_with("//")
+        || matches!(
+            lower.as_str(),
+            "data"
+                | "javascript"
+                | "vbscript"
+                | "blob"
+                | "file"
+                | "about"
+                | "mailto"
+                | "tel"
+                | "view-source"
+                | "filesystem"
+                | "chrome"
+                | "devtools"
+                | "ftp"
+                | "ftps"
+                | "ws"
+                | "wss"
+        )
+    {
+        return Some(lower);
+    }
+    None
 }
 
 pub(super) fn parse_address(input: &str) -> Option<String> {
@@ -230,7 +277,7 @@ impl Workspace {
         self.navigate_preview(url, window, cx);
         true
     }
-    fn browser_size(&self, window: &Window, empty: bool) -> Viewport {
+    fn browser_size_and_scale(&self, window: &Window, empty: bool) -> (Viewport, f64) {
         let size = self.panel_state.browser.screen.bounds.get().size;
         let (w, h) = self.active_preview_size().unwrap_or_else(|| {
             // An empty preview has no visible web surface to measure. Electron
@@ -247,15 +294,27 @@ impl Workspace {
             }
         });
         let zoom = f64::from(self.active_preview_zoom()) / 100.;
-        Viewport {
-            width: ((f64::from(w) / zoom).round() as u32).clamp(64, 3840),
-            height: ((f64::from(h) / zoom).round() as u32).clamp(64, 3840),
-            dark: match self.active_preview_appearance() {
-                "Dark" => Some(true),
-                "Light" => Some(false),
-                _ => None,
+        let width = ((f64::from(w) / zoom).round() as u32).clamp(64, 3840);
+        let height = ((f64::from(h) / zoom).round() as u32).clamp(64, 3840);
+        let max_w = 2560.0 / f64::from(width);
+        let max_h = 1920.0 / f64::from(height);
+        let raw_dpr = (zoom * f64::from(window.scale_factor()))
+            .min(max_w)
+            .min(max_h)
+            .clamp(1.0, 5.0);
+        let dpr = (raw_dpr * 100.0).round() / 100.0;
+        (
+            Viewport {
+                width,
+                height,
+                dark: match self.active_preview_appearance() {
+                    "Dark" => Some(true),
+                    "Light" => Some(false),
+                    _ => None,
+                },
             },
-        }
+            dpr,
+        )
     }
     pub(super) fn navigate_preview(
         &mut self,
@@ -291,7 +350,8 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let size = self.browser_size(window, url.is_empty());
+        let (size, dpr) = self.browser_size_and_scale(window, url.is_empty());
+        let dpr_key = (dpr * 100.0).round() as u32;
         let tab_id = self.panel_state.browser_id;
         let browser = &mut self.panel_state.browser;
         if file.is_some()
@@ -307,6 +367,8 @@ impl Workspace {
             browser.previous = None;
             browser.next = None;
             browser.screen.image = None;
+            browser.refresh = None;
+            browser.force_refresh = false;
             let (sender, receiver) = mpsc::channel(128);
             let (updates, output) = async_channel::bounded(4);
             browser.channel = Some(sender);
@@ -316,6 +378,7 @@ impl Workspace {
                 let _ = channel.try_send(Action::Mute(true));
             }
             browser.viewport = Some(size);
+            browser.device_scale = (dpr_key == 100).then_some(100);
             let existing = self
                 .panel_state
                 .background_browsers
@@ -456,6 +519,11 @@ impl Workspace {
             }
             _ => {}
         }
+        if self.panel_state.browser.device_menu_open && k.key == "escape" {
+            self.panel_state.browser.device_menu_open = false;
+            cx.notify();
+            return true;
+        }
         if self.panel_state.browser.annotating && k.key == "escape" {
             self.panel_state.browser.annotating = false;
             self.panel_state.browser.annotation_start = None;
@@ -490,6 +558,7 @@ impl Workspace {
             && matches!(key, "enter" | "space" | "down" | "up")
         {
             self.panel_state.browser.more_keyboard_focus = false;
+            self.panel_state.browser.device_menu_open = false;
             // Arrow Up opens at Zoom, before the separate profile group.
             self.panel_state.browser.menu_cursor = Some(if key == "up" { 5 } else { 0 });
             self.panel_state.browser.appearance_cursor = None;
@@ -508,10 +577,25 @@ impl Workspace {
             }
             if key == "enter" {
                 let value = browser.address.as_ref().unwrap().read(cx).value();
-                if !value.trim().is_empty() {
-                    let url =
-                        parse_address(&value).unwrap_or_else(|| self.browser_search_url(&value));
-                    self.navigate_preview(url, window, cx);
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    if let Some(url) = parse_address(trimmed) {
+                        self.navigate_preview(url, window, cx);
+                    } else if let Some(scheme) = unsupported_address_scheme(trimmed) {
+                        let message = format!(
+                            "Unsupported URL scheme \"{scheme}:\". Only http:// and https:// URLs are supported."
+                        );
+                        self.panel_state.browser.loading = false;
+                        self.panel_state.browser.error = Some(message.clone());
+                        self.temporary_notice(message, cx);
+                        if let Some(focus) = &self.panel_state.browser.focus {
+                            focus.focus(window, cx);
+                        }
+                        cx.notify();
+                    } else {
+                        let url = self.browser_search_url(trimmed);
+                        self.navigate_preview(url, window, cx);
+                    }
                 }
                 return true;
             }
@@ -539,17 +623,57 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let size = self.browser_size(window, self.panel_state.browser.url.is_empty());
+        let (size, dpr) =
+            self.browser_size_and_scale(window, self.panel_state.browser.url.is_empty());
+        let dpr_key = (dpr * 100.0).round() as u32;
+        let tab = self.panel_state.browser_id;
         let b = &mut self.panel_state.browser;
-        if b.viewport != Some(size)
+        if (b.viewport != Some(size) || b.device_scale != Some(dpr_key) || b.force_refresh)
             && let Some(input) = &b.channel
-            && input.try_send(Action::View(size)).is_ok()
         {
-            b.viewport = Some(size);
+            let dark_changed = b.viewport.map(|v| v.dark) != Some(size.dark);
+            if input
+                .try_send(Action::Request(
+                    "Emulation.setDeviceMetricsOverride",
+                    g3_server::browser::device_metrics_params(size, dpr),
+                ))
+                .is_ok()
+            {
+                if dark_changed {
+                    let _ = input.try_send(Action::Request(
+                        "Emulation.setEmulatedMedia",
+                        g3_server::browser::emulated_media_params(size.dark),
+                    ));
+                }
+                let forced = std::mem::take(&mut b.force_refresh);
+                let has_page = !b.url.is_empty() && b.error.is_none();
+                b.viewport = Some(size);
+                b.device_scale = Some(dpr_key);
+                if has_page {
+                    if forced && !b.loading {
+                        let _ = input.try_send(Action::RefreshFrame);
+                    }
+                    b.refresh = Some(cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(160))
+                            .await;
+                        let _ = weak.update(cx, |this, _| {
+                            if let Some(tab) = this.panel_state.browser_tab(tab)
+                                && tab.viewport == Some(size)
+                                && tab.device_scale == Some(dpr_key)
+                                && !tab.url.is_empty()
+                                && tab.error.is_none()
+                                && let Some(sender) = &tab.channel
+                            {
+                                let _ = sender.try_send(Action::RefreshFrame);
+                            }
+                        });
+                    }));
+                }
+            }
         }
         let focus = b.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         b.more_focus.get_or_insert_with(|| cx.focus_handle());
-        let tab = self.panel_state.browser_id;
         let created = b.address.is_none();
         let input = b
             .address
@@ -595,6 +719,10 @@ impl Workspace {
         }
         let b = &self.panel_state.browser;
         let bar = self.browser_toolbar(&input, window, cx);
+        let device_size = self.active_preview_size();
+        let device_bar = device_size.map(|dims| self.browser_device_toolbar(dims, cx));
+        let show_device_menu = device_size.is_some() && b.device_menu_open;
+        let zoom_top = if device_size.is_some() { 84. } else { 52. };
         let page = if b.error.is_some() || b.url.is_empty() {
             self.browser_start_page(cx)
                 .id("browser-start")
@@ -672,7 +800,24 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .child(bar)
+            .children(device_bar)
             .child(page)
+            .when(show_device_menu, |s| {
+                s.child(
+                    div()
+                        .id("preview-device-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.panel_state.browser.device_menu_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.browser_device_menu(cx))
+            })
             .children(self.preview_find_bar(cx))
             .when(
                 b.zoom_hint.is_some() && self.panel_state.popup.is_none(),
@@ -681,7 +826,7 @@ impl Workspace {
                         div()
                             .absolute()
                             .right(px(12.))
-                            .top(px(52.))
+                            .top(px(zoom_top))
                             .rounded_full()
                             .px(px(10.))
                             .py(px(4.))

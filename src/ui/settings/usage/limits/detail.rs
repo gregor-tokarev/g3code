@@ -185,7 +185,7 @@ impl Workspace {
         let today = chrono::DateTime::from_timestamp(time, 0)
             .unwrap()
             .with_timezone(&chrono::Local);
-        let clock = if self.preference("time-format", "System default") == "24-hour" {
+        let clock = if self.uses_24_hour_clock() {
             "%H:%M"
         } else {
             "%-I:%M %p"

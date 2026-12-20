@@ -95,12 +95,48 @@ pub(super) fn changes(
             .collect::<Vec<_>>()
             .join("-")
             .to_ascii_lowercase();
-        let slug = if slug.is_empty() {
-            "change"
+        let slug = slug[..slug.len().min(54)].trim_end_matches('-');
+        let slug = if slug.is_empty() { "change" } else { slug };
+        let mut existing = git(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<std::collections::HashSet<_>>();
+        if !current.branch.is_empty() {
+            existing.insert(current.branch.to_ascii_lowercase());
+        }
+        // If a branch named `feat` already exists, Git cannot create refs under `feat/*`.
+        let base = if existing.contains("feat") {
+            format!("feat-{slug}")
         } else {
-            &slug[..slug.len().min(54)]
+            format!("feat/{slug}")
         };
-        let name = format!("feat/{slug}");
+        let collides = |candidate: &str| {
+            let lower = candidate.to_ascii_lowercase();
+            existing.contains(&lower)
+                || existing.iter().any(|branch| {
+                    branch
+                        .strip_prefix(&lower)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                        || lower
+                            .strip_prefix(branch.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        };
+        let mut name = base.clone();
+        if collides(&name) {
+            let mut found = None;
+            for suffix in 2..=10_000usize {
+                let candidate = format!("{base}-{suffix}");
+                if !collides(&candidate) {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            name = found.context("Could not pick a unique branch name for this commit.")?;
+        }
         git(&["switch", "-c", &name])?;
         new_branch = Some(name);
     }

@@ -4,6 +4,14 @@ use std::sync::{Arc, LazyLock};
 
 const OFFER: &str = "source.offer-github";
 const DETAILS: &str = "hosting.github";
+const MERGE_METHOD: &str = "source.merge-method";
+const LAST_MERGE_METHOD: &str = "source.last-merge-method";
+const MERGE_METHODS: [&str; 4] = [
+    "Last selected",
+    "Merge commit",
+    "Squash and merge",
+    "Rebase and merge",
+];
 
 // Static copies of GitIcon and JujutsuIcon from the upstream Icons.tsx.
 static MARKS: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
@@ -23,6 +31,8 @@ pub(super) struct Discovery {
     github_version: Option<String>,
     login: Option<String>,
     revealed: bool,
+    pub(super) open_menu: Option<(&'static str, usize)>,
+    pub(super) writing_scope: Option<Option<Id>>,
 }
 
 impl Discovery {
@@ -430,6 +440,308 @@ impl Workspace {
         )
     }
 
+    pub(super) fn scoped_source_choice(
+        &self,
+        key: &'static str,
+        current: &str,
+        choices: &'static [&'static str],
+        default: &'static str,
+        width: f32,
+        aria: &'static str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let opened = self
+            .preferences
+            .hosting
+            .open_menu
+            .filter(|(open, _)| *open == key);
+        let selected = choices
+            .iter()
+            .position(|choice| *choice == current)
+            .unwrap_or_default();
+        let phone = self.preferences.phone;
+        let height = if phone { 32. } else { 28. };
+        let control_width = if self.preferences.stacked {
+            self.preferences.row_width.max(100.)
+        } else {
+            width
+        };
+        let can_update = !self.disconnected
+            && self.state.client_scopes.as_ref().is_none_or(|scopes| {
+                scopes.contains(&g3_server::transport::pairing::Scope::Settings)
+            });
+        let hover_bg = self.over();
+        let button = self
+            .flat_settings_button(format!("source-choice-{key}"), cx, move |this, _, _| {
+                if !can_update {
+                    return;
+                }
+                this.preferences.picker = None;
+                this.preferences.hosting.open_menu = if opened.is_some() {
+                    None
+                } else {
+                    Some((key, selected))
+                };
+            })
+            .aria_label(aria)
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
+            .when(can_update, |s| s.hover(move |s| s.bg(hover_bg)))
+            .when(!can_update, |s| s.cursor_not_allowed().opacity(0.5))
+            .w(px(control_width))
+            .h(px(height))
+            .when(phone, |s| s.text_size(px(16.)))
+            .justify_start()
+            .font_weight(FontWeight::NORMAL)
+            .pr(px(6.))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                if !can_update {
+                    return;
+                }
+                let mods = e.keystroke.modifiers;
+                if mods.control || mods.platform || mods.alt {
+                    return;
+                }
+                let k = e.keystroke.key.as_str();
+                match (this.preferences.hosting.open_menu, k) {
+                    (Some((open, idx)), "escape") if open == key => {
+                        let _ = idx;
+                        this.preferences.hosting.open_menu = None;
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    (Some((open, idx)), "up" | "down") if open == key => {
+                        let n = choices.len();
+                        let next = if k == "up" {
+                            (idx + n - 1) % n
+                        } else {
+                            (idx + 1) % n
+                        };
+                        this.preferences.hosting.open_menu = Some((key, next));
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    (Some((open, idx)), "enter" | "space") if open == key => {
+                        if let Some(&value) = choices.get(idx) {
+                            this.preferences.hosting.open_menu = None;
+                            let saved_key = this.thread_setting_key(key);
+                            if this.preferences.scope.is_none() && value == default {
+                                this.state.options.preferences.remove(&saved_key);
+                            } else {
+                                this.state
+                                    .options
+                                    .preferences
+                                    .insert(saved_key, value.to_owned());
+                            }
+                            this.save_settings();
+                        }
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    (None, "up" | "down") => {
+                        this.preferences.picker = None;
+                        this.preferences.hosting.open_menu = Some((key, selected));
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(div().flex_1().min_w_0().truncate().child(current.to_owned()))
+            .child(icon("chevron-down").size(px(12.)).text_color(self.dim()));
+        let mut wrap = div()
+            .relative()
+            .flex_none()
+            .h(px(height))
+            .w(px(control_width))
+            .child(button);
+        if let Some((_, cursor)) = opened {
+            let bg = self.over();
+            let selected_bg = self.edge_contrast(rgb(if self.state.options.light {
+                0xeeeeee
+            } else {
+                0x222222
+            }));
+            let mut pop = col()
+                .id(format!("popup-{key}"))
+                .overflow_y_scroll()
+                .max_h(px(312.))
+                .p(px(4.))
+                .w(px(control_width.max(160.)))
+                .bg(self.dropdown_glass(self.surface()))
+                .text_color(self.fg())
+                .border_color(if self.state.options.light {
+                    self.edge()
+                } else {
+                    rgb(0x292929)
+                })
+                .rounded(px(8.))
+                .border_1()
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.preferences.hosting.open_menu = None;
+                    cx.notify();
+                }));
+            for (i, &value) in choices.iter().enumerate() {
+                pop = pop.child(
+                    self.settings_control(format!("option-{key}-{i}"), cx, move |this, _, _| {
+                        this.preferences.hosting.open_menu = None;
+                        let saved_key = this.thread_setting_key(key);
+                        if this.preferences.scope.is_none() && value == default {
+                            this.state.options.preferences.remove(&saved_key);
+                        } else {
+                            this.state
+                                .options
+                                .preferences
+                                .insert(saved_key, value.to_owned());
+                        }
+                        this.save_settings();
+                    })
+                    .hover(move |s| s.bg(bg))
+                    .justify_start()
+                    .rounded(px(4.))
+                    .px(px(8.))
+                    .h(px(height))
+                    .when(phone, |s| s.text_size(px(16.)))
+                    .font_weight(FontWeight::NORMAL)
+                    .when(cursor == i, |s| s.bg(bg))
+                    .when(current == value, |s| s.bg(selected_bg))
+                    .child(div().flex_1().min_w_0().truncate().child(value))
+                    .when(current == value, |s| {
+                        s.child(icon("check").size(px(14.)).text_color(self.fg()))
+                    }),
+                );
+            }
+            wrap = wrap.child(
+                deferred(
+                    div().absolute().top_0().left_0().child(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .position_mode(AnchoredPositionMode::Local)
+                            .attach(
+                                Bounds::new(
+                                    Point::default(),
+                                    size(px(control_width), px(height)),
+                                ),
+                                Anchor::BottomRight,
+                            )
+                            .offset(point(px(0.), px(4.)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(pop),
+                    ),
+                )
+                .priority(4),
+            );
+        }
+        wrap
+    }
+
+    pub(in crate::ui) fn default_merge_action(&self, project: Option<Id>) -> PullAction {
+        let configured = self
+            .state
+            .options
+            .project_setting(project, MERGE_METHOD)
+            .unwrap_or(MERGE_METHODS[0]);
+        let effective = if configured == MERGE_METHODS[0] {
+            self.preference(LAST_MERGE_METHOD, MERGE_METHODS[1])
+        } else {
+            configured
+        };
+        match effective {
+            "Squash and merge" => PullAction::Squash,
+            "Rebase and merge" => PullAction::Rebase,
+            _ => PullAction::Merge,
+        }
+    }
+
+    pub(in crate::ui) fn remember_merge_action(&mut self, action: &PullAction) {
+        let label = match action {
+            PullAction::Merge => MERGE_METHODS[1],
+            PullAction::Squash => MERGE_METHODS[2],
+            PullAction::Rebase => MERGE_METHODS[3],
+            _ => return,
+        };
+        if self.preference(LAST_MERGE_METHOD, "") != label {
+            self.state
+                .options
+                .preferences
+                .insert(LAST_MERGE_METHOD.into(), label.into());
+            self.save_settings();
+        }
+    }
+
+    fn remove_credits_setting(&self) -> Div {
+        self.settings_row(
+            "Remove agent credits when merging",
+            "Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits.",
+            self.toggle_track(false)
+                .opacity(0.5)
+                .id("remove-credits")
+                .cursor_not_allowed()
+                .aria_label("Remove agent credits when merging (unavailable)")
+                .tooltip(|w, cx| {
+                    Tooltip::new("Removing agent credits during merge is unavailable in this build.")
+                        .build(w, cx)
+                }),
+        )
+    }
+
+    fn merge_method_setting(&self, cx: &Context<Self>) -> Div {
+        let project = self.preferences.scope;
+        let can_update = !self.disconnected
+            && self.state.client_scopes.as_ref().is_none_or(|scopes| {
+                scopes.contains(&g3_server::transport::pairing::Scope::Settings)
+            });
+        let key = self.thread_setting_key(MERGE_METHOD);
+        let method = self.thread_preference(MERGE_METHOD, MERGE_METHODS[0]);
+        let changed = if project.is_some() {
+            self.state.options.preferences.contains_key(&key)
+        } else {
+            method != MERGE_METHODS[0]
+        };
+        let reset = (can_update && changed).then(|| {
+            self.settings_click("reset-merge-method", cx, move |this, _, _| {
+                this.state.options.preferences.remove(&key);
+                this.save_settings();
+            })
+            .size(px(18.))
+            .aria_label("Reset default merge method to default")
+            .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
+            .tooltip(move |w, cx| {
+                Tooltip::new(if project.is_some() {
+                    "Use the default merge method"
+                } else {
+                    "Reset to last selected"
+                })
+                .build(w, cx)
+            })
+        });
+        let detail = if project.is_some() {
+            "Pull requests in this project start with this method."
+        } else {
+            "Pull requests start with this method. Last selected reuses whatever you chose most recently on this device."
+        };
+        self.settings_row_with_reset(
+            "Default merge method",
+            detail,
+            self.scoped_source_choice(
+                MERGE_METHOD,
+                method,
+                &MERGE_METHODS,
+                MERGE_METHODS[0],
+                160.,
+                "Default pull request merge method",
+                cx,
+            ),
+            reset,
+        )
+    }
+
     pub(super) fn source_preferences(
         &mut self,
         window: &mut Window,
@@ -438,15 +750,24 @@ impl Workspace {
         if !self.preferences.hosting.checked {
             self.discover_sources();
         }
-        vec![self.scope_row(false,cx),
-            self.section("Repositories",vec![
-                self.auto_pull_setting(cx),
-                self.settings_row("Remove agent credits when merging","Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits.", self.toggle_track(false).opacity(0.5).id("remove-credits").cursor_not_allowed().aria_label("Remove agent credits when merging (unavailable)").tooltip(|w,cx|Tooltip::new("Pull request merging is unavailable in this build.").build(w,cx))),
-                self.settings_row("Default merge method","Pull requests start with this method. Last selected reuses whatever you chose most recently on this device.",
-                    row().w(px(160.)).h(px(28.)).justify_between().px(px(10.)).rounded(px(7.)).border_1().border_color(self.edge()).text_color(self.dim()).child("Unavailable").child(icon("chevron-down").size(px(14.))))
-            ]),
+        if self.preferences.hosting.writing_scope != Some(self.preferences.scope) {
+            self.preferences.writing_areas.clear();
+            self.preferences.hosting.open_menu = None;
+            self.preferences.hosting.writing_scope = Some(self.preferences.scope);
+        }
+        vec![
+            self.scope_row(false, cx),
+            self.section(
+                "Repositories",
+                vec![
+                    self.auto_pull_setting(cx),
+                    self.remove_credits_setting(),
+                    self.merge_method_setting(cx),
+                ],
+            ),
             self.version_control(cx),
             self.hosting_providers(cx),
-            self.source_writing(window,cx)]
+            self.source_writing(window, cx),
+        ]
     }
 }

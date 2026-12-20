@@ -211,6 +211,7 @@ impl Workspace {
             } else if activate && let Target::Color(index) = focus {
                 ink.set_color(index);
             } else if activate && let Target::Tool(tool) = focus {
+                ink.stop();
                 ink.tool = tool;
             } else if let Target::Tool(tool) = focus
                 && matches!(key, "left" | "right" | "down" | "up")
@@ -229,10 +230,22 @@ impl Workspace {
                 match key {
                     "enter" => self.save_annotation(window, cx),
                     "space" if focus == Target::Done => self.save_annotation(window, cx),
-                    "d" => ink.tool = Tool::Draw,
-                    "a" => ink.tool = Tool::Arrow,
-                    "t" => ink.tool = Tool::Text,
-                    "e" => ink.tool = Tool::Erase,
+                    "d" => {
+                        ink.stop();
+                        ink.tool = Tool::Draw;
+                    }
+                    "a" => {
+                        ink.stop();
+                        ink.tool = Tool::Arrow;
+                    }
+                    "t" => {
+                        ink.stop();
+                        ink.tool = Tool::Text;
+                    }
+                    "e" => {
+                        ink.stop();
+                        ink.tool = Tool::Erase;
+                    }
                     _ => (),
                 }
             }

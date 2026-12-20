@@ -112,11 +112,17 @@ impl Workspace {
         let Some(field) = self.preferences.inputs.get(SEARCH) else {
             return false;
         };
-        if !field.read(cx).focus_handle(cx).is_focused(window) {
+        let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let has_query = !field.read(cx).value().is_empty();
+        if !focused && !has_query {
             return false;
         }
-        self.focus.focus(window, cx);
-        field.update(cx, |input, cx| input.set_value("", window, cx));
+        if focused {
+            self.focus.focus(window, cx);
+        }
+        if has_query {
+            field.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         cx.notify();
         true
     }
@@ -382,7 +388,23 @@ impl Workspace {
                             .h(height - px(2.))
                             .when(narrow, |s| s.text_size(px(16.)))
                             .flex_1(),
-                    ),
+                    )
+                    .when(!query.is_empty(), |s| {
+                        let clear_field = field.clone();
+                        s.child(
+                            self.settings_click("clear-license-search", cx, move |_, w, cx| {
+                                clear_field.update(cx, |input, cx| {
+                                    input.set_value("", w, cx);
+                                    input.focus(w, cx);
+                                });
+                            })
+                            .aria_label("Clear license search")
+                            .size(px(20.))
+                            .mr(px(4.))
+                            .rounded(px(4.))
+                            .child(icon("x").size(px(12.)).text_color(self.dim())),
+                        )
+                    }),
             );
         } else {
             let button = self
@@ -416,13 +438,10 @@ impl Workspace {
             .gap_y(px(4.))
             .child(self.settings_title(title).flex_none().line_height(px(28.)))
             .child(action);
-        vec![
-            self.scope_row(false, cx),
-            col()
-                .flex_none()
-                .gap(px(10.))
-                .child(self.settings_destination(header, title))
-                .child(card),
-        ]
+        vec![col()
+            .flex_none()
+            .gap(px(10.))
+            .child(self.settings_destination(header, title))
+            .child(card)]
     }
 }

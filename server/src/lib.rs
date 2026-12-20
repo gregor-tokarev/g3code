@@ -613,7 +613,31 @@ impl Server {
                 return repositories::track(&inner, project, &path, add);
             }
             if let Request::ProjectFile(id, project, action) = req {
-                return repositories::project_file(&inner, id, project, action, expected.as_deref());
+                let event =
+                    repositories::project_file(&inner, id, project, action, expected.as_deref())?;
+                if let Event::Workspace(id, WorkspaceResult::Paths { files, directories }) = event {
+                    let root = inner
+                        .lock()
+                        .unwrap()
+                        .state
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project)
+                        .map(|p| p.path.clone());
+                    let ignored = root
+                        .as_deref()
+                        .map(|root| workspace::git_ignored(root, &files, &directories))
+                        .unwrap_or_default();
+                    return Ok(Event::Workspace(
+                        id,
+                        WorkspaceResult::ExplorerPaths {
+                            files,
+                            directories,
+                            ignored,
+                        },
+                    ));
+                }
+                return Ok(event);
             }
             if let Request::DesktopTree(id, ..) | Request::DesktopRead(id, ..) = &req {
                 let check = || -> Result<()> {
@@ -764,9 +788,31 @@ impl Server {
                         WorkspaceAction::ProviderSkills { provider, .. } => Some(provider),
                         _ => None,
                     };
-                    let discovery = choice.and_then(|name| {
-                        let p = e.state.providers.iter().find(|p| p.name == *name && p.installed && p.driver_name() == "Codex")?;
-                        Some((provider::Runtime::load(&e.db, p).ok()?, p.arguments.get(2..)?.to_vec()))
+                    let discovery = choice.map(|name| {
+                        if let Some(p) = e.state.providers.iter().find(|p| p.name == *name) {
+                            let runtime = provider::Runtime::load(&e.db, p).ok();
+                            let extra = if p.installed && p.driver_name() == "Codex" {
+                                p.arguments
+                                    .get(2..)
+                                    .map(<[String]>::to_vec)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            workspace::skills::Discovery {
+                                driver: p.driver_name().to_owned(),
+                                installed: p.installed,
+                                runtime,
+                                extra,
+                            }
+                        } else {
+                            workspace::skills::Discovery {
+                                driver: name.clone(),
+                                installed: false,
+                                runtime: None,
+                                extra: Vec::new(),
+                            }
+                        }
                     });
                     if writing {
                         e.busy.insert(id, path.clone());
@@ -786,6 +832,17 @@ impl Server {
                 let value = match (&mut progress,action){
                     (Some(progress),WorkspaceAction::Worktree(request))=>workspace::create_worktree(&cwd,&root,request,Some(progress)),
                     (_,action)=>workspace::execute(&cwd,&root,action),
+                };
+                let value = match value {
+                    Ok(WorkspaceResult::Paths { files, directories }) => {
+                        let ignored = workspace::git_ignored(&cwd, &files, &directories);
+                        Ok(WorkspaceResult::ExplorerPaths {
+                            files,
+                            directories,
+                            ignored,
+                        })
+                    }
+                    other => other,
                 };
                 if let (Some(job), Some(branch), Ok(WorkspaceResult::Worktree(path))) =
                     (progress.as_mut(), new_branch.as_mut(), &value)
@@ -1073,6 +1130,7 @@ impl Engine {
                 key.strip_suffix(&suffix).is_none_or(|field| {
                     !field.starts_with("project.")
                         && !field.starts_with("cleanup-")
+                        && !field.starts_with("source.")
                         && !matches!(
                             field,
                             "project-scripts"
@@ -1934,11 +1992,12 @@ impl Engine {
                 if value("auto-settle") != Some("true") || t.limit_resume.is_some() {
                     return false;
                 }
+                const SETTLE_DAYS: i64 = 7;
                 let days = value("settle-days")
                     .and_then(|n| n.parse::<i64>().ok())
-                    .unwrap_or(14)
-                    .clamp(1, 365);
-                let keep_pr = value("keep-pr") != Some("false");
+                    .unwrap_or(SETTLE_DAYS)
+                    .clamp(1, 90);
+                let keep_pr = value("keep-pr") == Some("true");
                 let cutoff = time - 86400 * days;
                 t.section == Section::Active
                     && !t.running
@@ -1960,6 +2019,21 @@ impl Engine {
         }
         Ok(())
     }
+    fn clear_woke(&mut self, id: Id) {
+        if self
+            .state
+            .options
+            .preferences
+            .remove(&format!("woke.{id}"))
+            .is_some()
+        {
+            if let Err(err) = self.db.options(&self.state.options) {
+                self.emit(Event::Error(err.to_string()));
+            } else {
+                self.emit(Event::Snapshot(self.state.clone()));
+            }
+        }
+    }
     // Use the existing activity tick so a short snooze doesn't sit at "now"
     // until the next maintenance pass. Only scan the list at a deadline.
     fn wake_snoozed(&mut self) {
@@ -1974,9 +2048,24 @@ impl Engine {
             .filter(|t| t.section == Section::Snoozed && t.wake.is_some_and(|w| w <= time))
             .map(|t| t.id)
             .collect();
+        let mut woke = false;
         for id in ids {
-            if let Err(err) = self.edit(id, Edit::Organize(Section::Active, None)) {
+            match self.edit(id, Edit::Organize(Section::Active, None)) {
+                Ok(()) => {
+                    self.state
+                        .options
+                        .preferences
+                        .insert(format!("woke.{id}"), "true".to_owned());
+                    woke = true;
+                }
+                Err(err) => self.emit(Event::Error(err.to_string())),
+            }
+        }
+        if woke {
+            if let Err(err) = self.db.options(&self.state.options) {
                 self.emit(Event::Error(err.to_string()));
+            } else {
+                self.emit(Event::Snapshot(self.state.clone()));
             }
         }
         self.next_wake = self
@@ -2080,10 +2169,13 @@ impl Engine {
             t.snoozed_from = None;
             t.limit_resume = None;
             t.settled_at = None;
-            return self.save(t, None);
+            self.save(t, None)?;
+            self.clear_woke(id);
+            return Ok(());
         }
         let settling = matches!(edit, Edit::Organize(Section::Settled, _))
             && t.underlying_section() != Section::Settled;
+        let clear_woke = matches!(edit, Edit::Organize(..));
         match edit {
             Edit::Place { .. } => unreachable!(),
             Edit::Unpin => {
@@ -2121,7 +2213,14 @@ impl Engine {
                     "Finish the current turn and queue first"
                 );
                 t.clear_sessions();
-                return self.save(t, Some(Message::new(id, Role::Divider, "New session")));
+                let already_divided = self
+                    .db
+                    .history(id)?
+                    .last()
+                    .is_some_and(|m| matches!(m.role, Role::Divider) && m.text == "New session");
+                let divider =
+                    (!already_divided).then(|| Message::new(id, Role::Divider, "New session"));
+                return self.save(t, divider);
             }
             Edit::PlanWorktree(plan) => {
                 ensure!(
@@ -2482,10 +2581,14 @@ impl Engine {
                 self.state.threads.retain(|t| t.id != id);
                 self.terminals.close_thread(id);
                 self.emit(Event::Removed(id));
+                self.clear_woke(id);
                 return Ok(());
             }
         }
         self.save(t, None)?;
+        if clear_woke {
+            self.clear_woke(id);
+        }
         if settling && let Err(error) = self.run_project_action(id, true) {
             self.emit(Event::Error(format!(
                 "Could not run settle action. {error:#}"
@@ -2552,6 +2655,7 @@ impl Engine {
         }
         if t.running {
             self.enqueue(t, prompt)?;
+            self.clear_woke(id);
             if let Some(question) = self.runs.get(&id).and_then(|run| run.pending.clone()) {
                 return Ok(Event::QueuedBehindQuestion(key, question));
             }
@@ -2561,6 +2665,7 @@ impl Engine {
                 "Resume or remove the paused messages first"
             );
             self.launch_turn(t, prompt)?;
+            self.clear_woke(id);
         }
         Ok(Event::Accepted(key))
     }

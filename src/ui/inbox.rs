@@ -13,6 +13,8 @@ struct View {
     hidden_projects: BTreeSet<Id>,
     #[serde(default)]
     labels: BTreeSet<String>,
+    #[serde(default)]
+    host: Option<String>,
 }
 impl View {
     fn filter_count(&self) -> usize {
@@ -154,8 +156,6 @@ impl Workspace {
                 }
                 "escape" => self.act(Act::InboxBack, w, cx),
                 "[" if primary => self.act(Act::InboxBack, w, cx),
-                "b" if primary => self.act(Act::Sidebar, w, cx),
-                "k" if primary => self.act(Act::Menu(Menu::Palette), w, cx),
                 "f" if primary => page.input.update(cx, |q, cx| q.focus(w, cx)),
                 "r" if primary => self.refresh_inbox(),
                 "enter" if page.saving => self.save_view(cx),
@@ -198,6 +198,7 @@ impl Workspace {
         } else {
             "Refresh issues"
         };
+        let host_selected = name == "All" && page.view.host.is_some();
         row()
             .id(if width > 100. && name == "Refresh" {
                 "check-again"
@@ -205,7 +206,12 @@ impl Workspace {
                 name
             })
             .h(px(32.))
-            .w(px(width + if filtered { 27. } else { 0. }))
+            .when(host_selected, |s| {
+                s.min_w(px(width)).max_w(px(160.)).px(px(10.))
+            })
+            .when(!host_selected, |s| {
+                s.w(px(width + if filtered { 27. } else { 0. }))
+            })
             .flex_none()
             .justify_center()
             .gap(px(6.))
@@ -220,7 +226,19 @@ impl Workspace {
             })
             .when(name == "All", |s| s.aria_label("Filter by host"))
             .child(icon(glyph).text_color(self.dim()))
-            .when(name != "Refresh", |d| d.child(name))
+            .when(name != "Refresh", |d| {
+                if name == "All" {
+                    let label = page
+                        .view
+                        .host
+                        .as_deref()
+                        .map(filters::host_label)
+                        .unwrap_or_else(|| "All".to_owned());
+                    d.child(div().min_w_0().truncate().child(label))
+                } else {
+                    d.child(name)
+                }
+            })
             .when(name == "Views", |d| {
                 d.child(icon("chevron-down").size(px(12.)))
             })
@@ -366,34 +384,57 @@ impl Workspace {
                         })),
                 );
         }
-        let (heading, copy) = if i.pulls && no_projects {
+        let has_tracker = !i.pulls && self.has_issue_tracker(i);
+        let trimmed_query = i.view.query.trim();
+        let has_query = !trimmed_query.is_empty();
+        let has_filters = i.view.filter_count() > 0 || i.view.host.is_some();
+        let (heading, copy): (String, &'static str) = if i.pulls && no_projects {
             (
-                "No projects in this workspace",
+                "No projects in this workspace".into(),
                 "Add a project, and the pull requests\nfrom its repository appear here.",
             )
-        } else if !i.pulls && i.rows.is_empty() && i.error.is_none() {
+        } else if !i.pulls && no_projects {
             (
-                "No trackers to read",
+                "No trackers to read".into(),
                 "Add a project whose remote is on a supported tracker.",
             )
         } else if i.error.is_some() {
             (
-                "Couldn’t read this repository",
+                "Couldn’t read this repository".into(),
                 "Check your GitHub CLI sign-in and try again.",
             )
-        } else if i.view.filter_count() > 0 || !i.view.query.is_empty() {
+        } else if has_query {
+            let display_query = if trimmed_query.chars().count() > 48 {
+                format!("{}…", trimmed_query.chars().take(48).collect::<String>())
+            } else {
+                trimmed_query.to_owned()
+            };
             (
-                "Nothing under these filters",
+                format!("Nothing matches “{display_query}”"),
+                if i.pulls {
+                    "The hosts were searched for it. Try fewer words, or search by number, author or branch."
+                } else {
+                    "Try fewer words, or search by number, author or label."
+                },
+            )
+        } else if has_filters {
+            (
+                "Nothing under these filters".into(),
                 "Widen the state, involvement or project filter to see more.",
+            )
+        } else if !i.pulls && !has_tracker {
+            (
+                "No trackers to read".into(),
+                "Add a project whose remote is on a supported tracker.",
             )
         } else if i.pulls {
             (
-                "No pull requests",
+                "No pull requests".into(),
                 "Pull requests from every project in this workspace appear here.",
             )
         } else {
             (
-                "No issues",
+                "No issues".into(),
                 "Issues from every project in this workspace appear here.",
             )
         };
@@ -408,12 +449,47 @@ impl Workspace {
                     .child(icon("plus").size(px(14.)).text_color(rgb(0xffffff)))
                     .child("Add project"),
             );
-        } else if i.pulls || !i.rows.is_empty() || i.error.is_some() {
-            body = body.child(
-                self.inbox_button("Refresh", "refresh-cw", 132., i, cx)
-                    .mt(px(20.))
-                    .child("Check again"),
-            );
+        } else if !no_projects {
+            let show_refresh = i.pulls || has_tracker || i.error.is_some();
+            if has_query || show_refresh {
+                let mut actions = row().mt(px(20.)).gap(px(8.)).justify_center();
+                if has_query {
+                    actions = actions.child(
+                        row()
+                            .id("clear-inbox-search")
+                            .h(px(32.))
+                            .px(px(12.))
+                            .gap(px(6.))
+                            .border_1()
+                            .border_color(self.inbox_border())
+                            .bg(self.inbox_surface())
+                            .rounded(px(8.))
+                            .font_weight(weight())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(self.over()))
+                            .child(icon("search").size(px(14.)).text_color(self.dim()))
+                            .child("Clear search")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(i) = &mut this.inbox {
+                                    i.view.query.clear();
+                                    i.selected = None;
+                                    i.input.update(cx, |q, cx| {
+                                        q.set_value("", w, cx);
+                                        q.focus(w, cx);
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                if show_refresh {
+                    actions = actions.child(
+                        self.inbox_button("Refresh", "refresh-cw", 132., i, cx)
+                            .child("Check again"),
+                    );
+                }
+                body = body.child(actions);
+            }
         }
         body
     }
@@ -778,6 +854,7 @@ impl Workspace {
             .mx(px(margin))
             .mt(px(24.))
             .child(search);
+        let show_host = self.show_inbox_host(i);
         for (name, glyph, width) in [
             ("Sort", "arrow-down-up", 72.),
             ("Filters", "list-filter", 85.),
@@ -785,7 +862,7 @@ impl Workspace {
             ("All", "plug", 61.),
             ("Refresh", "refresh-cw", 32.),
         ] {
-            if name == "All" && !i.pulls {
+            if name == "All" && !show_host {
                 continue;
             }
             let button = self.inbox_button(name, glyph, width, i, cx);

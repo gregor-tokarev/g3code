@@ -303,7 +303,12 @@ pub(super) fn desktop_files(request: &crate::Request) -> Result<R> {
                 files.push(path);
             }
             if directories.len() + files.len() == 10_000 {
-                return Ok(R::Paths { files, directories });
+                let ignored = git_ignored(root, &files, &directories);
+                return Ok(R::ExplorerPaths {
+                    files,
+                    directories,
+                    ignored,
+                });
             }
         }
         // A directory with a single child directory renders as one
@@ -316,7 +321,133 @@ pub(super) fn desktop_files(request: &crate::Request) -> Result<R> {
             queue.push_back(directories[start_dirs].clone());
         }
     }
-    Ok(R::Paths { files, directories })
+    let ignored = git_ignored(root, &files, &directories);
+    Ok(R::ExplorerPaths {
+        files,
+        directories,
+        ignored,
+    })
+}
+
+/// Classify gitignored paths via `git check-ignore -z --stdin` in chunks so
+/// large workspaces never exceed command-line limits. Non-git workspaces and
+/// missing git installations return an empty list without failing the listing.
+pub(crate) fn git_ignored(root: &Path, files: &[PathBuf], directories: &[PathBuf]) -> Vec<PathBuf> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const CHUNK_SIZE: usize = 1000;
+    const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+
+    let all: Vec<&PathBuf> = files.iter().chain(directories).collect();
+    if all.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ignored = Vec::new();
+    let handle = tokio::runtime::Handle::current();
+
+    for chunk in all.chunks(CHUNK_SIZE) {
+        let mut stdin_bytes = Vec::new();
+        let mut lookup: HashMap<String, PathBuf> = HashMap::with_capacity(chunk.len());
+        for &entry in chunk {
+            let rel = entry.strip_prefix(root).unwrap_or(entry.as_path());
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let Some(text) = rel.to_str() else {
+                continue;
+            };
+            let normalized = if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.to_owned()
+            };
+            if normalized.contains('\0') {
+                continue;
+            }
+            stdin_bytes.extend_from_slice(normalized.as_bytes());
+            stdin_bytes.push(0);
+            lookup.insert(normalized, entry.clone());
+        }
+        if stdin_bytes.is_empty() {
+            continue;
+        }
+
+        let mut command = tokio::process::Command::new("git");
+        #[cfg(unix)]
+        command.process_group(0);
+        let Ok(mut child) = command
+            .args(["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("G3_TOKEN")
+            .env_remove("G3_READ_TOKEN")
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            break;
+        };
+        #[cfg(unix)]
+        let group = child.id();
+
+        let result = handle.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut child_stdin = child.stdin.take();
+                let child_stdout = child.stdout.take();
+                let write_fut = async move {
+                    if let Some(mut stdin) = child_stdin.take() {
+                        let _ = stdin.write_all(&stdin_bytes).await;
+                        let _ = stdin.shutdown().await;
+                    }
+                };
+                let read_fut = async move {
+                    let mut buf = Vec::new();
+                    if let Some(stdout) = child_stdout {
+                        let _ = stdout.take(MAX_OUTPUT).read_to_end(&mut buf).await;
+                    }
+                    buf
+                };
+                let (_, stdout, status) = tokio::join!(write_fut, read_fut, child.wait());
+                (stdout, status)
+            })
+            .await
+        });
+
+        let Ok((stdout, Ok(status))) = result else {
+            #[cfg(unix)]
+            if let Some(id) = group {
+                use nix::{
+                    sys::signal::{Signal, killpg},
+                    unistd::Pid,
+                };
+                let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
+            }
+            break;
+        };
+
+        match status.code() {
+            Some(0) => {
+                for raw in stdout.split(|&b| b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if let Ok(path_str) = std::str::from_utf8(raw)
+                        && let Some(original) = lookup.remove(path_str)
+                    {
+                        ignored.push(original);
+                    }
+                }
+            }
+            Some(1) => {}
+            _ => break,
+        }
+    }
+
+    ignored
 }
 
 fn revision(path: &Path, text: &str) -> String {
@@ -1779,24 +1910,23 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
         A::Files(_) | A::RecentFiles | A::MentionPaths => {
             let mentions = matches!(action, A::MentionPaths);
             let recent = matches!(action, A::RecentFiles);
-            let needle = if let A::Files(query) = action {
-                query.to_lowercase()
+            let mut paths = if let A::Files(query) = action {
+                let needle = query.to_lowercase();
+                search::explorer_entries(&cwd, &needle, 10000)
             } else {
-                String::new()
+                search::walk(&cwd)
+                    .filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let kind = e.file_type()?;
+                        if e.path() == cwd || !(kind.is_file() || kind.is_dir()) {
+                            return None;
+                        }
+                        let path = e.path().strip_prefix(&cwd).ok()?;
+                        Some((path.to_path_buf(), kind.is_dir()))
+                    })
+                    .take(10000)
+                    .collect::<Vec<_>>()
             };
-            let mut paths = search::walk(&cwd)
-                .filter_map(Result::ok)
-                .filter_map(|e| {
-                    let kind = e.file_type()?;
-                    if e.path() == cwd || !(kind.is_file() || kind.is_dir()) {
-                        return None;
-                    }
-                    let path = e.path().strip_prefix(&cwd).ok()?;
-                    (needle.is_empty() || path.to_string_lossy().to_lowercase().contains(&needle))
-                        .then(|| (path.to_path_buf(), kind.is_dir()))
-                })
-                .take(10000)
-                .collect::<Vec<_>>();
             if recent {
                 let files = paths.into_iter().filter(|(_, dir)| !dir).map(|(path, _)| {
                     let meta = fs::symlink_metadata(cwd.join(&path)).ok();
@@ -2336,6 +2466,10 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
 
 // Always expand home on the server, including when the desktop is remote.
 pub(super) fn project_path(value: &str) -> Result<PathBuf> {
+    let value = value.trim();
+    if value == "~" {
+        return dirs::home_dir().context("Home directory unavailable");
+    }
     if let Some(rest) = value.strip_prefix("~/") {
         let root = dirs::home_dir().context("Home directory unavailable")?;
         let mut path = root.clone();
@@ -2421,19 +2555,71 @@ pub fn browse_folders(value: &str) -> Result<Option<Vec<String>>> {
     Ok(Some(names))
 }
 
+fn is_file_url(source: &str) -> bool {
+    source
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 pub(crate) fn local_clone_path(source: &str) -> bool {
-    source.starts_with('/') || source.starts_with("~/")
+    let source = source.trim();
+    source.starts_with('/') || source.starts_with("~/") || is_file_url(source)
+}
+
+fn parse_local_clone_source(source: &str) -> Result<PathBuf> {
+    let source = source.trim();
+    if is_file_url(source) {
+        ensure!(
+            !source.chars().any(char::is_control) && !source.contains("::"),
+            "Enter a valid file:// Git repository URL"
+        );
+        let url =
+            reqwest::Url::parse(source).context("Enter a valid file:// Git repository URL")?;
+        ensure!(
+            url.scheme() == "file" && url.query().is_none() && url.fragment().is_none(),
+            "Enter a valid file:// Git repository URL"
+        );
+        let path = url
+            .to_file_path()
+            .map_err(|()| anyhow::anyhow!("Enter a valid file:// Git repository URL"))?;
+        return path
+            .canonicalize()
+            .context("Cannot open the source repository");
+    }
+    project_path(source)?
+        .canonicalize()
+        .context("Cannot open the source repository")
+}
+
+fn missing_ancestors(start: &Path) -> Vec<PathBuf> {
+    let mut created = Vec::new();
+    let mut current = start;
+    while !current.exists() {
+        created.push(current.to_path_buf());
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => break,
+        }
+    }
+    created
+}
+
+fn remove_empty_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
 }
 
 pub fn open_project_folder(value: &str, create: bool, origin: Option<&str>) -> Result<PathBuf> {
     let path = project_path(value)?;
+    let origin = origin.map(str::trim);
     // Resolve a local source on the machine that owns the checkout, before
     // creating anything. Do not pass arbitrary Git transports to clone.
     let local = match origin {
         Some(source) if local_clone_path(source) => {
-            let source = project_path(source)?
-                .canonicalize()
-                .context("Cannot open the source repository")?;
+            let source = parse_local_clone_source(source)?;
             ensure!(source.is_dir(), "Choose a local Git repository");
             Some(source)
         }
@@ -2443,10 +2629,72 @@ pub fn open_project_folder(value: &str, create: bool, origin: Option<&str>) -> R
         }
         None => None,
     };
-    if create {
-        fs::create_dir_all(&path).with_context(|| format!("Cannot create {}", path.display()))?;
+    let existed = match fs::metadata(&path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir(),
+                "Path already exists and is not a directory: {}",
+                path.display()
+            );
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&path).is_ok() {
+                bail!(
+                    "Path already exists and is not a directory: {}",
+                    path.display()
+                );
+            }
+            false
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot access folder {}", path.display()));
+        }
+    };
+    if !existed {
+        ensure!(create, "Folder does not exist: {}", path.display());
+        if let Some(url) = origin {
+            if let (Some(parent), Some(name)) =
+                (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            {
+                let created_parents = missing_ancestors(parent);
+                fs::create_dir_all(parent).map_err(|error| {
+                    anyhow::anyhow!("Failed to create folder {}: {error}", path.display())
+                })?;
+                let cloned = if let Some(source) = local {
+                    let source = source.to_str().context("Invalid repository path")?;
+                    run(parent, "git", &["clone", "--no-local", "--", source, name])
+                } else {
+                    run(parent, "git", &["clone", "--", url, name])
+                };
+                if let Err(error) = cloned {
+                    let _ = fs::remove_dir(&path);
+                    remove_empty_dirs(&created_parents);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            let created_dirs = missing_ancestors(&path);
+            fs::create_dir_all(&path).map_err(|error| {
+                anyhow::anyhow!("Failed to create folder {}: {error}", path.display())
+            })?;
+            let cloned = if let Some(source) = local {
+                let source = source.to_str().context("Invalid repository path")?;
+                run(&path, "git", &["clone", "--no-local", "--", source, "."])
+            } else {
+                run(&path, "git", &["clone", "--", url, "."])
+            };
+            if let Err(error) = cloned {
+                remove_empty_dirs(&created_dirs);
+                return Err(error);
+            }
+            return Ok(path);
+        }
+        fs::create_dir_all(&path).map_err(|error| {
+            anyhow::anyhow!("Failed to create folder {}: {error}", path.display())
+        })?;
+        return Ok(path);
     }
-    ensure!(path.is_dir(), "Choose an existing folder");
     if let Some(url) = origin {
         ensure!(
             fs::read_dir(&path)?.next().is_none(),
@@ -2464,11 +2712,15 @@ pub fn open_project_folder(value: &str, create: bool, origin: Option<&str>) -> R
 }
 
 fn validate_clone_url(url: &str) -> Result<()> {
+    let url = url.trim();
     ensure!(
-        (url.starts_with("https://") || url.starts_with("git@") || url.starts_with("ssh://"))
+        (url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("git@")
+            || url.starts_with("ssh://"))
             && !url.chars().any(|c| c.is_whitespace() || c.is_control())
             && !url.contains("::"),
-        "Enter an HTTPS or SSH Git repository URL"
+        "Enter an HTTPS, HTTP, SSH, file://, or local Git repository path"
     );
     Ok(())
 }

@@ -76,6 +76,7 @@ struct QueuedEdit {
 
 struct QueueSave {
     serial: u64,
+    submitted: Prompt,
     prompt: Prompt,
     stash: bool,
     steer_into: Option<Id>,
@@ -503,7 +504,8 @@ impl Workspace {
         let Some(edit) = self.queue.edits.get(&id) else {
             return;
         };
-        let prompt = self.edited_prompt(edit, cx);
+        let submitted = self.edited_prompt(edit, cx);
+        let mut prompt = submitted.clone();
         if intent == QueueIntent::Stash
             && prompt
                 .files
@@ -517,6 +519,26 @@ impl Workspace {
         if edit.input.read(cx).value().trim().is_empty() && prompt.files.is_empty() {
             return;
         }
+        let original_files = edit.original.files.clone();
+        let mut prepared = Vec::with_capacity(prompt.files.len());
+        for path in prompt.files {
+            if original_files.contains(&path) {
+                prepared.push(path);
+            } else {
+                match self.prepare_image_attachment(path) {
+                    Ok(path) => prepared.push(path),
+                    Err(error) => {
+                        self.toast = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        prompt.files = prepared;
+        let Some(edit) = self.queue.edits.get(&id) else {
+            return;
+        };
         let Some(thread) = self
             .current()
             .filter(|t| t.id == id && t.queue.contains(&edit.original))
@@ -549,6 +571,7 @@ impl Workspace {
             Ok(serial) => {
                 self.queue.edits.get_mut(&id).unwrap().pending = Some(QueueSave {
                     serial,
+                    submitted,
                     prompt,
                     stash,
                     steer_into,
@@ -584,6 +607,7 @@ impl Workspace {
             return;
         };
         let Some(QueueSave {
+            submitted,
             prompt: saved,
             stash,
             steer_into,
@@ -599,7 +623,17 @@ impl Workspace {
             return;
         }
         // Keep changes typed after Save separate from what the server acknowledged.
-        if self.edited_prompt(&self.queue.edits[&id], cx) != saved {
+        if self.edited_prompt(&self.queue.edits[&id], cx) != submitted {
+            let edit_id = self.queue.edits[&id].original.id;
+            if let Some(files) = self.attachments.get_mut(&edit_id) {
+                for (raw, prepared) in submitted.files.iter().zip(&saved.files) {
+                    if raw != prepared
+                        && let Some(slot) = files.iter_mut().find(|path| *path == raw)
+                    {
+                        *slot = prepared.clone();
+                    }
+                }
+            }
             self.queue.edits.get_mut(&id).unwrap().original = saved;
             self.toast = Some(
                 "The earlier edit was saved. Review your newer changes and save again.".into(),

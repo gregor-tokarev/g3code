@@ -119,6 +119,65 @@ pub(super) fn search_path(path: &str) -> String {
     }
 }
 
+fn display_parent(path: &std::path::Path) -> String {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    let raw = parent.to_string_lossy().replace('\\', "/");
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home).to_string_lossy().replace('\\', "/");
+        let home = home.trim_end_matches('/');
+        if !home.is_empty() {
+            if raw == home {
+                return "~".into();
+            }
+            if let Some(rest) = raw.strip_prefix(home)
+                && rest.starts_with('/')
+            {
+                return format!("~{rest}");
+            }
+        }
+    }
+    raw
+}
+
+fn compact_parent_path(path: &std::path::Path, peers: &[&std::path::Path]) -> String {
+    let full = display_parent(path);
+    if full.chars().count() <= 32 {
+        return full;
+    }
+    let segments: Vec<&str> = full.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() <= 1 {
+        return full;
+    }
+    let peer_segments: Vec<Vec<String>> = peers
+        .iter()
+        .filter(|&&peer| peer != path)
+        .map(|peer| {
+            display_parent(peer)
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .collect();
+    for take in 1..segments.len() {
+        let suffix = &segments[segments.len() - take..];
+        let unique = peer_segments.iter().all(|other| {
+            other.len() < take
+                || other[other.len() - take..]
+                    .iter()
+                    .map(String::as_str)
+                    .ne(suffix.iter().copied())
+        });
+        if unique {
+            return format!("…/{}", suffix.join("/"));
+        }
+    }
+    full
+}
+
 fn row_target(item: &Item) -> Option<Id> {
     match &item.action {
         Act::New(id)
@@ -155,14 +214,13 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let target = Act::Menu(Menu::FilterProjects);
         // The popup takes the mouse events but leaves the toolbar visible.
         let width = if self.sidebar_drawer {
             unscale_px(window.viewport_size().width) - 12.
         } else {
             self.sidebar_space(window)
         };
-        let under_pointer = Bounds::new(point(px(width - 65.), px(62.)), size(px(28.), px(28.)))
+        let under_pointer = Bounds::new(point(px(width - 93.), px(62.)), size(px(28.), px(28.)))
             .contains(&window.mouse_position());
         let hot = under_pointer && (self.menu == Some(Menu::FilterProjects) || self.menu.is_none());
         let fill = self.scheme_color(
@@ -173,27 +231,49 @@ impl Workspace {
                 self.fg().opacity(0.08)
             },
         );
-        if self.project_filter.is_empty() {
-            let button = self
-                .button_base("folder", target, cx)
-                .aria_label(self.tr("Projects"))
+        let trigger_button = |id: &'static str| {
+            row()
+                .id(id)
+                .cursor_pointer()
+                .justify_center()
+                .flex_none()
                 .size(px(28.))
+                .rounded(px(7.))
                 .p_0()
+                .font_weight(weight())
+                .whitespace_nowrap()
                 .when(hot, |s| s.bg(fill))
                 .hover(|s| s.bg(fill))
+                .capture_any_mouse_down(cx.listener(
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        if event.button != MouseButton::Left {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        if this.menu != Some(Menu::FilterProjects) {
+                            this.activate(Act::Menu(Menu::FilterProjects), window, cx);
+                        }
+                    },
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if this.menu != Some(Menu::FilterProjects) {
+                        this.activate(Act::Menu(Menu::FilterProjects), window, cx);
+                    }
+                }))
+        };
+        if self.project_filter.is_empty() {
+            let label = self.localized("Filter threads by project").to_owned();
+            let button = trigger_button("folder")
+                .aria_label(label.clone())
                 .group("folder")
                 .child(
                     icon("folder")
                         .text_color(if hot { self.fg() } else { self.dim() })
                         .group_hover("folder", |s| s.text_color(self.fg())),
                 );
-            return self.with_hint(
-                button,
-                "folder",
-                self.localized("Projects").to_owned(),
-                false,
-                cx,
-            );
+            return self.with_hint(button, "folder", label, false, cx);
         }
         let projects = if self.project_filter.len() == 1 {
             self.project_filter.clone()
@@ -204,20 +284,16 @@ impl Workspace {
                 .collect::<Vec<_>>()
         };
         let label = format!(
-            "Projects: {}",
+            "{}: {}",
+            self.localized("Filter threads by project"),
             projects
                 .iter()
                 .map(|id| self.group_label(*id))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let button = self
-            .button_base("scope-folder", target, cx)
-            .size(px(28.))
-            .p_0()
+        let button = trigger_button("scope-folder")
             .gap_0()
-            .when(hot, |s| s.bg(fill))
-            .hover(|s| s.bg(fill))
             .aria_label(label.clone())
             .children(projects.iter().take(2).enumerate().map(|(i, id)| {
                 self.project_badge_at(Some(*id), if projects.len() == 1 { 16. } else { 14. })
@@ -226,7 +302,32 @@ impl Workspace {
         self.with_hint(button, "scope-folder", label, false, cx)
     }
 
+    pub(in crate::ui) fn save_project_filter(&mut self) {
+        const KEY: &str = "sidebar.project-filter";
+        if self.project_filter.is_empty() {
+            if self.state.options.preferences.remove(KEY).is_some() {
+                self.save_settings();
+            }
+        } else if let Ok(json) = serde_json::to_string(&self.project_filter)
+            && self.state.options.preferences.get(KEY).map(String::as_str) != Some(json.as_str())
+        {
+            self.state.options.preferences.insert(KEY.into(), json);
+            self.save_settings();
+        }
+    }
+
     pub(in crate::ui) fn reconcile_project_scope(&mut self) {
+        if !self.loaded
+            && self.project_filter.is_empty()
+            && let Some(raw) = self
+                .state
+                .options
+                .preferences
+                .get("sidebar.project-filter")
+            && let Ok(saved) = serde_json::from_str::<Vec<Id>>(raw)
+        {
+            self.project_filter = saved;
+        }
         self.normalize_project_filters();
         if self.project_filter.is_empty() {
             return;
@@ -316,6 +417,7 @@ impl Workspace {
         } else {
             self.project_filter.push(id);
         }
+        self.save_project_filter();
         self.query.update(cx, |q, cx| q.focus(window, cx));
         cx.notify();
     }
@@ -337,29 +439,59 @@ impl Workspace {
                 action: Act::Filter(None),
             });
         }
-        let names = self
+        let by_id = self
             .state
             .projects
             .iter()
-            .map(|p| (p.id, self.group_label(p.id)))
+            .map(|p| (p.id, p))
             .collect::<HashMap<_, _>>();
+        let mut rows = Vec::new();
         for &id in self.picker_projects.iter().flatten() {
-            let name = if id.is_nil() {
-                self.scratch_project_name()
-            } else if let Some(name) = names.get(&id) {
-                *name
+            let (name, terms) = if id.is_nil() {
+                (self.scratch_project_name(), "without project none".into())
+            } else if by_id.contains_key(&id) {
+                let mut terms = String::new();
+                if !q.is_empty() {
+                    for member in self.project_members(id) {
+                        if let Some(p) = by_id.get(&member) {
+                            terms.push_str(&format!(
+                                "{} {} ",
+                                p.name,
+                                search_path(&p.path.to_string_lossy())
+                            ));
+                        }
+                    }
+                }
+                (self.group_label(id), terms)
             } else {
                 continue;
             };
-            if q.is_empty() || search_text(name).contains(&q) {
-                items.push(Item {
+            let name_key = search_text(name);
+            let score = if q.is_empty() || name_key == q {
+                0
+            } else if name_key.starts_with(&q) {
+                1
+            } else if name_key.contains(&q) {
+                2
+            } else if search_text(&terms).contains(&q) {
+                3
+            } else {
+                continue;
+            };
+            rows.push((
+                score,
+                Item {
                     icon: "project-target",
                     title: name.to_owned(),
                     hint: String::new(),
                     action: Act::Filter(Some(id)),
-                });
-            }
+                },
+            ));
         }
+        if !q.is_empty() {
+            rows.sort_by_key(|(score, _)| *score);
+        }
+        items.extend(rows.into_iter().map(|(_, item)| item));
         items
     }
 
@@ -424,15 +556,14 @@ impl Workspace {
             )
         });
         if menu == Menu::NewThread && self.state.scratch_workspace_root.is_some() {
-            let pinned = ids
-                .iter()
-                .flatten()
-                .filter(|&&id| self.project_pinned(id))
-                .count();
             let at = if preferred == Some(None) {
                 0
             } else {
-                (pinned + 1).min(ids.len())
+                ids.iter()
+                    .take_while(|&&id| {
+                        Some(id) == preferred || id.is_some_and(|id| self.project_pinned(id))
+                    })
+                    .count()
             };
             ids.insert(at, None);
         }
@@ -555,7 +686,7 @@ impl Workspace {
             local,
             mut remotes,
             terms,
-        } in self.picker_groups(!compact && !q.is_empty(), cx)
+        } in self.picker_groups(!q.is_empty(), cx)
         {
             let id = project.map(|p| p.id);
             let mut glyph = "project-target";
@@ -601,7 +732,7 @@ impl Workspace {
                 1
             } else if name_key.contains(&q) {
                 2
-            } else if !compact && search_text(&terms).contains(&q) {
+            } else if search_text(&terms).contains(&q) {
                 3
             } else {
                 continue;
@@ -626,7 +757,7 @@ impl Workspace {
                 },
             ));
         }
-        if !compact {
+        if !compact || !q.is_empty() {
             rows.sort_by_key(|(score, _)| *score);
         }
         let mut items = rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
@@ -637,9 +768,6 @@ impl Workspace {
                 hint: String::new(),
                 action: Act::Menu(Menu::AddProject),
             });
-        } else if !compact && items.is_empty() && !q.is_empty() {
-            // Nested command searches fall back to the main palette on a miss.
-            return self.items_for(Menu::Palette, cx);
         }
         items
     }
@@ -958,6 +1086,7 @@ impl Workspace {
         } else {
             format!("{action} ({})", shortcuts::label(binding))
         };
+        const FILLED_PIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 17v5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
         row()
             .id(format!("pin-project-{host:?}-{id}"))
             .group("project-pin")
@@ -970,20 +1099,30 @@ impl Workspace {
             .tooltip(move |w, cx| kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .cursor_pointer()
             .hover(|s| s.bg(self.over()))
-            .child(
-                icon("pin")
-                    .size(px(14.))
-                    .when(pinned, |s| s.group_hover("project-pin", |s| s.opacity(0.)))
-                    .text_color(self.dim()),
-            )
             .when(pinned, |r| {
                 r.child(
+                    svg()
+                        .data(FILLED_PIN_SVG)
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(self.scheme_color("accent", rgb(0x3265f5)))
+                        .group_hover("project-pin", |s| s.opacity(0.)),
+                )
+                .child(
                     icon("pin-off")
                         .size(px(14.))
                         .absolute()
-                        .text_color(self.dim())
+                        .text_color(self.fg())
                         .opacity(0.)
                         .group_hover("project-pin", |s| s.opacity(1.)),
+                )
+            })
+            .when(!pinned, |r| {
+                r.child(
+                    icon("pin")
+                        .size(px(14.))
+                        .text_color(self.dim().opacity(0.65))
+                        .group_hover("project-pin", |s| s.text_color(self.fg())),
                 )
             })
             .on_click(cx.listener(move |this, _, w, cx| {
@@ -1044,15 +1183,37 @@ impl Workspace {
                     .when(compact && narrow, |s| s.text_size(px(16.)))
                     .justify_center()
                     .text_color(self.dim())
-                    .child(if compact {
-                        "No matching projects."
-                    } else {
-                        "No matching commands, projects, or threads."
-                    }),
+                    .child("No matching projects."),
             );
         }
         let mut number = 0;
         let others = self.other_hosts(cx);
+        // Count duplicate project names across the whole picker so colliding
+        // basenames (e.g. a/dup vs b/dup) stay disambiguated even when filtered.
+        let mut duplicate_peers: HashMap<String, Vec<(Option<EntityId>, &std::path::Path)>> =
+            HashMap::new();
+        if scope {
+            for &id in self.picker_projects.iter().flatten() {
+                if id.is_nil() {
+                    continue;
+                }
+                if let Some(p) = self.state.projects.iter().find(|p| p.id == id) {
+                    duplicate_peers
+                        .entry(search_text(self.group_label(id)))
+                        .or_default()
+                        .push((None, p.path.as_path()));
+                }
+            }
+        } else if menu == Menu::Projects {
+            for group in self.picker_groups(false, cx) {
+                if let Some(p) = group.project {
+                    duplicate_peers
+                        .entry(search_text(group.owner.group_label(p.id)))
+                        .or_default()
+                        .push((group.host, p.path.as_path()));
+                }
+            }
+        }
         for (i, item) in items.into_iter().enumerate() {
             let id = row_target(&item);
             let host = row_host(&item);
@@ -1063,6 +1224,30 @@ impl Workspace {
                 *owner
             } else {
                 self
+            };
+            let compact_subtitle = if compact
+                && let Some(id) = id
+                && !id.is_nil()
+                && let Some(project) = owner.state.projects.iter().find(|p| p.id == id)
+                && let Some(peers) = duplicate_peers.get(&search_text(&item.title))
+                && peers.len() > 1
+            {
+                let peer_paths = peers.iter().map(|(_, p)| *p).collect::<Vec<_>>();
+                let mut sub = compact_parent_path(project.path.as_path(), &peer_paths);
+                let same_path_other_host = peers
+                    .iter()
+                    .any(|(peer_host, peer_path)| *peer_host != host && *peer_path == project.path);
+                if same_path_other_host {
+                    let location = if owner.client.remote {
+                        owner.desktop_host_name(cx)
+                    } else {
+                        "Local".into()
+                    };
+                    sub = format!("{location} · {sub}");
+                }
+                Some(sub)
+            } else {
+                None
             };
             let detail = !compact && id.is_some();
             let focused = if !compact && self.cursor == usize::MAX {
@@ -1098,11 +1283,15 @@ impl Workspace {
                 } else {
                     32.
                 }))
-                .when(menu == Menu::Projects && id.is_some(), |s| {
-                    s.h_auto()
-                        .min_h(px(if narrow { 36. } else { 32. }))
-                        .py(px(4.))
-                })
+                .when(
+                    (menu == Menu::Projects && id.is_some())
+                        || (scope && compact_subtitle.is_some()),
+                    |s| {
+                        s.h_auto()
+                            .min_h(px(if narrow { 36. } else { 32. }))
+                            .py(px(4.))
+                    },
+                )
                 .rounded(px(if compact { 4. } else { 8. }))
                 .when(
                     menu == Menu::Projects
@@ -1238,11 +1427,24 @@ impl Workspace {
                             })
                             .child(div().truncate().child(item.hint.clone())),
                     )
+                })
+                .when_some(compact_subtitle.clone(), |s, subtitle| {
+                    s.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(self.dim().opacity(0.72))
+                            .truncate()
+                            .child(subtitle),
+                    )
                 });
             row = if menu == Menu::Projects {
                 let trigger = format!("draft-project-label-{i}");
+                let label_tip = compact_subtitle
+                    .as_ref()
+                    .map_or_else(|| title.clone(), |sub| format!("{title} · {sub}"));
                 row.child(
-                    self.with_hint(name.id(trigger.clone()), trigger, title, true, cx)
+                    self.with_hint(name.id(trigger.clone()), trigger, label_tip, true, cx)
                         .hover_listener_mode(HoverListenerMode::InputModalityIndependent),
                 )
             } else {

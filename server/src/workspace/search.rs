@@ -2,6 +2,14 @@ use super::*;
 use crate::protocol::{ContentMatch, ContentResults, SearchOptions};
 use crate::search_filter::{Filters, MAX_QUERY};
 
+fn excluded_name(name: &std::ffi::OsStr) -> bool {
+    matches!(name.to_str(), Some(".git" | "node_modules" | ".convex"))
+}
+
+fn excluded_entry(entry: &ignore::DirEntry) -> bool {
+    entry.depth() != 0 && excluded_name(entry.file_name())
+}
+
 /// Use workspace ignore files only. In particular a linked worktree can
 /// point its Git exclude file at a different repository outside this root.
 fn workspace_walk(cwd: &Path) -> ignore::WalkBuilder {
@@ -11,7 +19,7 @@ fn workspace_walk(cwd: &Path) -> ignore::WalkBuilder {
         .parents(false)
         .git_global(false)
         .git_exclude(false)
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(|e| !excluded_entry(e));
     builder
 }
 
@@ -27,7 +35,7 @@ pub(super) fn walk(cwd: &Path) -> impl Iterator<Item = Result<ignore::DirEntry, 
     {
         builder.current_dir(cwd).add_ignore(exclude);
         builder.filter_entry(move |entry| {
-            if entry.file_name() == ".git" {
+            if excluded_entry(entry) {
                 return false;
             }
             if entry.depth() != 0
@@ -44,6 +52,66 @@ pub(super) fn walk(cwd: &Path) -> impl Iterator<Item = Result<ignore::DirEntry, 
     builder
         .build()
         .chain(roots.flat_map(|root| workspace_walk(&root).build()))
+}
+
+/// Walk workspace files and folders for the Files explorer without hiding
+/// gitignored entries (such as `.env` or local logs), while still excluding
+/// `.git`, `node_modules`, and `.convex`. Breadth-first order keeps shallow
+/// project files visible even when a large gitignored build directory exists.
+pub(super) fn explorer_entries(cwd: &Path, needle: &str, limit: usize) -> Vec<(PathBuf, bool)> {
+    const MAX_VISITED: usize = 100_000;
+    let mut queue = std::collections::VecDeque::from([PathBuf::new()]);
+    let mut results = Vec::new();
+    let mut visited = 0usize;
+    while let Some(rel_dir) = queue.pop_front() {
+        if results.len() >= limit || visited >= MAX_VISITED {
+            break;
+        }
+        let abs_dir = if rel_dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else {
+            cwd.join(&rel_dir)
+        };
+        let Ok(entries) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if excluded_name(&name) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_file() || kind.is_dir()) {
+                continue;
+            }
+            children.push((name, kind.is_dir()));
+        }
+        children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, is_dir) in children {
+            visited += 1;
+            let rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            if is_dir {
+                queue.push_back(rel.clone());
+            }
+            if needle.is_empty() || rel.to_string_lossy().to_lowercase().contains(needle) {
+                results.push((rel, is_dir));
+                if results.len() >= limit {
+                    break;
+                }
+            }
+            if visited >= MAX_VISITED {
+                break;
+            }
+        }
+    }
+    results
 }
 
 /// Keep Ctrl+P and project-wide content search in the same order. Metadata

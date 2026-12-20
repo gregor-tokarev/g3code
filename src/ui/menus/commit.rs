@@ -82,7 +82,115 @@ impl ChangeDraft {
     }
 }
 
+fn find_editor_binary(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if std::fs::metadata(&candidate)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn editor_binaries(id: &str) -> &'static [&'static str] {
+    match id {
+        "cursor" => &["cursor"],
+        "vscode" => &["code"],
+        "vscode-insiders" => &["code-insiders"],
+        "vscodium" => &["codium"],
+        "zed" => &["zed", "zeditor"],
+        "windsurf" => &["windsurf"],
+        "trae" => &["trae"],
+        "kiro" => &["kiro"],
+        "antigravity" => &["antigravity-ide", "agy-ide"],
+        "subl" => &["subl"],
+        "idea" => &["idea"],
+        "clion" => &["clion"],
+        "rustrover" => &["rustrover"],
+        "pycharm" => &["pycharm"],
+        "goland" => &["goland"],
+        "webstorm" => &["webstorm"],
+        "phpstorm" => &["phpstorm"],
+        _ => &[],
+    }
+}
+
 impl Workspace {
+    pub(super) fn open_commit_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.client.remote {
+            self.temporary_notice(
+                "Opening files in an external editor is unavailable for remote workspaces.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(folder) = self
+            .change_draft
+            .as_ref()
+            .map(|f| f.folder.clone())
+            .or_else(|| self.current().map(|t| t.cwd.clone()))
+        else {
+            return;
+        };
+        let full = folder.join(&path);
+        let preferred = self.preference("preferred-editor", "");
+        if preferred == "file-manager" {
+            cx.reveal_path(&full);
+            return;
+        }
+        let binary = if !preferred.is_empty() {
+            editor_binaries(preferred)
+                .iter()
+                .find_map(|name| find_editor_binary(name))
+        } else {
+            [
+                "cursor",
+                "code",
+                "code-insiders",
+                "codium",
+                "zed",
+                "zeditor",
+                "windsurf",
+                "subl",
+            ]
+            .into_iter()
+            .find_map(find_editor_binary)
+        };
+        if let Some(program) = binary {
+            let mut cmd = std::process::Command::new(&program);
+            cmd.arg(&full)
+                .current_dir(&folder)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+        if let Err(err) = open::that_detached(&full) {
+            self.temporary_notice(format!("Unable to open file: {err}"), cx);
+        }
+    }
+
     pub(in crate::ui) fn push_after_commit(
         &mut self,
         create_pr: bool,
@@ -98,7 +206,7 @@ impl Workspace {
                 self.menu_navigated = w.last_input_was_keyboard();
                 self.focus.focus(w, cx);
             }
-            form.after_commit = if create_pr {
+            form.after_commit = if create_pr && self.status.github.is_some() {
                 AfterCommit::PushPr
             } else {
                 AfterCommit::Push
@@ -768,12 +876,10 @@ impl Workspace {
                 );
             }
             let file_stop = Stop::File(file.path.clone());
-            let mut open = self
-                .button_base(
-                    format!("commit-open-{i}"),
-                    Act::Work(WorkspaceAction::Read(file.path.clone())),
-                    cx,
-                )
+            let mut open = row()
+                .id(SharedString::from(format!("commit-open-{i}")))
+                .cursor_pointer()
+                .whitespace_nowrap()
                 .flex_1()
                 .min_w_0()
                 .h(px(20.))
@@ -787,6 +893,10 @@ impl Workspace {
                 .when(active == Some(&file_stop), |s| {
                     s.shadow(self.inset_focus_ring(0.))
                 })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.change_control(file_stop.clone(), w, cx);
+                }))
                 .child(
                     div()
                         .min_w_0()
@@ -824,7 +934,7 @@ impl Workspace {
                 .mt(px(4.))
                 .font_family(mono)
                 .justify_end()
-                .child(self.commit_stats(added, removed).gap_0()),
+                .child(self.commit_stats(added, removed)),
         )
     }
 

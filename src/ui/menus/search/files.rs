@@ -3,15 +3,30 @@ use g3_server::search_filter::Filters;
 use neo_frizbee::{Config, Matcher, Scoring, SortStrategy};
 use std::cmp::Reverse;
 
+fn term_config(term: &str) -> Config {
+    let chars = term.chars().count();
+    let max_typos = if chars <= 3 {
+        0
+    } else {
+        (chars / 4).clamp(1, 6) as u16
+    };
+    Config {
+        max_typos: Some(max_typos),
+        sort: SortStrategy::Unsorted,
+        scoring: Scoring {
+            capitalization_bonus: 0,
+            matching_case_bonus: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 impl ProjectSearch {
     pub(super) fn filter_files(&mut self, raw: &str, status: &GitStatus) {
         let query = relative_query(raw).to_lowercase();
         let (text, filters) = Filters::files(&query);
-        let terms = text
-            .split_whitespace()
-            .filter(|word| word.len() >= 2)
-            .collect::<Vec<_>>();
-        // A single ASCII letter still highlights matches in the recent list.
+        let terms = text.split_whitespace().collect::<Vec<_>>();
         let Some(&first) = terms.first() else {
             self.visible = self
                 .files
@@ -23,16 +38,7 @@ impl ProjectSearch {
                 .collect();
             return;
         };
-        let options = Config {
-            max_typos: Some((query.len() / 4).clamp(2, 6) as u16),
-            sort: SortStrategy::Unsorted,
-            scoring: Scoring {
-                capitalization_bonus: 0,
-                matching_case_bonus: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let first_options = term_config(first);
         let paths = self
             .files
             .iter()
@@ -43,25 +49,36 @@ impl ProjectSearch {
             .iter()
             .map(|c| &c.path)
             .collect::<HashSet<_>>();
-        let mut matcher = Matcher::new(first, &options);
-        let mut hits = matcher.match_list(&paths);
-        hits.retain(|m| filters.accepts(&paths[m.index as usize]));
+        let mut matcher = Matcher::new(first, &first_options);
+        let mut hits = matcher
+            .match_list(&paths)
+            .into_iter()
+            .filter(|m| filters.accepts(&paths[m.index as usize]))
+            .map(|m| (m, u32::from(m.score)))
+            .collect::<Vec<_>>();
         for &term in terms.iter().skip(1) {
             let candidates = hits
                 .iter()
-                .map(|m| paths[m.index as usize].as_ref())
+                .map(|(m, _)| paths[m.index as usize].as_ref())
                 .collect::<Vec<_>>();
+            let options = term_config(term);
             hits = Matcher::new(term, &options)
                 .match_list(&candidates)
                 .into_iter()
                 .map(|m| {
-                    let mut hit = hits[m.index as usize];
-                    hit.score =
-                        ((u32::from(hit.score) + u32::from(m.score)) / terms.len() as u32) as u16;
-                    hit
+                    let (hit, total) = hits[m.index as usize];
+                    (hit, total + u32::from(m.score))
                 })
                 .collect();
         }
+        let term_count = terms.len() as u32;
+        let hits = hits
+            .into_iter()
+            .map(|(mut hit, total)| {
+                hit.score = (total / term_count).min(u32::from(u16::MAX)) as u16;
+                hit
+            })
+            .collect::<Vec<_>>();
 
         // A path can score best in a directory, even when the filename
         // also matches. Only rescore those basenames for the extra bonus.

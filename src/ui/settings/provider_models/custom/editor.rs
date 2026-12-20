@@ -237,7 +237,7 @@ impl Workspace {
         let (width, tip) = match which {
             Popup::Copy => (176., "Copy options from a built-in model"),
             Popup::Id(_) => (160., "Option id"),
-            Popup::Kind(_) => (144., "Option type"),
+            Popup::Kind(_) => (96., "Option type"),
         };
         let open = form.popup == Some(which);
         let initial = match which {

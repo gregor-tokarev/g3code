@@ -325,8 +325,9 @@ impl AppearanceRange {
             .unwrap_or(self.default)
     }
 
-    fn set(self, ws: &mut Workspace, value: u16, cx: &mut Context<Workspace>) {
-        if self.value(ws) == value {
+    fn set(self, ws: &mut Workspace, value: u16, window: &mut Window, cx: &mut Context<Workspace>) {
+        let previous = self.value(ws);
+        if previous == value {
             return;
         }
         let prefs = &mut ws.state.options.preferences;
@@ -342,7 +343,14 @@ impl AppearanceRange {
         }
         if self.key == scale::KEY {
             scale::set(value);
-            Theme::global_mut(cx).font_size = px(16.);
+            let rem = px(16.);
+            Theme::global_mut(cx).font_size = rem;
+            window.set_rem_size(rem);
+            let offset = ws.preferences.scroll.offset();
+            let ratio = f32::from(value) / f32::from(previous);
+            ws.preferences
+                .scroll
+                .set_offset(point(offset.x, offset.y * ratio));
             cx.refresh_windows();
         }
         cx.notify();
@@ -550,8 +558,8 @@ impl Workspace {
                 .clamp(0., steps);
             range.min + range.step * step as u16
         };
-        let slide = cx.listener(move |this, &(x, geom): &(f32, (f32, f32)), _, cx| {
-            range.set(this, at(x, geom), cx);
+        let slide = cx.listener(move |this, &(x, geom): &(f32, (f32, f32)), win, cx| {
+            range.set(this, at(x, geom), win, cx);
         });
         let slider = row()
             .when(
@@ -639,11 +647,11 @@ impl Workspace {
                     focus.focus(win, cx);
                     let geom = start.get();
                     down.set(Some(geom));
-                    range.set(this, at(f32::from(e.position.x), geom), cx);
+                    range.set(this, at(f32::from(e.position.x), geom), win, cx);
                     cx.stop_propagation();
                 }),
             )
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, win, cx| {
                 let value = range.value(this);
                 let page = (steps / 10.).round().max(1.) as u16 * range.step;
                 let next = match e.keystroke.key.as_str() {
@@ -655,12 +663,12 @@ impl Workspace {
                     "end" => range.max,
                     _ => return,
                 };
-                range.set(this, next.clamp(range.min, range.max), cx);
+                range.set(this, next.clamp(range.min, range.max), win, cx);
                 cx.stop_propagation();
             }));
         let reset = (value != range.default).then(|| {
-            self.settings_click(format!("reset-{key}"), cx, move |this, _, cx| {
-                range.set(this, range.default, cx)
+            self.settings_click(format!("reset-{key}"), cx, move |this, win, cx| {
+                range.set(this, range.default, win, cx)
             })
             .size(px(20.))
             .rounded(px(3.))
@@ -697,7 +705,117 @@ impl Workspace {
                     .child(format!("{value}{suffix}")),
             )
             .child(slider);
-        self.settings_row_with_reset(label, range.description, control, reset)
+        let setting_row = self.settings_row_with_reset(label, range.description, control, reset);
+        if key != scale::KEY {
+            return setting_row;
+        }
+        #[derive(Clone, Copy)]
+        struct ScaleAnchor {
+            rel_top: Pixels,
+            visible: bool,
+            percent: u16,
+            settle_frames: u8,
+        }
+        let anchor_state = window.use_keyed_state("ui-scale-scroll-anchor", cx, |_, _| {
+            Rc::new(Cell::new(None::<ScaleAnchor>))
+        });
+        let anchor = anchor_state.read(cx).clone();
+        let scroll = self.preferences.scroll.clone();
+        // Changing interface scale reflows the theme grid above this row and
+        // resizes all heights. Keep this row anchored at the same vertical
+        // position inside the settings viewport across scale changes and resets.
+        setting_row.on_children_prepainted(move |children, window, _| {
+            let Some(first) = children.first() else {
+                return;
+            };
+            let view = scroll.bounds();
+            if view.size.height <= px(0.) {
+                return;
+            }
+            let top = first.top();
+            let bottom = first.bottom();
+            let row_h = first.size.height;
+            let rel = top - view.top();
+            let visible = bottom > view.top() && top < view.bottom();
+            match anchor.get() {
+                None => {
+                    anchor.set(Some(ScaleAnchor {
+                        rel_top: rel,
+                        visible,
+                        percent: value,
+                        settle_frames: 0,
+                    }));
+                }
+                Some(prev) if prev.percent != value => {
+                    anchor.set(Some(ScaleAnchor {
+                        rel_top: prev.rel_top,
+                        visible: prev.visible,
+                        percent: value,
+                        settle_frames: if prev.visible { 2 } else { 0 },
+                    }));
+                    if prev.visible {
+                        let offset_at_paint = scroll.offset();
+                        let scroll = scroll.clone();
+                        window.on_next_frame(move |window, _| {
+                            let view = scroll.bounds();
+                            if view.size.height <= px(0.) {
+                                return;
+                            }
+                            let max_rel = (view.size.height - row_h).max(px(0.));
+                            let target_top = view.top() + prev.rel_top.clamp(px(0.), max_rel);
+                            let delta = target_top - top;
+                            if delta.abs() > px(0.5) {
+                                let y = (offset_at_paint.y + delta)
+                                    .clamp(-scroll.max_offset().y, px(0.));
+                                if (y - scroll.offset().y).abs() > px(0.5) {
+                                    scroll.set_offset(point(offset_at_paint.x, y));
+                                    window.refresh();
+                                }
+                            }
+                        });
+                    }
+                }
+                Some(prev) if prev.settle_frames > 0 && prev.visible => {
+                    let max_rel = (view.size.height - row_h).max(px(0.));
+                    let target_top = view.top() + prev.rel_top.clamp(px(0.), max_rel);
+                    let delta = target_top - top;
+                    let offset = scroll.offset();
+                    let next_y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+                    if delta.abs() > px(1.) && (next_y - offset.y).abs() > px(0.5) {
+                        anchor.set(Some(ScaleAnchor {
+                            rel_top: prev.rel_top,
+                            visible: true,
+                            percent: value,
+                            settle_frames: prev.settle_frames - 1,
+                        }));
+                        let scroll = scroll.clone();
+                        window.on_next_frame(move |window, _| {
+                            let y =
+                                (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+                            if (y - scroll.offset().y).abs() > px(0.5) {
+                                scroll.set_offset(point(offset.x, y));
+                                window.refresh();
+                            }
+                        });
+                    } else {
+                        anchor.set(Some(ScaleAnchor {
+                            rel_top: rel,
+                            visible,
+                            percent: value,
+                            settle_frames: 0,
+                        }));
+                    }
+                }
+                Some(_) => {
+                    anchor.set(Some(ScaleAnchor {
+                        rel_top: rel,
+                        visible,
+                        percent: value,
+                        settle_frames: 0,
+                    }));
+                }
+            }
+        })
     }
 
     fn theme_tile_fill(&self, selected: bool, hovered: bool) -> Rgba {
@@ -905,6 +1023,7 @@ impl Workspace {
         let action = |kind: &'static str, glyph: &'static str, tip: &'static str| {
             let key = key.clone();
             self.settings_click(format!("theme-{kind}-{index}"), cx, move |s, w, cx| {
+                s.hint = None;
                 let id = key.strip_prefix("user:").unwrap_or(&key);
                 match kind {
                     "export" => s.export_theme(id, w, cx),
@@ -1045,6 +1164,9 @@ impl Workspace {
             .is_some_and(|h| h.trigger.starts_with("theme-"));
         let focus = window.focused(cx);
         let themes = &mut self.preferences.themes;
+        if themes.modal() && hovered {
+            self.hint = None;
+        }
         if window.last_input_was_keyboard() && themes.grid_focus != focus {
             if hovered {
                 self.hint = None;
@@ -1182,6 +1304,13 @@ impl Workspace {
             self.appearance_slider(UI_SCALE, window, cx),
             self.appearance_slider(CONTRAST, window, cx),
             self.appearance_slider(GLASS, window, cx),
+            self.general_switch(
+                "shared-panel-width",
+                "Shared panel width",
+                "Use one right panel width in every thread. When off, each thread keeps its own width.",
+                false,
+                cx,
+            ),
             self.settings_row_with_reset(
                 "Chat width",
                 "Set how wide messages and the composer can grow on large screens.",
@@ -1240,6 +1369,7 @@ impl Workspace {
                     UI_SCALE.key,
                     CONTRAST.key,
                     GLASS.key,
+                    "shared-panel-width",
                     "chat-width",
                     "html-preview-width",
                     "details",
