@@ -1,4 +1,5 @@
 mod actions;
+mod app_menu;
 mod backdrop;
 mod chat;
 mod chrome;
@@ -67,6 +68,7 @@ fn canonicalize_startup_path(
 
 fn init_app(cx: &mut App) {
     kit::init(cx);
+    app_menu::init(cx);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([KeyBinding::new(
         "ctrl-shift-z",

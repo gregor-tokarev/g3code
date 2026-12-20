@@ -2,7 +2,10 @@
 //! transport, pending request IDs, drafts and editors for its entire lifetime.
 use super::*;
 
-pub(in crate::ui) struct Desktop;
+pub(in crate::ui) struct Desktop {
+    #[cfg(not(target_os = "macos"))]
+    menu_bar: Entity<kit::component::menu::AppMenuBar>,
+}
 
 struct ChromeCarry {
     sidebar: bool,
@@ -14,7 +17,27 @@ struct ChromeCarry {
 
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        cx.global::<Routes>().foreground.clone()
+        let workspace = Self::foreground(cx);
+        #[cfg(target_os = "macos")]
+        return workspace;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let view = workspace.read(cx);
+            let bar = row()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(app_menu::height())
+                .px(px(8.))
+                .pt(px(4.))
+                .bg(view.bg())
+                .border_b_1()
+                .border_color(view.edge())
+                .text_color(view.fg())
+                .child(self.menu_bar.clone());
+            div().relative().size_full().child(workspace).child(bar)
+        }
     }
 }
 
@@ -104,6 +127,10 @@ impl Desktop {
                 if foreground.read(cx).can_skip_key_intercept(event, w, cx) {
                     return;
                 }
+                #[cfg(not(target_os = "macos"))]
+                if w.context_stack().iter().any(|c| c.contains("AppMenuBar")) {
+                    return;
+                }
                 foreground.update(cx, |view, cx| view.key(event, w, cx));
             }
         })
@@ -123,7 +150,10 @@ impl Desktop {
             })
             .detach();
         }
-        Self
+        Self {
+            #[cfg(not(target_os = "macos"))]
+            menu_bar: kit::component::menu::AppMenuBar::new(cx),
+        }
     }
 
     fn restore(target: Endpoint, window: &mut Window, cx: &mut Context<Self>) {

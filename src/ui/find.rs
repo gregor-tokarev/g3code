@@ -1059,7 +1059,7 @@ impl Workspace {
         let mut strip = row()
             .id("find-in-thread")
             .absolute()
-            .top(px(64.))
+            .top(app_menu::height() + px(64.))
             .right(px(right))
             .h(px(36.))
             .w(width)

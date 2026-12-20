@@ -184,7 +184,7 @@ impl Workspace {
         Some(
             row()
                 .absolute()
-                .top(titlebar_height() + px(6.))
+                .top(app_menu::height() + titlebar_height() + px(6.))
                 .right(px(16.))
                 .px(px(10.))
                 .py(px(5.))
