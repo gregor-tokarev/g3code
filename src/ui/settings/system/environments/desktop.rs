@@ -115,6 +115,7 @@ impl Desktop {
         cx.set_global(routes);
         cx.observe_global::<Routes>(|_, cx| cx.notify()).detach();
         let handle = window.window_handle();
+        app_menu::bind_window(handle, cx);
         window.on_window_should_close(cx, move |w, cx| {
             cx.global::<Routes>()
                 .foreground
@@ -127,8 +128,7 @@ impl Desktop {
                 if foreground.read(cx).can_skip_key_intercept(event, w, cx) {
                     return;
                 }
-                #[cfg(not(target_os = "macos"))]
-                if w.context_stack().iter().any(|c| c.contains("AppMenuBar")) {
+                if app_menu::focused(w) {
                     return;
                 }
                 foreground.update(cx, |view, cx| view.key(event, w, cx));

@@ -5,7 +5,7 @@ use kit::{Menu as AppMenu, MenuItem as Item};
 
 #[derive(Clone, Copy, Debug, PartialEq, kit::Action)]
 #[action(namespace = g3, no_json)]
-pub(super) enum Command {
+enum Command {
     About,
     Settings,
     Updates,
@@ -119,19 +119,53 @@ pub(super) fn init(cx: &mut App) {
     }
 }
 
+pub(super) fn focused(window: &Window) -> bool {
+    !cfg!(target_os = "macos")
+        && window
+            .context_stack()
+            .iter()
+            .any(|c| c.contains("AppMenuBar"))
+}
+
+// The native menu remains accessible even with the only window minimized.
+// Resolve the current environment at dispatch time, after GPUI releases the window.
+pub(super) fn bind_window(handle: AnyWindowHandle, cx: &mut App) {
+    cx.on_action(move |&command: &Command, cx| {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                if !window.is_window_active()
+                    && matches!(
+                        command,
+                        Command::Settings | Command::About | Command::Updates | Command::Quit
+                    )
+                {
+                    window.activate_window();
+                }
+                settings::Desktop::foreground(cx).update(cx, |view, cx| {
+                    view.app_menu_command(command, window, cx);
+                });
+            });
+        });
+    });
+}
+
 impl Workspace {
-    pub(super) fn app_menu_command(
-        &mut self,
-        command: &Command,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn app_menu_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
-        match *command {
+        match command {
+            Settings | About | Updates if self.client.chooser => {
+                drop(window.prompt(
+                    PromptLevel::Info,
+                    "Connect to an environment to open Settings.",
+                    None,
+                    &["OK"],
+                    cx,
+                ));
+            }
             Settings => self.act(Act::Settings("General"), window, cx),
             About | Updates => {
                 self.act(Act::Settings("About"), window, cx);
-                if *command == Updates {
+                if command == Updates {
                     self.check_updates(cx);
                 }
             }

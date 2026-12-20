@@ -1940,7 +1940,6 @@ impl Render for Workspace {
             .clamp(11., 24.);
         let mut root = row()
             .id("workspace")
-            .on_action(cx.listener(Self::app_menu_command))
             .pt(app_menu::height())
             .when(self.console.is_some(), |s| self.terminal_menu_actions(s, cx))
             .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {

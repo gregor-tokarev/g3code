@@ -608,6 +608,10 @@ impl Workspace {
             &rename_input.read(cx).focus_handle(cx),
             window,
             |this, window, cx| {
+                // The menu borrows focus, then dispatches Edit to this input.
+                if app_menu::focused(window) {
+                    return;
+                }
                 // Activating a different button or sidebar row cancels a header edit.
                 // Sidebar edits commit on blur, even when changing threads.
                 let cancel = matches!(this.renaming, Some((_, true)))
