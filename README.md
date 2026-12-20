@@ -6,6 +6,8 @@ An independent, unofficial Rust desktop client and local server for coding agent
 
 **This is a partial port.** It has its own storage and wire protocol. Existing T3 clients, accounts, and server databases cannot be used interchangeably with G3. See [the manual review of all 672 original screenshot pairs](docs/visual-review/README.md), [coverage and verification](docs/coverage.md) and [measurements](benchmarks/README.md).
 
+G3 sends [product usage statistics](docs/analytics.md) to PostHog EU. Set `DO_NOT_TRACK=1` before launching the desktop, CLI or server to opt out.
+
 ## Start on Linux or macOS
 
 Use a current stable Rust toolchain, Git, and an installed agent such as Codex or Claude Code. Sign in with the agent's own CLI. On Linux, use an X11 display, a Vulkan driver, and the GPUI system libraries. On Debian or Ubuntu these include build-essential, pkg-config, libxkbcommon-x11-dev, libxcb1-dev, libx11-dev, libfontconfig1-dev, libfreetype-dev, libvulkan-dev, libasound2-dev, libssl-dev and libclang-dev. On macOS, install Xcode Command Line Tools.

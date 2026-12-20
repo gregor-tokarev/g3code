@@ -418,6 +418,7 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
                 let u = &v["usage"];
                 session
                     .emit(Update::Usage {
+                        reasoning: u["output_tokens_details"]["thinking_tokens"].as_u64(),
                         usage: Usage {
                             input: n(&u["input_tokens"]),
                             output: n(&u["output_tokens"]),

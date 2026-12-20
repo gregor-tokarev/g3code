@@ -23,6 +23,8 @@ use tokio::{
 
 #[derive(Serialize, Deserialize)]
 pub struct Command {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::ClientInfo>,
     pub serial: u64,
     pub request: Request,
 }
@@ -120,15 +122,17 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(server: Server) -> Self {
+    pub fn new(mut server: Server) -> Self {
+        server.client_info = Some(crate::ClientInfo::new(false, false, None));
         let (work, mut jobs) = mpsc::channel::<(Command, std::path::PathBuf)>(16);
         let (results, replies) = mpsc::channel(4);
-        let worker = server.clone();
+        let mut worker = server.clone();
         tokio::spawn(async move {
             while let Some((command, path)) = jobs.recv().await {
                 if results.is_closed() {
                     break;
                 }
+                worker.client_info = command.client;
                 let result = worker.request_at(command.request, Some(path)).await;
                 if results
                     .send(Reply::result(command.serial, result))
@@ -149,7 +153,12 @@ impl Connection {
         }
     }
 
-    pub async fn dispatch(&mut self, command: Command) -> Option<Reply> {
+    pub async fn dispatch(&mut self, mut command: Command) -> Option<Reply> {
+        if let Some(info) = command.client {
+            self.server.analytics.client(info);
+            self.server.client_info = Some(info);
+        }
+        command.client = self.server.client_info;
         let serial = command.serial;
         let result = match &command.request {
             Request::Steer(..)

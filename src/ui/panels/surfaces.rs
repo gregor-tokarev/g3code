@@ -1255,7 +1255,10 @@ impl Workspace {
             self.focus_composer(window, cx);
         }
         match surface {
-            Surface::Device => self.panel = Some(Panel::Device),
+            Surface::Device => {
+                self.record_panel_open(Panel::Device);
+                self.panel = Some(Panel::Device);
+            }
             Surface::Browser => self.new_browser(Default::default(), window, cx),
             Surface::Side => {
                 if let Some(id) = self.selected {

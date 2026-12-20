@@ -82,7 +82,12 @@ pub async fn handle(server: Server, msg: Value, read_only: bool) -> Value {
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match call(&server, name, args, read_only).await {
+            let tool = crate::analytics::ToolCall::start(name, &args);
+            let result = call(&server, name, args, read_only).await;
+            if let Some(tool) = tool.and_then(|t| t.completed(result.as_ref().ok())) {
+                tool.finish(&server.inner.lock().unwrap(), None);
+            }
+            match result {
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
                 }

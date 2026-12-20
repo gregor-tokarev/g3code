@@ -369,7 +369,7 @@ impl Engine {
                 selection: prompt.selection.clone(),
                 ..Default::default()
             };
-            self.start_turn(next, prompt, Some(thread), true, None)
+            self.start_turn(next, prompt, Some(thread), true, None, true)
         } else {
             if let Some(path) = checkout
                 && thread.cwd != path
@@ -378,7 +378,7 @@ impl Engine {
                 thread.cwd = path;
                 thread.clear_sessions();
             }
-            self.start_turn(thread, prompt, None, mode != TaskMode::Continue, None)
+            self.start_turn(thread, prompt, None, mode != TaskMode::Continue, None, true)
         }
     }
 

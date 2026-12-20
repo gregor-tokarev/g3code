@@ -26,7 +26,23 @@ impl crate::Server {
         else {
             return false;
         };
-        let result = login(&mut process, key, browser, cancelled).await;
+        let started = std::time::Instant::now();
+        let chatgpt = key.is_none();
+        if chatgpt {
+            self.analytics.login(None);
+        }
+        let mut outcome = "failed";
+        let result = login(&mut process, key, browser, cancelled, &mut outcome).await;
+        if chatgpt {
+            self.analytics.login(Some((
+                if result.is_some() {
+                    "succeeded"
+                } else {
+                    outcome
+                },
+                started,
+            )));
+        }
         let _ = process.kill().await;
         result.is_some()
     }
@@ -43,6 +59,7 @@ async fn login(
     key: Option<String>,
     browser: oneshot::Sender<String>,
     mut cancelled: oneshot::Receiver<()>,
+    outcome: &mut &'static str,
 ) -> Option<()> {
     let mut input = process.stdin.take()?;
     let mut output = BufReader::new(process.stdout.take()?.take(1024 * 1024)).lines();
@@ -64,8 +81,8 @@ async fn login(
     loop {
         let line = tokio::select! {
             biased;
-            _ = &mut cancelled => None,
-            _ = tokio::time::sleep_until(deadline) => None,
+            _ = &mut cancelled => {*outcome="cancelled";None},
+            _ = tokio::time::sleep_until(deadline) => {if pending.is_some(){*outcome="expired";}None},
             frame = output.next_line() => frame.ok().flatten(),
         };
         let Some(line) = line else {

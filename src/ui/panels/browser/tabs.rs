@@ -80,6 +80,7 @@ impl Workspace {
                 ..Default::default()
             },
         );
+        self.record_panel_open(Panel::Browser);
         self.panel = Some(Panel::Browser);
         if bookmark.file.is_some() {
             self.load_preview(bookmark.url, bookmark.file, window, cx);

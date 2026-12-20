@@ -760,6 +760,7 @@ impl Engine {
             }
             text
         });
+        self.analytics.delegated(&self.state, t);
         Ok(true)
     }
 

@@ -73,8 +73,10 @@ async fn run(args: Args) -> Result<()> {
     };
     server.enable_scheduling();
     eprintln!("G3 Code listening at ws://{}/ws", listener.local_addr()?);
-    tokio::select! {
-        result=transport::serve(server,listener,token)=>result,
+    let result = tokio::select! {
+        result=transport::serve(server.clone(),listener,token)=>result,
         result=tokio::signal::ctrl_c()=>Ok(result?),
-    }
+    };
+    server.flush_analytics().await;
+    result
 }

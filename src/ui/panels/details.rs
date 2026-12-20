@@ -968,6 +968,9 @@ impl Workspace {
             cx.notify();
             return;
         };
+        if let Some(server) = &self.client.local {
+            server.desktop_feature(g3_server::DesktopFeature::Editor(editor.id));
+        }
         if let Some(binary) = editor.command {
             if editor.terminal {
                 match spawn_terminal_editor(&binary, &target, &cwd) {

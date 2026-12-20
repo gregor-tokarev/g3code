@@ -738,7 +738,7 @@ impl Workspace {
         let mut content = col()
             .w_full()
             .max_w(px(768.))
-            .min_h((window.viewport_size().height - px(52.)).max(px(0.)))
+            .min_h_full()
             .flex_none()
             .px(px(if window.viewport_size().width < px(780.) {
                 30.
@@ -884,11 +884,19 @@ impl Workspace {
             .line_height(px(18.))
             .text_color(self.dim())
             .opacity(0.7)
-            .children("This native build does not collect product analytics. For the original app, see the"
-                .split_whitespace().map(|word| div().flex_none().child(word)))
-            .child(self.settings_control("privacy", cx, |_, _, cx| cx.open_url(PRIVACY))
-                .h(px(18.)).rounded(px(0.)).font_weight(FontWeight::NORMAL)
-                .underline().child("privacy policy."));
+            .children(
+                "G3 sends usage statistics to PostHog EU. Set DO_NOT_TRACK=1 to opt out. See our"
+                    .split_whitespace()
+                    .map(|word| div().flex_none().child(word)),
+            )
+            .child(
+                self.settings_control("privacy", cx, |_, _, cx| cx.open_url(PRIVACY))
+                    .h(px(18.))
+                    .rounded(px(0.))
+                    .font_weight(FontWeight::NORMAL)
+                    .underline()
+                    .child("privacy policy."),
+            );
         content = content.child(footer).child(spacer()).child(notice);
         let root_focus = d.control(&"welcome-page".into(), cx).tab_stop(false);
         col()

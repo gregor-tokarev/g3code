@@ -1,4 +1,6 @@
 mod actions;
+mod analytics;
+pub use analytics::{ClientInfo, DesktopFeature};
 mod auto_pull;
 pub mod browser;
 mod checkpoints;
@@ -83,6 +85,8 @@ fn short_hostname() -> Option<String> {
 
 #[derive(Clone)]
 pub struct Server {
+    analytics: analytics::Analytics,
+    client_info: Option<ClientInfo>,
     resources: resources::Sampler,
     inner: Arc<Mutex<Engine>>,
     events: broadcast::Sender<Event>,
@@ -90,6 +94,7 @@ pub struct Server {
 }
 
 struct Engine {
+    analytics: analytics::Analytics,
     gateway: gateway::Registry,
     workflows: workflows::State,
     _lock: std::fs::File,
@@ -118,7 +123,16 @@ struct Engine {
 }
 
 impl Server {
+    pub fn flush_analytics(&self) -> impl Future<Output = ()> + Send + use<> {
+        let analytics = self.analytics.clone();
+        async move { analytics.flush().await }
+    }
+
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_with_mode(root, false)
+    }
+
+    pub fn open_with_mode(root: PathBuf, desktop: bool) -> Result<Self> {
         let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut dir = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -160,7 +174,9 @@ impl Server {
         let mut terminal_events = events.subscribe();
         let terminals =
             terminal::Terminals::restore(&root, &state.threads, (events.clone(), output.clone()))?;
+        let analytics = analytics::Analytics::start(&root, &state, desktop);
         let inner = Arc::new(Mutex::new(Engine {
+            analytics: analytics.clone(),
             gateway: gateway::Registry::load(&root),
             workflows: workflows::State::new(&root),
             _lock: lock,
@@ -316,6 +332,8 @@ impl Server {
             Self::probe_sign_in_startup(&inner, startup_generations);
         });
         Ok(Self {
+            analytics,
+            client_info: None,
             resources,
             inner,
             events,
@@ -494,6 +512,16 @@ impl Server {
         self.request_at(req, None).await
     }
     async fn request_at(&self, req: Request, expected: Option<PathBuf>) -> Result<Event> {
+        let events = self
+            .client_info
+            .map(|info| self.analytics.command(&req, info));
+        let result = self.execute(req, expected).await;
+        if let (Ok(reply), Some(events)) = (&result, events) {
+            self.analytics.accepted(events, reply);
+        }
+        result
+    }
+    async fn execute(&self, req: Request, expected: Option<PathBuf>) -> Result<Event> {
         if let Request::SearchMessages(query) = req {
             return message_search::search(self, query).await;
         }
@@ -1545,6 +1573,9 @@ impl Engine {
                 }
                 let run = self.end_run(id).context("No active turn")?;
                 run.task.abort();
+                if let Some(turn) = run.analytics {
+                    self.analytics.finished(turn, "interrupted");
+                }
                 // Stop cancels the automatic title job for this turn only.
                 // A manual Regenerate title request has its own lifetime.
                 if self
@@ -2510,7 +2541,7 @@ impl Engine {
                     selection,
                     ..Default::default()
                 };
-                return self.start_turn(t, prompt, None, false, Some(notice));
+                return self.start_turn(t, prompt, None, false, Some(notice), false);
             }
             Edit::ResumeQueue => {
                 ensure!(!t.running, "A turn is already running");
@@ -2800,11 +2831,14 @@ impl Engine {
                 text: "/compact".into(),
                 files: vec![],
             };
-            let _ = self.launch_turn(t, prompt);
+            let _ = self.launch_automatic(t, prompt);
         }
     }
     fn launch_turn(&mut self, t: Thread, prompt: Prompt) -> Result<()> {
-        self.start_turn(t, prompt, None, false, None)
+        self.start_turn(t, prompt, None, false, None, false)
+    }
+    fn launch_automatic(&mut self, t: Thread, prompt: Prompt) -> Result<()> {
+        self.start_turn(t, prompt, None, false, None, true)
     }
     fn start_turn(
         &mut self,
@@ -2813,6 +2847,7 @@ impl Engine {
         previous_owner: Option<Thread>,
         fresh: bool,
         resumed_from: Option<Id>,
+        automatic: bool,
     ) -> Result<()> {
         ensure!(
             t.planned_worktree.is_none(),
@@ -2826,6 +2861,8 @@ impl Engine {
         t.last_error = Some(false);
         t.prompt_cache_expires = None;
         t.activate();
+        let previous_selection = (self.analytics.enabled() && !t.unsent && !prompt.agent_origin)
+            .then(|| t.selection.clone());
         let needs_title = t.unsent && t.title == "New thread" && !prompt.text.trim().is_empty();
         t.unsent = false;
         t.checkout_selected = Some(true);
@@ -2957,7 +2994,12 @@ impl Engine {
             // Keep the prompt-derived title if automatic naming is unavailable.
             let _ = self.start_title(&t, &prompt_body, Some(prompt.id));
         }
+        if let Some(previous) = previous_selection {
+            self.analytics.changed(&previous, &prompt.selection);
+        }
+        let turn = self.analytics.turn(&self.state, &t, &prompt, automatic);
         let run = provider::start(
+            turn,
             (provider, runtime),
             t,
             effective,
@@ -3012,6 +3054,17 @@ impl Engine {
             return Ok(());
         };
         match update {
+            Update::GoalTurnFinished => {
+                if let Some(turn) = &mut run.analytics {
+                    self.analytics.segment_finished(turn, "completed");
+                }
+            }
+            Update::GoalContinuation => {
+                if let Some(turn) = &mut run.analytics {
+                    turn.continuation();
+                }
+            }
+            Update::Tool(tool) => tool.finish(self, Some(id)),
             Update::Orchestration {
                 name,
                 arguments,
@@ -3149,10 +3202,14 @@ impl Engine {
                 }
             }
             Update::Usage {
+                reasoning,
                 usage,
                 cost_usd,
                 context_window,
             } => {
+                if let Some(turn) = &mut run.analytics {
+                    turn.usage(usage, reasoning);
+                }
                 let mut t = self.thread(id)?.clone();
                 t.context_window = context_window.map(Box::new);
                 let provider = t.selection.provider.clone();
@@ -3194,7 +3251,16 @@ impl Engine {
                 // An unacknowledged promotion must never auto-launch a second copy.
                 let unresolved =
                     run.pause_queue || run.steering.as_ref().is_some_and(|s| s.queued.is_some());
-                self.end_run(id);
+                if let Some(turn) = self.end_run(id).and_then(|r| r.analytics) {
+                    self.analytics.finished(
+                        turn,
+                        if result.is_ok() {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                    );
+                }
                 let success = result.is_ok() && !unresolved;
                 self.finish(
                     run_id,

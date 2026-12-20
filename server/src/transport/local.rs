@@ -87,5 +87,7 @@ pub async fn ssh(root: std::path::PathBuf) -> Result<()> {
     let server = Server::open(root.clone())?;
     server.enable_scheduling();
     let _listener = listen(server.clone(), &root)?;
-    session(server, stdio).await
+    let result = session(server.clone(), stdio).await;
+    server.flush_analytics().await;
+    result
 }

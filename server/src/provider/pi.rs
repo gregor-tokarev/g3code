@@ -742,6 +742,7 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
                         if total > 0 || cost.is_some() {
                             session
                                 .emit(Update::Usage {
+                                    reasoning: None,
                                     usage: Usage {
                                         input,
                                         output,

@@ -72,7 +72,14 @@ fn main() -> Result<()> {
     }
     let client = client::Client::start(base, args.connect, args.command.is_none())?;
     match args.command {
-        Some(cmd) => runtime.block_on(cli::run(client, cmd)),
+        Some(cmd) => runtime.block_on(async move {
+            let local = client.local.clone();
+            let result = cli::run(client, cmd).await;
+            if let Some(server) = local {
+                server.flush_analytics().await;
+            }
+            result
+        }),
         None => ui::launch(client, args.path),
     }
 }

@@ -321,10 +321,11 @@ impl Workspace {
                     .child("Open"),
             ),
         ];
-        let legal = vec![
+        let legal =
+            vec![
             self.settings_row(
                 "Privacy policy",
-                "Read the original app’s privacy policy. G3 Code does not send usage data to that service.",
+                "G3 sends usage counts to PostHog EU. Set DO_NOT_TRACK=1 before launch to opt out.",
                 self.settings_button("policy", cx, |_, _, cx| cx.open_url(PRIVACY))
                     .tab_index(0)
                     .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))

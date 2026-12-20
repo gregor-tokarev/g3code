@@ -1,0 +1,4 @@
+# Public PostHog ingestion settings for G3 distributions. Override at build time for forks.
+[env]
+G3_POSTHOG_HOST = "https://eu.i.posthog.com"
+G3_POSTHOG_PROJECT_TOKEN = "phc_ANgUL5chzfFUQd6C8J2b6Mek5fsrGan36m8rRugzautt"

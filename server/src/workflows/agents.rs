@@ -242,7 +242,7 @@ impl Engine {
             });
             Ok(())
         })?;
-        self.launch_turn(thread, prompt)?;
+        self.launch_automatic(thread, prompt)?;
         Ok(None)
     }
 

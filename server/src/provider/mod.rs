@@ -33,7 +33,7 @@ const PROVIDERS: &[(&str, &str, &str, &[&str])] = &[
     ("Pi", "pi", "pi", &["--mode", "rpc"]),
 ];
 
-fn bundled_providers() -> &'static [Provider] {
+pub(crate) fn bundled_providers() -> &'static [Provider] {
     static BUNDLED: OnceLock<Vec<Provider>> = OnceLock::new();
     BUNDLED.get_or_init(|| {
         // The bundled catalog is derived from T3's provider/model-manifest.json.
@@ -331,6 +331,9 @@ fn apply_codex_models(provider: &mut Provider, catalog: Vec<CodexModel>) -> bool
 }
 
 pub enum Update {
+    Tool(crate::analytics::ToolCall),
+    GoalTurnFinished,
+    GoalContinuation,
     Orchestration {
         name: String,
         arguments: Value,
@@ -353,6 +356,7 @@ pub enum Update {
     AgentTasks(Vec<AgentTask>),
     Goal(Option<Box<ThreadGoal>>),
     Usage {
+        reasoning: Option<u64>,
         usage: Usage,
         cost_usd: Option<f64>,
         context_window: Option<ContextWindow>,
@@ -370,6 +374,7 @@ pub struct PendingSteer {
 }
 
 pub struct Run {
+    pub analytics: Option<crate::analytics::Turn>,
     pub baseline: Arc<OnceLock<Arc<crate::checkpoints::Snapshot>>>,
     pub limit_reset: Option<i64>,
     pub blocked: bool,
@@ -383,6 +388,7 @@ pub struct Run {
 }
 
 pub fn start(
+    analytics: Option<crate::analytics::Turn>,
     provider: (Provider, Runtime),
     thread: Thread,
     prompt: Prompt,
@@ -455,6 +461,7 @@ pub fn start(
         let _ = events.send((id, Update::Done(status, sample))).await;
     });
     Run {
+        analytics,
         baseline,
         id,
         blocked: false,

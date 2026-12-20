@@ -32,6 +32,7 @@ impl PendingDesktopClient {
 pub struct Client {
     // Short, explicitly requested text operations stay in this process.
     pub local: Option<Server>,
+    info: Option<g3_server::ClientInfo>,
     tx: Sender<Command>,
     pub rx: Receiver<Reply>,
     serial: u64,
@@ -101,6 +102,7 @@ impl Client {
             }
         });
         Ok(Some(Self {
+            info: Some(g3_server::ClientInfo::new(false, false, None)),
             local: None,
             tx,
             rx,
@@ -116,6 +118,7 @@ impl Client {
     /// The connection picker is usable even with the local engine disabled.
     pub fn chooser(base: PathBuf) -> Self {
         Self {
+            info: None,
             local: None,
             tx: async_channel::bounded(1).0,
             rx: async_channel::bounded(1).1,
@@ -132,7 +135,7 @@ impl Client {
         if let Some(url) = connect {
             let token =
                 std::env::var("G3_TOKEN").context("Set G3_TOKEN to the server's access token")?;
-            return Self::initialize(base_dir, Some((Endpoint::Direct(url), token)), false);
+            return Self::initialize(base_dir, Some((Endpoint::Direct(url), token)), scheduling);
         }
         Self::initialize(base_dir, None, scheduling)
     }
@@ -154,7 +157,7 @@ impl Client {
         endpoint: Endpoint,
         token: String,
     ) -> Result<(Self, String)> {
-        let mut client = Self::initialize(base_dir, Some((endpoint, token)), false)?;
+        let mut client = Self::initialize(base_dir, Some((endpoint, token)), true)?;
         let Event::Snapshot(state) =
             tokio::time::timeout(Duration::from_secs(90), client.call(Request::Snapshot))
                 .await
@@ -195,7 +198,7 @@ impl Client {
                 }
             });
         } else {
-            let server = Server::open(base_dir.clone())?;
+            let server = Server::open_with_mode(base_dir.clone(), scheduling)?;
             if scheduling {
                 server.enable_scheduling();
                 sharing = g3_server::transport::pairing::DesktopAccess::start(server.clone()).ok();
@@ -224,6 +227,11 @@ impl Client {
             });
         }
         Ok(Self {
+            info: Some(g3_server::ClientInfo::new(
+                scheduling,
+                matches!(endpoint, Some(Endpoint::Ssh { .. })),
+                recovery_dir.parent(),
+            )),
             tx,
             rx,
             serial: 0,
@@ -240,6 +248,7 @@ impl Client {
         self.tx
             .try_send(Command {
                 serial: self.serial,
+                client: self.info.take(),
                 request,
             })
             .map_err(|e| anyhow::anyhow!("Cannot contact the server. {e}"))?;

@@ -138,6 +138,7 @@ impl Turn {
         ) {
             return Err("Unknown orchestration tool".into());
         }
+        let tool = crate::analytics::ToolCall::start(name, &params["arguments"]);
         let (reply, result) = oneshot::channel();
         let update = Update::Orchestration {
             name: name.into(),
@@ -151,7 +152,11 @@ impl Turn {
             .send((self.id, update))
             .await
             .map_err(|_| "Server closed")?;
-        result.await.map_err(|_| "Parent turn ended")?
+        let result = result.await.map_err(|_| "Parent turn ended")?;
+        if let Some(tool) = tool.and_then(|t| t.completed(result.as_ref().ok())) {
+            let _ = self.events.try_send((self.id, Update::Tool(tool)));
+        }
+        result
     }
 
     async fn handle(&self, req: Request) -> Result<Response, StatusCode> {

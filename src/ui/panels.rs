@@ -629,6 +629,18 @@ impl Workspace {
         self.remember_panels();
     }
 
+    fn record_panel_open(&self, panel: Panel) {
+        if let Some(server) = &self.client.local {
+            match panel {
+                Panel::Browser => server.desktop_feature(g3_server::DesktopFeature::Preview),
+                Panel::Device if !self.device_needs_setup() => {
+                    server.desktop_feature(g3_server::DesktopFeature::Device);
+                }
+                _ => (),
+            }
+        }
+    }
+
     pub(super) fn open_panel(&mut self, panel: Panel) {
         self.panel_state.popup = None;
         if panel == Panel::Details {
@@ -662,6 +674,7 @@ impl Workspace {
         } else {
             panel
         };
+        self.record_panel_open(panel);
         self.panel_state.restore_surface_focus = reopening;
         self.panel_state.request_focus =
             reopening || matches!(panel, Panel::Launcher | Panel::Linked | Panel::Agents);

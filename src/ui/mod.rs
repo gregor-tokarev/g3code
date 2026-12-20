@@ -122,6 +122,18 @@ pub fn launch_pending(
                 return;
             }
         };
+        if let Some(server) = &client.local {
+            let mut flush = Some(server.flush_analytics());
+            cx.on_app_quit(move |_| {
+                let flush = flush.take();
+                async move {
+                    if let Some(flush) = flush {
+                        let _ = tokio::spawn(flush).await;
+                    }
+                }
+            })
+            .detach();
+        }
         open_workspace(client, path, links, cx).detach_and_log_err(cx);
     });
     if let Some(err) = startup_error.lock().unwrap().take() {

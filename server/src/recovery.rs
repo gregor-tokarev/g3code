@@ -77,7 +77,7 @@ impl Engine {
                 selection: t.selection.clone(),
                 files: vec![],
             };
-            if let Err(err) = self.launch_turn(t.clone(), prompt) {
+            if let Err(err) = self.launch_automatic(t.clone(), prompt) {
                 self.save(
                     t,
                     Some(Message::new(

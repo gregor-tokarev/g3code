@@ -451,6 +451,9 @@ pub(super) async fn run(
                         .context("Missing Codex turn ID")?
                         .to_owned(),
                 );
+                if continuation.is_some() {
+                    session.emit(Update::GoalContinuation).await?;
+                }
                 compact_start = None;
                 continuation = None;
                 error = None;
@@ -615,6 +618,7 @@ pub(super) async fn run(
                 let u = &p["tokenUsage"]["last"];
                 session
                     .emit(Update::Usage {
+                        reasoning: u["reasoningOutputTokens"].as_u64(),
                         usage: Usage {
                             input: n(&u["inputTokens"]),
                             output: n(&u["outputTokens"]),
@@ -690,6 +694,7 @@ pub(super) async fn run(
                     );
                 }
                 if activating || session.goal_status() == Some(GoalStatus::Active) {
+                    session.emit(Update::GoalTurnFinished).await?;
                     active_turn = None;
                     continuation =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));

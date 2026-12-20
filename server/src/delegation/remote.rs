@@ -403,6 +403,7 @@ impl Engine {
         let error = (state.status != DelegationStatus::Completed)
             .then(|| task.result.clone())
             .flatten();
+        self.analytics.delegated(&self.state, &child);
         self.save(child, message)?;
         self.emit(Event::TurnEnded(turn, error));
         if stopping {

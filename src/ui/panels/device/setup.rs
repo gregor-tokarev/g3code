@@ -97,6 +97,7 @@ impl Workspace {
             Control::Check => self.load_devices(None, w, cx),
             Control::Continue if enabled && step == 2 => {
                 self.apply_setting("device-setup", "true", w, cx);
+                self.record_panel_open(Panel::Device);
                 if self.menu == Some(Menu::DeviceSetup) {
                     self.act(Act::Dismiss, w, cx);
                     if self.terminal_in_panel() {

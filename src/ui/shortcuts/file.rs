@@ -295,6 +295,9 @@ impl Workspace {
             self.toast = Some(format!("Unable to save keybindings.json. {e}"));
             return false;
         }
+        if let Some(server) = &self.client.local {
+            server.desktop_feature(g3_server::DesktopFeature::Keybinding);
+        }
         true
     }
 
