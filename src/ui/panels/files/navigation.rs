@@ -206,12 +206,23 @@ impl Workspace {
         }
     }
 
+    fn files_open_target(&self) -> Option<PathBuf> {
+        let thread = self.current()?;
+        if self.panel == Some(Panel::Files) {
+            Some(thread.cwd.join(&self.panel_state.files.location))
+        } else if let Some(path) = file_path(self) {
+            Some(thread.cwd.join(path))
+        } else {
+            Some(thread.cwd.clone())
+        }
+    }
+
     pub(super) fn open_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self.preferred_editor();
         if editor.id == "file-manager" {
             self.open_in_files_manager(window, cx);
-        } else {
-            self.open_in_editor(editor.id, window, cx);
+        } else if let Some(target) = self.files_open_target() {
+            self.open_path_in_editor(editor.id, target, window, cx);
         }
     }
 
@@ -883,8 +894,8 @@ impl Workspace {
                         self.save_settings();
                     }
                     self.open_in_files_manager(window, cx);
-                } else {
-                    self.open_in_editor(editor_id, window, cx);
+                } else if let Some(target) = self.files_open_target() {
+                    self.open_path_in_editor(editor_id, target, window, cx);
                 }
             }
             _ => {

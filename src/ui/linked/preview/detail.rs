@@ -205,17 +205,28 @@ impl Workspace {
             }
         }
         if data["state"] == "OPEN" && self.can_change_pull(p) {
+            let project = if inbox {
+                self.inbox.as_ref().and_then(|i| {
+                    i.rows
+                        .iter()
+                        .find(|(_, v)| v["url"] == p.url)
+                        .map(|(id, _)| *id)
+                })
+            } else {
+                self.current().and_then(|t| t.project)
+            };
             let action = if data["isDraft"] == true {
                 PullAction::Ready
             } else {
-                PullAction::Merge
+                self.default_merge_action(project)
             };
-            let label = if matches!(action, PullAction::Ready) {
-                "Ready for review"
-            } else {
-                "Merge"
+            let label = match &action {
+                PullAction::Ready => "Ready for review",
+                PullAction::Squash => "Squash and merge",
+                PullAction::Rebase => "Rebase and merge",
+                _ => "Merge",
             };
-            let blocked = label == "Merge" && data["mergeable"] == "CONFLICTING";
+            let blocked = !matches!(action, PullAction::Ready) && data["mergeable"] == "CONFLICTING";
             top = top.child(
                 self.pr_button_base(
                     "pr-merge",

@@ -4,8 +4,8 @@ use std::sync::{Arc, LazyLock};
 
 const OFFER: &str = "source.offer-github";
 const DETAILS: &str = "hosting.github";
-const REMOVE_CREDITS: &str = "source.remove-credits";
 const MERGE_METHOD: &str = "source.merge-method";
+const LAST_MERGE_METHOD: &str = "source.last-merge-method";
 const MERGE_METHODS: [&str; 4] = [
     "Last selected",
     "Merge commit",
@@ -641,62 +641,53 @@ impl Workspace {
         wrap
     }
 
-    fn remove_credits_setting(&self, cx: &Context<Self>) -> Div {
-        let project = self.preferences.scope;
-        let can_update = !self.disconnected
-            && self.state.client_scopes.as_ref().is_none_or(|scopes| {
-                scopes.contains(&g3_server::transport::pairing::Scope::Settings)
-            });
-        let key = self.thread_setting_key(REMOVE_CREDITS);
-        let enabled = self.thread_preference(REMOVE_CREDITS, "false") == "true";
-        let changed = if project.is_some() {
-            self.state.options.preferences.contains_key(&key)
+    pub(in crate::ui) fn default_merge_action(&self, project: Option<Id>) -> PullAction {
+        let configured = self
+            .state
+            .options
+            .project_setting(project, MERGE_METHOD)
+            .unwrap_or(MERGE_METHODS[0]);
+        let effective = if configured == MERGE_METHODS[0] {
+            self.preference(LAST_MERGE_METHOD, MERGE_METHODS[1])
         } else {
-            enabled
+            configured
         };
-        let reset_key = key.clone();
-        let reset = (can_update && changed).then(|| {
-            self.settings_click("reset-remove-credits", cx, move |this, _, _| {
-                this.state.options.preferences.remove(&reset_key);
-                this.save_settings();
-            })
-            .size(px(18.))
-            .aria_label("Reset remove agent credits when merging to default")
-            .child(icon("undo-2").size(px(12.)).text_color(self.dim()))
-            .tooltip(move |w, cx| {
-                Tooltip::new(if project.is_some() {
-                    "Use the default setting"
-                } else {
-                    "Keep agent credits"
-                })
-                .build(w, cx)
-            })
-        });
-        let save_key = key;
-        let control = self
-            .settings_control("remove-credits", cx, move |this, _, _| {
-                if !can_update {
-                    return;
-                }
-                if project.is_none() && enabled {
-                    this.state.options.preferences.remove(&save_key);
-                } else {
-                    this.state.options.preferences.insert(
-                        save_key.clone(),
-                        if enabled { "false" } else { "true" }.into(),
-                    );
-                }
-                this.save_settings();
-            })
-            .h(px(18.))
-            .aria_label("Remove agent credits when merging")
-            .when(!can_update, |r| r.cursor_not_allowed().opacity(0.5))
-            .child(self.toggle_track(enabled));
-        self.settings_row_with_reset(
+        match effective {
+            "Squash and merge" => PullAction::Squash,
+            "Rebase and merge" => PullAction::Rebase,
+            _ => PullAction::Merge,
+        }
+    }
+
+    pub(in crate::ui) fn remember_merge_action(&mut self, action: &PullAction) {
+        let label = match action {
+            PullAction::Merge => MERGE_METHODS[1],
+            PullAction::Squash => MERGE_METHODS[2],
+            PullAction::Rebase => MERGE_METHODS[3],
+            _ => return,
+        };
+        if self.preference(LAST_MERGE_METHOD, "") != label {
+            self.state
+                .options
+                .preferences
+                .insert(LAST_MERGE_METHOD.into(), label.into());
+            self.save_settings();
+        }
+    }
+
+    fn remove_credits_setting(&self) -> Div {
+        self.settings_row(
             "Remove agent credits when merging",
             "Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits.",
-            control,
-            reset,
+            self.toggle_track(false)
+                .opacity(0.5)
+                .id("remove-credits")
+                .cursor_not_allowed()
+                .aria_label("Remove agent credits when merging (unavailable)")
+                .tooltip(|w, cx| {
+                    Tooltip::new("Removing agent credits during merge is unavailable in this build.")
+                        .build(w, cx)
+                }),
         )
     }
 
@@ -770,7 +761,7 @@ impl Workspace {
                 "Repositories",
                 vec![
                     self.auto_pull_setting(cx),
-                    self.remove_credits_setting(cx),
+                    self.remove_credits_setting(),
                     self.merge_method_setting(cx),
                 ],
             ),

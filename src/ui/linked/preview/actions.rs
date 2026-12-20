@@ -276,11 +276,10 @@ impl Workspace {
         };
         let Some(id) = self.selected else { return };
         let Some(data) = p.data.as_ref() else { return };
-        let request = WorkspaceAction::ChangePull {
-            url: p.url.clone(),
-            head: field(data, "headRefOid"),
-            action,
-        };
+        let url = p.url.clone();
+        let head = field(data, "headRefOid");
+        self.remember_merge_action(&action);
+        let request = WorkspaceAction::ChangePull { url, head, action };
         self.pr_request(inbox, Request::Workspace(id, request), cx);
     }
 

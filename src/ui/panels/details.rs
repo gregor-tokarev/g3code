@@ -599,6 +599,7 @@ fn spawn_detached(
 
 fn spawn_terminal_editor(
     editor_bin: &std::path::Path,
+    target: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<bool, std::io::Error> {
     #[cfg(target_os = "linux")]
@@ -635,14 +636,14 @@ fn spawn_terminal_editor(
                     "--directory".into(),
                     cwd.as_os_str().to_owned(),
                     editor_bin.as_os_str().to_owned(),
-                    cwd.as_os_str().to_owned(),
+                    target.as_os_str().to_owned(),
                 ],
                 "alacritty" => vec![
                     "--working-directory".into(),
                     cwd.as_os_str().to_owned(),
                     "-e".into(),
                     editor_bin.as_os_str().to_owned(),
-                    cwd.as_os_str().to_owned(),
+                    target.as_os_str().to_owned(),
                 ],
                 "wezterm" => vec![
                     "start".into(),
@@ -650,19 +651,19 @@ fn spawn_terminal_editor(
                     cwd.as_os_str().to_owned(),
                     "--".into(),
                     editor_bin.as_os_str().to_owned(),
-                    cwd.as_os_str().to_owned(),
+                    target.as_os_str().to_owned(),
                 ],
                 "dash-dash" => vec![
                     "--working-directory".into(),
                     cwd.as_os_str().to_owned(),
                     "--".into(),
                     editor_bin.as_os_str().to_owned(),
-                    cwd.as_os_str().to_owned(),
+                    target.as_os_str().to_owned(),
                 ],
                 _ => vec![
                     "-e".into(),
                     editor_bin.as_os_str().to_owned(),
-                    cwd.as_os_str().to_owned(),
+                    target.as_os_str().to_owned(),
                 ],
             };
             spawn_detached(&term_bin, &args, cwd)?;
@@ -672,9 +673,13 @@ fn spawn_terminal_editor(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (editor_bin, cwd);
+        let _ = (editor_bin, target, cwd);
         Ok(false)
     }
+}
+
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 struct DetailQuotaWindow {
@@ -925,6 +930,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(cwd) = self.current().map(|t| t.cwd.clone()) else {
+            self.panel_state.details.menu = None;
+            self.panel_state.details.menu_row = None;
+            cx.notify();
+            return;
+        };
+        self.open_path_in_editor(editor_id, cwd, window, cx);
+    }
+
+    pub(in crate::ui) fn open_path_in_editor(
+        &mut self,
+        editor_id: &str,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.panel_state.details.menu = None;
         self.panel_state.details.menu_row = None;
         let editors = detect_installed_editors(false);
@@ -949,15 +970,20 @@ impl Workspace {
         };
         if let Some(binary) = editor.command {
             if editor.terminal {
-                match spawn_terminal_editor(&binary, &cwd) {
+                match spawn_terminal_editor(&binary, &target, &cwd) {
                     Ok(true) => {}
                     Ok(false) => {
                         let cmd_name = binary
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| editor.id.to_owned());
+                        let arg = if target == cwd {
+                            ".".to_owned()
+                        } else {
+                            posix_shell_quote(&target.to_string_lossy())
+                        };
                         self.open_terminal(true, false, window, cx);
-                        self.write_terminal(format!(" {cmd_name} .\r").into_bytes());
+                        self.write_terminal(format!(" {cmd_name} {arg}\r").into_bytes());
                     }
                     Err(e) => {
                         self.toast = Some(format!("Failed to open in {}: {e}", editor.label));
@@ -966,12 +992,12 @@ impl Workspace {
             } else {
                 let mut args: Vec<std::ffi::OsString> =
                     editor.base_args.iter().map(Into::into).collect();
-                args.push(cwd.as_os_str().to_owned());
+                args.push(target.as_os_str().to_owned());
                 if let Err(e) = spawn_detached(&binary, &args, &cwd) {
                     self.toast = Some(format!("Failed to open in {}: {e}", editor.label));
                 }
             }
-        } else if let Err(e) = open::that_detached(&cwd) {
+        } else if let Err(e) = open::that_detached(&target) {
             self.toast = Some(e.to_string());
         }
         cx.notify();

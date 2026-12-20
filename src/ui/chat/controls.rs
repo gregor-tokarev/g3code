@@ -736,16 +736,26 @@ impl Workspace {
             _ => !toolbar_focused && !editor_focused,
         };
         let editing_quote = self.citations.edited_token_span(owner);
+        let collapse_on_scroll = self.pref_on("composer-collapse", true);
+        if !inactive || !collapse_on_scroll {
+            if self.composer_scroll_collapsed.get() == Some(owner) {
+                self.composer_scroll_collapsed.set(None);
+            }
+        }
+        let scroll_collapsed =
+            !phone && collapse_on_scroll && self.composer_scroll_collapsed.get() == Some(owner);
         // Blurring the editor while wide leaves it expanded on a subsequent
-        // resize. Only a focus change in the compact layout folds it again.
+        // resize. Only a focus change in the compact layout or scrolling the
+        // conversation with "Collapse composer on scroll" folds it again.
         let previous = self.compact_composer.get();
         let compact = if !inactive {
             Some(CompactComposer::Focused(owner))
-        } else if previous == Some(CompactComposer::Expanded(owner))
-            || (!phone && previous == Some(CompactComposer::Focused(owner)))
+        } else if !scroll_collapsed
+            && (previous == Some(CompactComposer::Expanded(owner))
+                || (!phone && previous == Some(CompactComposer::Focused(owner))))
         {
             Some(CompactComposer::Expanded(owner))
-        } else if phone
+        } else if (phone || scroll_collapsed)
             && !editing
             && !fresh
             && editing_quote.is_none()
@@ -765,6 +775,9 @@ impl Workspace {
         {
             Some(CompactComposer::Preview(owner))
         } else {
+            if scroll_collapsed {
+                self.composer_scroll_collapsed.set(None);
+            }
             None
         };
         self.compact_composer.set(compact);

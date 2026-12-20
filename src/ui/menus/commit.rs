@@ -130,7 +130,7 @@ fn editor_binaries(id: &str) -> &'static [&'static str] {
 }
 
 impl Workspace {
-    fn open_commit_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn open_commit_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.client.remote {
             self.temporary_notice(
                 "Opening files in an external editor is unavailable for remote workspaces.".into(),
@@ -876,7 +876,6 @@ impl Workspace {
                 );
             }
             let file_stop = Stop::File(file.path.clone());
-            let file_path = file.path.clone();
             let mut open = row()
                 .id(SharedString::from(format!("commit-open-{i}")))
                 .cursor_pointer()
@@ -894,9 +893,9 @@ impl Workspace {
                 .when(active == Some(&file_stop), |s| {
                     s.shadow(self.inset_focus_ring(0.))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
-                    this.open_commit_file(file_path.clone(), cx);
+                    this.change_control(file_stop.clone(), w, cx);
                 }))
                 .child(
                     div()

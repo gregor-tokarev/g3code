@@ -21,6 +21,158 @@ static ARG: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+fn is_safe_path_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.len() > 256
+        || !(segment.starts_with('/')
+            || segment.starts_with("~/")
+            || segment.starts_with("./")
+            || segment.starts_with("../"))
+    {
+        return false;
+    }
+    if segment.contains("://")
+        || segment.contains('@')
+        || segment.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = segment.to_ascii_lowercase();
+    !lower.ends_with(".pem")
+        && !lower.ends_with(".key")
+        && !lower.ends_with(".p12")
+        && !lower.ends_with(".pfx")
+        && !lower.ends_with(".env")
+        && !lower.contains("id_rsa")
+        && !lower.contains("id_ed25519")
+        && !lower.contains("netrc")
+        && !lower.contains("secret")
+        && !lower.contains("credential")
+        && !lower.contains("password")
+        && !lower.contains("token")
+}
+
+// Allowlist-only literal import: keep unknown values masked as secrets so
+// unrecognized credentials (e.g. PGPASSWORD) are never exposed as plain text.
+fn is_safe_literal(key: &str, value: &str, http: bool) -> bool {
+    if SIMPLE.is_match(value) {
+        return true;
+    }
+    if value.is_empty() || value.len() > 256 || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let lower_key = key.to_ascii_lowercase();
+    if http {
+        return matches!(
+            lower_key.as_str(),
+            "accept" | "accept-language" | "content-type" | "user-agent"
+        ) && !ARG.is_match(value);
+    }
+    const SECRET_NAME_PARTS: &[&str] = &[
+        "pass", "pwd", "secret", "token", "key", "auth", "cred", "cookie", "session", "sign",
+        "priv", "cert", "jwt", "bearer", "oauth", "dsn", "conn", "salt", "hash", "webhook",
+        "license",
+    ];
+    if SECRET_NAME_PARTS.iter().any(|part| lower_key.contains(part)) {
+        return false;
+    }
+    if value.contains("://") || value.contains('@') {
+        return false;
+    }
+    let lower_val = value.to_ascii_lowercase();
+    if matches!(
+        lower_val.as_str(),
+        "true"
+            | "false"
+            | "1"
+            | "0"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "debug"
+            | "info"
+            | "warn"
+            | "warning"
+            | "error"
+            | "trace"
+            | "fatal"
+            | "silent"
+            | "verbose"
+            | "dev"
+            | "development"
+            | "prod"
+            | "production"
+            | "staging"
+            | "test"
+            | "local"
+            | "auto"
+            | "always"
+            | "never"
+            | "json"
+            | "text"
+            | "plain"
+            | "pretty"
+            | "stdio"
+            | "utf-8"
+            | "utf8"
+    ) {
+        return true;
+    }
+    // Plain short numeric settings (ports, timeouts, retry counts).
+    if value.len() <= 8 {
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        if !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && digits.matches('.').count() <= 1
+            && digits.chars().any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // Safe local paths and PATH-like colon-separated lists of local paths.
+    if is_safe_path_segment(value)
+        || (value.contains(':')
+            && matches!(
+                key,
+                "PATH" | "NODE_PATH" | "PYTHONPATH" | "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH"
+            )
+            && value
+                .split(':')
+                .all(|seg| seg.is_empty() || is_safe_path_segment(seg)))
+    {
+        return true;
+    }
+    matches!(
+        key,
+        "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TZ"
+            | "TERM"
+            | "COLORTERM"
+            | "NO_COLOR"
+            | "FORCE_COLOR"
+            | "NODE_ENV"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "LOG_LEVEL"
+            | "DEBUG"
+            | "PORT"
+            | "HOST"
+            | "TMPDIR"
+            | "HOME"
+            | "SHELL"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+            | "NODE_OPTIONS"
+    ) && !ARG.is_match(value)
+}
+
 fn file(path: PathBuf, codex: bool) -> Option<Value> {
     let info = path.symlink_metadata().ok()?;
     if !info.is_file() || info.len() > 4 * 1024 * 1024 {
@@ -97,7 +249,7 @@ fn parse(name: &str, agent: &'static str, def: &Value) -> Option<Found> {
     };
     for (key, val) in def[field].as_object().into_iter().flatten() {
         if let Some(value) = val.as_str() {
-            let safe = SIMPLE.is_match(value);
+            let safe = is_safe_literal(key, value, http);
             add(key, if safe { value.into() } else { String::new() }, !safe);
         }
     }

@@ -503,7 +503,7 @@ impl Workspace {
         let Some(edit) = self.queue.edits.get(&id) else {
             return;
         };
-        let prompt = self.edited_prompt(edit, cx);
+        let mut prompt = self.edited_prompt(edit, cx);
         if intent == QueueIntent::Stash
             && prompt
                 .files
@@ -517,6 +517,26 @@ impl Workspace {
         if edit.input.read(cx).value().trim().is_empty() && prompt.files.is_empty() {
             return;
         }
+        let original_files = edit.original.files.clone();
+        let mut prepared = Vec::with_capacity(prompt.files.len());
+        for path in prompt.files {
+            if original_files.contains(&path) {
+                prepared.push(path);
+            } else {
+                match self.prepare_image_attachment(path) {
+                    Ok(path) => prepared.push(path),
+                    Err(error) => {
+                        self.toast = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        prompt.files = prepared;
+        let Some(edit) = self.queue.edits.get(&id) else {
+            return;
+        };
         let Some(thread) = self
             .current()
             .filter(|t| t.id == id && t.queue.contains(&edit.original))

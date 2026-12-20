@@ -163,6 +163,13 @@ struct LocalSelections {
     folders: HashSet<PathBuf>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum FileOpenMode {
+    Open { temporary: bool },
+    Reload { temporary: bool },
+    SilentRefresh,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     directory: PathBuf,
@@ -178,7 +185,7 @@ pub(super) struct Navigation {
     pub(super) from_tab: bool,
     reads: HashSet<u64>,
     pub(super) refreshing: HashMap<u64, (Id, PathBuf)>,
-    pub(super) silent_refresh: bool,
+    pub(super) reloading: HashMap<u64, (Id, PathBuf, bool)>,
     pub(super) overwrite_reads: HashMap<u64, (Id, PathBuf, String)>,
 }
 
@@ -384,7 +391,7 @@ impl Workspace {
         &mut self,
         serial: Option<u64>,
         event: &mut api::Event,
-    ) -> Option<bool> {
+    ) -> Option<FileOpenMode> {
         if let Some(serial) = serial
             && let Some((owner, path, local_text)) =
                 self.panel_state.navigation.overwrite_reads.remove(&serial)
@@ -410,21 +417,40 @@ impl Workspace {
             return None;
         }
         if let Some(serial) = serial
+            && let Some((owner, path, temporary)) =
+                self.panel_state.navigation.reloading.remove(&serial)
+        {
+            if self.selected != Some(owner) {
+                return None;
+            }
+            match event {
+                api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, _))
+                    if *ev_id == owner && *ev_path == path =>
+                {
+                    return Some(FileOpenMode::Reload { temporary });
+                }
+                api::Event::Error(reason) => {
+                    self.toast = Some(reason.clone());
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        if let Some(serial) = serial
             && let Some((owner, path)) = self.panel_state.navigation.refreshing.remove(&serial)
         {
-            if let api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, _)) = event
+            if self.selected == Some(owner)
+                && let api::Event::Workspace(ev_id, WorkspaceResult::File(ev_path, _, _)) = event
                 && *ev_id == owner
                 && *ev_path == path
             {
-                let temporary = self.panel_state.files.preview_tab.as_ref() == Some(&path);
-                self.panel_state.navigation.silent_refresh = true;
-                return Some(temporary);
+                return Some(FileOpenMode::SilentRefresh);
             }
             return None;
         }
         let nav = &mut self.panel_state.navigation;
         let Some(serial) = serial.filter(|s| nav.reads.remove(s)) else {
-            return Some(false);
+            return Some(FileOpenMode::Open { temporary: false });
         };
         let (latest, temporary, origin) = nav.opening?;
         if serial != latest {
@@ -456,7 +482,7 @@ impl Workspace {
                 nav.returning = None;
             }
         }
-        Some(temporary)
+        Some(FileOpenMode::Open { temporary })
     }
 
     pub(in crate::ui) fn files_restored(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {

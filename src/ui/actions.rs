@@ -1390,6 +1390,7 @@ impl Workspace {
         self.request(Request::Settings(self.server_settings()));
     }
     pub(super) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_scroll_collapsed.set(None);
         if self.selected.is_some()
             && self.settings.is_none()
             && self.inbox.is_none()
@@ -1650,6 +1651,14 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let files = match self.prepare_image_attachments(files) {
+            Ok(files) => files,
+            Err(error) => {
+                self.toast = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let text = self.reply_prompt(id, &text);
         let command =
             ProviderCommand::for_driver(self.driver_for(&self.selection.provider), &text, &files);
@@ -2778,6 +2787,46 @@ impl Workspace {
                     self.focus_composer(window, cx);
                 }
             }
+        } else if !primary
+            && !mods.alt
+            && !mods.control
+            && !mods.platform
+            && !mods.function
+            && self.settings.is_none()
+            && self.menu.is_none()
+            && self.inbox.is_none()
+            && self.workflows.is_none()
+            && !self.welcome
+            && self.renaming.is_none()
+            && self.focus.is_focused(window)
+            && !self.terminal_focused(window)
+            && self
+                .selected
+                .is_some_and(|id| self.composer_scroll_collapsed.get() == Some(id))
+            && let Some(ch) = k.key_char.as_deref()
+            && !ch.is_empty()
+            && !matches!(
+                key,
+                "enter"
+                    | "escape"
+                    | "tab"
+                    | "backspace"
+                    | "delete"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+            )
+        {
+            self.composer_scroll_collapsed.set(None);
+            let input = self.queue_input().clone();
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.replace_text_in_range(None, ch, window, cx);
+            });
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
         }
     }
     pub(super) fn activate(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {

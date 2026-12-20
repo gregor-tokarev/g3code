@@ -149,8 +149,6 @@ pub fn start(
                 "--disable-component-update",
                 "--disable-default-apps",
                 "--disable-dev-shm-usage",
-                "--password-store=basic",
-                "--use-mock-keychain",
             ])
             .env_remove("G3_TOKEN")
             .env_remove("G3_READ_TOKEN")
@@ -158,6 +156,9 @@ pub fn start(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if incognito || surface != Surface::Browser {
+            cmd.args(["--password-store=basic", "--use-mock-keychain"]);
+        }
         if surface == Surface::Diagram {
             // The raster may be scaled and composited over a different
             // background. Keep subpixel text for ordinary HTML documents.

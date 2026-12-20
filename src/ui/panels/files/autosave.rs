@@ -217,6 +217,9 @@ impl Workspace {
     }
 
     pub(in crate::ui::panels) fn reload_document(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.disconnected || self.closing.is_some() {
+            return;
+        }
         let Some(doc) = self.docs.get(&id) else {
             return;
         };
@@ -225,9 +228,30 @@ impl Workspace {
         }
         let path = doc.path.clone();
         let temporary = self.panel_state.files.preview_tab.as_ref() == Some(&path);
-        self.docs.remove(&id);
+        let request = if self.client.local.is_some()
+            && let Some(root) = self.panel_state.files.local_documents.get(&path)
+        {
+            Request::DesktopRead(id, root.clone(), path.clone())
+        } else {
+            Self::file_request(
+                &self.state.projects,
+                id,
+                WorkspaceAction::Read(path.clone()),
+                &self.selection.provider,
+            )
+        };
         self.toast = None;
-        self.request_file(id, path, temporary);
+        match self.client.send(request) {
+            Ok(serial) => {
+                self.panel_state
+                    .navigation
+                    .reloading
+                    .insert(serial, (id, path, temporary));
+            }
+            Err(error) => {
+                self.toast = Some(format!("Cannot contact the server. {error}"));
+            }
+        }
         cx.notify();
     }
 

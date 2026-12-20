@@ -97,7 +97,6 @@ pub(super) fn changes(
             .to_ascii_lowercase();
         let slug = slug[..slug.len().min(54)].trim_end_matches('-');
         let slug = if slug.is_empty() { "change" } else { slug };
-        let base = format!("feat/{slug}");
         let mut existing = git(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
             .unwrap_or_default()
             .lines()
@@ -108,6 +107,12 @@ pub(super) fn changes(
         if !current.branch.is_empty() {
             existing.insert(current.branch.to_ascii_lowercase());
         }
+        // If a branch named `feat` already exists, Git cannot create refs under `feat/*`.
+        let base = if existing.contains("feat") {
+            format!("feat-{slug}")
+        } else {
+            format!("feat/{slug}")
+        };
         let collides = |candidate: &str| {
             let lower = candidate.to_ascii_lowercase();
             existing.contains(&lower)
@@ -122,15 +127,15 @@ pub(super) fn changes(
         };
         let mut name = base.clone();
         if collides(&name) {
-            let mut suffix = 2usize;
-            loop {
+            let mut found = None;
+            for suffix in 2..=10_000usize {
                 let candidate = format!("{base}-{suffix}");
                 if !collides(&candidate) {
-                    name = candidate;
+                    found = Some(candidate);
                     break;
                 }
-                suffix += 1;
             }
+            name = found.context("Could not pick a unique branch name for this commit.")?;
         }
         git(&["switch", "-c", &name])?;
         new_branch = Some(name);

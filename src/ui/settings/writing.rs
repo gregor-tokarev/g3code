@@ -140,8 +140,13 @@ impl Workspace {
                 "Model for commit messages, pull request text, and branch or bookmark names. When disabled, use the text generation model configured for this environment.",
             ),
         };
-        let dedicated = self.state.options.preferences.contains_key(key);
-        let selection = self.writing_model_for(self.preferences.scope, key);
+        let scope = self.preferences.scope;
+        let dedicated = self
+            .state
+            .options
+            .project_setting(scope, key)
+            .is_some_and(|v| !v.is_empty());
+        let selection = self.writing_model_for(scope, key);
         let target = ModelTarget::Writer(key);
         let mut choices = row()
             .gap(px(8.))
@@ -165,7 +170,24 @@ impl Workspace {
                     ));
                     return;
                 }
-                this.save_thread_model(target, (!dedicated).then(|| selection.clone()));
+                if dedicated
+                    && this.preferences.scope.is_some()
+                    && this
+                        .state
+                        .options
+                        .preferences
+                        .get(key)
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    let scoped_key = this.thread_setting_key(key);
+                    this.state
+                        .options
+                        .preferences
+                        .insert(scoped_key, String::new());
+                    this.save_settings();
+                } else {
+                    this.save_thread_model(target, (!dedicated).then(|| selection.clone()));
+                }
             })
             .aria_label(format!("Use a separate {}", label.to_lowercase()))
             .h(px(18.))

@@ -8,6 +8,7 @@ mod files;
 pub(super) use files::{Autosave, FileReview, drag_file_icon, file_icon, specific_file_icon};
 mod frame;
 mod restore;
+pub(super) use restore::FileOpenMode;
 mod side;
 mod surfaces;
 mod syntax;
@@ -23,6 +24,7 @@ pub(super) fn path_label(text: &str) -> String {
 pub(super) struct PanelState {
     owner: Option<(Id, PathBuf)>,
     width: Option<f32>,
+    shared_width: Option<f32>,
     resizing: bool,
     maximized: bool,
     popup: Option<Popup>,
@@ -153,6 +155,10 @@ impl PanelState {
                 .ok()
                 .and_then(|value| value.parse::<f32>().ok())
                 .filter(|value| (160.0..=560.0).contains(value));
+            state.shared_width = std::fs::read_to_string(dir.join("shared-panel-width"))
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| (360.0..=2400.0).contains(value));
         }
         state
     }
@@ -727,7 +733,7 @@ impl Workspace {
         &mut self,
         id: Id,
         result: WorkspaceResult,
-        file_preview: bool,
+        file_mode: FileOpenMode,
         restoring: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -818,7 +824,12 @@ impl Workspace {
             }
             R::File(path, text, hash) => {
                 self.panel_state.navigation.loaded(Panel::Document);
-                let silent = std::mem::take(&mut self.panel_state.navigation.silent_refresh);
+                let silent = matches!(file_mode, FileOpenMode::SilentRefresh);
+                let reload = matches!(file_mode, FileOpenMode::Reload { .. });
+                let file_preview = matches!(
+                    file_mode,
+                    FileOpenMode::Open { temporary: true } | FileOpenMode::Reload { temporary: true }
+                );
                 let silent_panel = self.panel;
                 let silent_preview = self.panel_state.files.preview;
                 let silent_editor_focused = self.docs.get(&id).is_some_and(|doc| {
@@ -833,6 +844,14 @@ impl Workspace {
                         || doc.dirty(cx)
                         || doc.reviewing(cx)
                         || doc.saving.is_some()
+                    {
+                        return;
+                    }
+                } else if reload {
+                    if self
+                        .docs
+                        .get(&id)
+                        .is_none_or(|doc| doc.path != path || doc.saving.is_some())
                     {
                         return;
                     }
@@ -872,7 +891,8 @@ impl Workspace {
                 {
                     self.workspace(WorkspaceAction::Files(String::new()));
                 }
-                if let Some(doc) = self.docs.get(&id)
+                if !reload
+                    && let Some(doc) = self.docs.get(&id)
                     && doc.path == path
                     && self.jump.as_ref() == Some(&path)
                     && (doc.dirty(cx) || doc.reviewing(cx) || doc.hash == hash)
@@ -881,14 +901,15 @@ impl Workspace {
                     self.jump_in_open_document(id, &path, line, window, cx);
                     return;
                 }
-                if self.docs.get(&id).is_some_and(|d| d.reviewing(cx)) {
+                if !reload && self.docs.get(&id).is_some_and(|d| d.reviewing(cx)) {
                     self.jump = None;
                     self.toast = Some("Finish your file comment before switching files.".into());
                     self.panel_state.files.preview = false;
                     self.panel = Some(Panel::Document);
                     return;
                 }
-                if let Some(doc) = self.docs.get(&id)
+                if !reload
+                    && let Some(doc) = self.docs.get(&id)
                     && doc.dirty(cx)
                 {
                     self.jump = None;

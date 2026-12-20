@@ -125,8 +125,6 @@ impl Server {
         std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
         dir.recursive(true).create(&root)?;
         let root = root.canonicalize()?;
-        #[cfg(unix)]
-        store::tighten_private_dir(&root);
         let lock = std::fs::File::options()
             .create(true)
             .truncate(false)

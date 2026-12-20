@@ -700,6 +700,40 @@ impl Workspace {
         h.finish()
     }
 
+    fn handle_timeline_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "linux")]
+        adjust_wheel_step(&self.timeline, event);
+        if !self.pref_on("composer-collapse", true) {
+            return;
+        }
+        let Some(thread) = self.current() else {
+            return;
+        };
+        if thread.unsent || self.messages.is_empty() || self.timeline.max_offset().y <= px(0.) {
+            return;
+        }
+        let delta_y: f32 = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => delta.y.into(),
+        };
+        if delta_y.abs() <= f32::EPSILON {
+            return;
+        }
+        let owner = thread.id;
+        if self.composer_scroll_collapsed.get() != Some(owner) {
+            self.composer_scroll_collapsed.set(Some(owner));
+            if self.composer_focus.is_focused(window) {
+                self.focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn chat(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let thread = self.current().unwrap();
         let setup = self.setting_up.get(&thread.id).and_then(|job| {
@@ -801,11 +835,11 @@ impl Workspace {
                 if let Some((handle, _)) = self.timeline_pane.borrow().as_ref() {
                     handle.mark_unmounted();
                 }
-                let tl = self.message_timeline(thread, pad, available.max(0.), window, None, cx);
-                #[cfg(target_os = "linux")]
-                let tl = tl.on_scroll(cx.listener(|this, event, _, _| {
-                    adjust_wheel_step(&this.timeline, event);
-                }));
+                let tl = self
+                    .message_timeline(thread, pad, available.max(0.), window, None, cx)
+                    .on_scroll(cx.listener(|this, event, window, cx| {
+                        this.handle_timeline_scroll(event, window, cx);
+                    }));
                 tl.into_any_element()
             } else {
                 let max_w = available.max(0.);
@@ -824,11 +858,10 @@ impl Workspace {
                                     };
                                     let tl = this
                                         .message_timeline(t, p, mw, window, None, cx)
-                                        .h_full();
-                                    #[cfg(target_os = "linux")]
-                                    let tl = tl.on_scroll(cx.listener(|this, event, _, _| {
-                                        adjust_wheel_step(&this.timeline, event);
-                                    }));
+                                        .h_full()
+                                        .on_scroll(cx.listener(|this, event, window, cx| {
+                                            this.handle_timeline_scroll(event, window, cx);
+                                        }));
                                     tl.into_any_element()
                                 })
                             })
@@ -845,11 +878,10 @@ impl Workspace {
                 if rebuild {
                     let tl = self
                         .message_timeline(thread, pad, max_w, window, None, cx)
-                        .h_full();
-                    #[cfg(target_os = "linux")]
-                    let tl = tl.on_scroll(cx.listener(|this, event, _, _| {
-                        adjust_wheel_step(&this.timeline, event);
-                    }));
+                        .h_full()
+                        .on_scroll(cx.listener(|this, event, window, cx| {
+                            this.handle_timeline_scroll(event, window, cx);
+                        }));
                     if let Some((handle, _)) = self.timeline_pane.borrow().as_ref() {
                         handle.replace_built(key, tl.into_any_element(), cx);
                     }

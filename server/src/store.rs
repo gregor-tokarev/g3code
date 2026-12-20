@@ -36,30 +36,8 @@ fn fast_scratch_workspace_root(root: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-pub(crate) fn tighten_private_dir(root: &Path) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return;
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() || meta.mode() & 0o077 == 0 {
-        return;
-    }
-    if dirs::home_dir()
-        .and_then(|h| h.canonicalize().ok())
-        .as_deref()
-        == Some(root)
-    {
-        return;
-    }
-    if meta.uid() == nix::unistd::Uid::effective().as_raw() {
-        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-#[cfg(unix)]
 fn ensure_private_dir(root: &Path, purpose: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    tighten_private_dir(root);
     let mode = root.metadata()?.permissions().mode();
     anyhow::ensure!(
         mode & 0o077 == 0,
@@ -77,10 +55,6 @@ impl Store {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
         dir.recursive(true).create(root)?;
-        #[cfg(unix)]
-        if let Ok(canonical) = root.canonicalize() {
-            tighten_private_dir(&canonical);
-        }
         let db = Connection::open(root.join("workspace.sqlite3"))?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON;

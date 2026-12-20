@@ -485,10 +485,33 @@ impl Workspace {
         } else if self.panel_maximized() {
             viewport - self.sidebar_space(window)
         } else {
-            self.panel_state
-                .width
-                .unwrap_or(540.)
-                .clamp(360., self.max_width(window))
+            let saved = if self.pref_on("shared-panel-width", false) {
+                self.panel_state.shared_width.or(self.panel_state.width)
+            } else {
+                self.panel_state.width
+            };
+            saved.unwrap_or(540.).clamp(360., self.max_width(window))
+        }
+    }
+    pub(in crate::ui) fn save_shared_panel_width(&mut self) {
+        let Some(dir) = self.client.recovery_dir.parent() else {
+            return;
+        };
+        let path = dir.join("shared-panel-width");
+        if let Some(width) = self.panel_state.shared_width {
+            if let Err(error) = std::fs::write(&path, width.to_string()) {
+                self.toast = Some(format!("Could not save the panel width. {error}"));
+            }
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    pub(in crate::ui) fn seed_shared_panel_width(&mut self) {
+        if self.panel_state.shared_width.is_none()
+            && let Some(width) = self.panel_state.width
+        {
+            self.panel_state.shared_width = Some(width);
+            self.save_shared_panel_width();
         }
     }
     pub(in crate::ui) fn drag_panels(
@@ -506,11 +529,13 @@ impl Workspace {
         }
         self.drag_preview(e.position, cx);
         if self.panel_state.resizing {
-            self.panel_state.width = Some(
-                unscale_px(window.viewport_size().width - e.position.x)
-                    .round()
-                    .clamp(360., self.max_width(window)),
-            );
+            let resized = unscale_px(window.viewport_size().width - e.position.x)
+                .round()
+                .clamp(360., self.max_width(window));
+            if self.pref_on("shared-panel-width", false) {
+                self.panel_state.shared_width = Some(resized);
+            }
+            self.panel_state.width = Some(resized);
             cx.notify();
         } else if self.panel_state.files.resizing {
             let limit = files::FileState::width_limit(self.panel_width(window));
@@ -541,6 +566,9 @@ impl Workspace {
         let resized_panel = self.panel_state.resizing;
         self.panel_state.resizing = false;
         if resized_panel {
+            if self.pref_on("shared-panel-width", false) {
+                self.save_shared_panel_width();
+            }
             self.remember_panels();
         }
         if self.panel_state.files.resizing {
@@ -2698,6 +2726,10 @@ impl Workspace {
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
                             if e.click_count == 2 {
                                 this.panel_state.width = None;
+                                if this.pref_on("shared-panel-width", false) {
+                                    this.panel_state.shared_width = None;
+                                    this.save_shared_panel_width();
+                                }
                                 this.remember_panels();
                             } else {
                                 this.panel_state.resizing = true;

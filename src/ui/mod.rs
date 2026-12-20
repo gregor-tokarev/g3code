@@ -520,6 +520,7 @@ struct Workspace {
     picker_projects: Vec<Option<Id>>,
     composer_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     compact_composer: std::cell::Cell<Option<chat::CompactComposer>>,
+    composer_scroll_collapsed: std::cell::Cell<Option<Id>>,
     model_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     permissions_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     host_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -1087,6 +1088,7 @@ impl Workspace {
             picker_projects: Vec::new(),
             composer_bounds: Default::default(),
             compact_composer: Default::default(),
+            composer_scroll_collapsed: Default::default(),
             side_choices: Default::default(),
             model_bounds: Default::default(),
             permissions_bounds: Default::default(),
@@ -1509,7 +1511,7 @@ impl Workspace {
         if restoring == Some(false) {
             return false;
         }
-        let Some(file_preview) = self.file_open_reply(reply.serial, &mut event) else {
+        let Some(file_mode) = self.file_open_reply(reply.serial, &mut event) else {
             return false;
         };
         if self.detail_git_reply(reply.serial, &event, cx)
@@ -2075,7 +2077,7 @@ impl Workspace {
                     }
                 }
                 if self.selected == Some(id) {
-                    self.result(id, result, file_preview, restoring.is_some(), window, cx)
+                    self.result(id, result, file_mode, restoring.is_some(), window, cx)
                 }
             }
             E::ActionStarted {
@@ -2868,6 +2870,7 @@ impl Workspace {
         self.html_expanded = None;
         self.reset_side_panel();
         self.selected_draft_preview = None;
+        self.composer_scroll_collapsed.set(None);
         self.selected = None;
         self.catalogs.clear();
         self.pending_paths = None;

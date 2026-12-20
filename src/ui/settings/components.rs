@@ -2003,7 +2003,6 @@ impl Workspace {
             | "source.templates"
             | "source.guide-instructions"
             | "source.merge-method"
-            | "source.remove-credits"
                 if self.preferences.scope.is_some() =>
             {
                 saved_key = self.thread_setting_key(key);
@@ -2019,6 +2018,7 @@ impl Workspace {
                     saved_value = locale::code(value).to_owned();
                 }
             }
+            "shared-panel-width" if on => self.seed_shared_panel_width(),
             "notifications" => self.state.options.system_notifications = value != "Off",
             "quit-shortcut" => self.cancel_quit_hint(),
             "toasts" => self.state.options.in_app_notifications = on,
