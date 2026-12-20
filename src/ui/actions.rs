@@ -1906,7 +1906,7 @@ impl Workspace {
             .is_none()
     }
 
-    fn terminal_focused(&self, window: &Window) -> bool {
+    pub(super) fn terminal_focused(&self, window: &Window) -> bool {
         self.console.is_some()
             && self.focus.is_focused(window)
             && self.settings.is_none()

@@ -268,6 +268,51 @@ impl Workspace {
         cx.notify();
     }
 
+    fn select_terminal_contents(&mut self) {
+        if let Some(term) = self
+            .consoles
+            .iter_mut()
+            .find(|t| Some(t.id) == self.console)
+        {
+            self.terminal_state
+                .selections
+                .insert(term.id, term.select_all());
+        }
+    }
+
+    // The terminal uses the workspace focus handle. Editable children handle
+    // their own actions before these reach the workspace.
+    pub(in crate::ui) fn terminal_menu_actions(
+        &self,
+        root: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        use kit::base::input::{Copy, Paste, SelectAll};
+        root.on_action(cx.listener(|this, _: &Copy, window, cx| {
+            if !this.terminal_focused(window) {
+                cx.propagate();
+            } else if let Some(data) = this.terminal_selection() {
+                cx.write_to_clipboard(ClipboardItem::new_string(data.text));
+            }
+        }))
+        .on_action(cx.listener(|this, _: &Paste, window, cx| {
+            if this.terminal_focused(window) {
+                this.paste_terminal(cx);
+                cx.notify();
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+            if this.terminal_focused(window) {
+                this.select_terminal_contents();
+                cx.notify();
+            } else {
+                cx.propagate();
+            }
+        }))
+    }
+
     fn terminal_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Popup::Actions { id, selection, .. }) = self.terminal_state.popup.take() else {
             return;
@@ -288,11 +333,7 @@ impl Workspace {
                 }
             }
             2 => self.paste_terminal(cx),
-            3 => {
-                if let Some(term) = self.consoles.iter_mut().find(|t| t.id == id) {
-                    self.terminal_state.selections.insert(id, term.select_all());
-                }
-            }
+            3 => self.select_terminal_contents(),
             4 => {
                 if let Some(term) = self.consoles.iter_mut().find(|t| t.id == id) {
                     term.parser.screen_mut().set_scrollback(0);

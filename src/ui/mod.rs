@@ -1,4 +1,5 @@
 mod actions;
+mod app_menu;
 mod backdrop;
 mod chat;
 mod chrome;
@@ -67,6 +68,7 @@ fn canonicalize_startup_path(
 
 fn init_app(cx: &mut App) {
     kit::init(cx);
+    app_menu::init(cx);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([KeyBinding::new(
         "ctrl-shift-z",
@@ -606,6 +608,10 @@ impl Workspace {
             &rename_input.read(cx).focus_handle(cx),
             window,
             |this, window, cx| {
+                // The menu borrows focus, then dispatches Edit to this input.
+                if app_menu::focused(window) {
+                    return;
+                }
                 // Activating a different button or sidebar row cancels a header edit.
                 // Sidebar edits commit on blur, even when changing threads.
                 let cancel = matches!(this.renaming, Some((_, true)))

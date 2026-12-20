@@ -1940,6 +1940,8 @@ impl Render for Workspace {
             .clamp(11., 24.);
         let mut root = row()
             .id("workspace")
+            .pt(app_menu::height())
+            .when(self.console.is_some(), |s| self.terminal_menu_actions(s, cx))
             .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
                 let workspace = cx.entity_id();
                 if has_pending_title_menu(workspace)
@@ -2250,6 +2252,7 @@ impl Render for Workspace {
                     row()
                         .absolute()
                         .inset_0()
+                        .top(app_menu::height())
                         .occlude()
                         .bg(if self.state.options.light {
                             self.bg().opacity(0.6)
@@ -2356,7 +2359,7 @@ impl Render for Workspace {
             let controls = row()
                 .id("dialog-window-buttons")
                 .absolute()
-                .top(px(14.))
+                .top(px(3.))
                 .right_0()
                 .occlude()
                 .child(self.controls(cx));

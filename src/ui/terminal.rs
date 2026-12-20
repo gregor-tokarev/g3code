@@ -1056,7 +1056,7 @@ impl Workspace {
         }
     }
     pub(super) fn terminal_height(&self, window: &Window) -> f32 {
-        let height = unscale_px(window.viewport_size().height);
+        let height = unscale_px(window.viewport_size().height - app_menu::height());
         let composer = unscale_px(self.composer_bounds.get().size.height);
         let bottom = if window.viewport_size().width < px(640.) {
             16.

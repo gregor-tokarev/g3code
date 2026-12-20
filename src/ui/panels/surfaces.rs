@@ -464,7 +464,7 @@ impl Workspace {
         } else {
             0.
         };
-        (unscale_px(window.viewport_size().height) - sheet_offset - 52.).max(0.)
+        (unscale_px(window.viewport_size().height - app_menu::height()) - sheet_offset - 52.).max(0.)
     }
     pub(in crate::ui) fn panel_maximized(&self) -> bool {
         self.panel_state.maximized && self.panel.is_some()

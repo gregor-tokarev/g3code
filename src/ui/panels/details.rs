@@ -2421,7 +2421,7 @@ impl Workspace {
             // Only the card owns keyboard focus. The full-window overlay
             // would also take focus from right-clicks inside the composer.
             .track_focus(&self.area_focus.details)
-            .max_h((window.viewport_size().height - px(78.)).max(px(120.)))
+            .max_h((window.viewport_size().height - app_menu::height() - px(78.)).max(px(120.)))
             .overflow_y_scroll()
             .absolute()
             .occlude()
@@ -2439,7 +2439,7 @@ impl Workspace {
                 }),
             )
             .right(px(12. + self.details_panel_width(window)))
-            .top(px(if inline { 64. } else { 60. }))
+            .top(app_menu::height() + px(if inline { 64. } else { 60. }))
             .w(px(280.))
             .p(px(8.))
             .rounded(px(16.))
