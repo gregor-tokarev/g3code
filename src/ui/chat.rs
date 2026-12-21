@@ -708,7 +708,7 @@ impl Workspace {
     ) {
         #[cfg(target_os = "linux")]
         adjust_wheel_step(&self.timeline, event);
-        if !self.pref_on("composer-collapse", true) {
+        if !self.pref_on("composer-collapse", false) {
             return;
         }
         let Some(thread) = self.current() else {
