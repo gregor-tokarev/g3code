@@ -94,18 +94,28 @@ fn unsupported_address_scheme(input: &str) -> Option<String> {
     None
 }
 
+fn is_local_host_address(input: &str) -> bool {
+    let text = input.trim();
+    if text.is_empty() || text.contains("://") {
+        return false;
+    }
+    let Some(host) = text.split('/').next().and_then(|s| s.split(':').next()) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || text.starts_with("[::1]")
+}
+
 pub(super) fn parse_address(input: &str) -> Option<String> {
     let text = input.trim();
     let url = if text.contains("://") {
         url::Url::parse(text).ok()?
+    } else if is_local_host_address(text) {
+        url::Url::parse(&format!("http://{text}")).ok()?
     } else {
         let host = text.split('/').next()?.split(':').next()?;
-        if host == "localhost"
-            || host.parse::<std::net::Ipv4Addr>().is_ok()
-            || text.starts_with("[::1]")
-        {
-            url::Url::parse(&format!("http://{text}")).ok()?
-        } else if host.contains('.') {
+        if host.contains('.') {
             url::Url::parse(&format!("https://{text}")).ok()?
         } else {
             return None;
@@ -246,12 +256,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_pr_link(url, window, cx) || self.open_browser_url(url, window, cx) {
+        if self.open_pr_link(url, window, cx) {
             return;
         }
         if url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto")) {
-            cx.open_url(url);
+            if !self.open_browser_url(url, window, cx) {
+                cx.open_url(url);
+            }
+            return;
         }
+        if is_local_host_address(url) {
+            let _ = self.open_browser_url(url, window, cx);
+            return;
+        }
+        self.open_file_link(url, window, cx);
     }
     pub(in crate::ui) fn open_browser_url(
         &mut self,
