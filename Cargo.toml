@@ -13,7 +13,7 @@ clap = { version = "4", features = ["derive", "env"] }
 
 [package]
 name = "g3code"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 license-file = "LICENSE"
 
