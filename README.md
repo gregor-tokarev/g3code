@@ -134,7 +134,7 @@ Type `@` for files, projects, threads or models, `/` for actions and `$` for ski
 - The Changes view can show a patch for an individual turn. It compares the worktree at the start and end of the run. Concurrent edits can appear in the patch. Rewinding a prompt lets you choose **Rewind and restore files** (rolling back affected file edits and created/deleted files to the turn checkpoint in both Git and non-Git folders) or **Rewind messages only**.
 - Host terminals run inside detached PTY holder processes with bounded scrollback, so active shells survive `g3-server` restarts and desktop relaunches.
 - [Workflows](docs/workflows.md) explains how to run trusted TypeScript programs, inspect a run, pause for input and resume. Loading workflow modules can execute code on the host. Use a private directory with programs you trust.
-- The optional browser panel uses a separate browser process and a temporary profile. HTML replies run in an isolated offline page. Neither shares cookies with your everyday browser.
+- The browser panel runs Chrome or Chromium in a separate process. On macOS, when G3 finds Chrome for Testing and no custom profile is set as the default, it opens Incognito tabs to avoid a Keychain prompt. To keep cookies and logins, choose a profile from the Browser submenu. HTML replies run in an isolated offline page. Neither shares cookies with your everyday browser.
 
 ## Persistent server
 

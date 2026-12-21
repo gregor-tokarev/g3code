@@ -337,6 +337,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if file.is_none() && self.panel_state.browser.chosen.is_none() {
+            self.panel_state.browser.chosen = self.default_browser_profile();
+        }
         let chosen = self.panel_state.browser.chosen.as_ref();
         let incognito = chosen.is_some_and(|(_, path)| path.is_none());
         let Some(profile) = (if file.is_some() {
@@ -378,7 +381,7 @@ impl Workspace {
                 let _ = channel.try_send(Action::Mute(true));
             }
             browser.viewport = Some(size);
-            browser.device_scale = (dpr_key == 100).then_some(100);
+            browser.device_scale = Some(if file.is_some() { 100 } else { dpr_key });
             let existing = self
                 .panel_state
                 .background_browsers
@@ -391,23 +394,22 @@ impl Workspace {
                         && b.channel.as_ref().is_some_and(|c| !c.is_closed())
                 })
                 .and_then(|b| b.channel.as_ref());
+            let request = host::Attach {
+                viewport: size,
+                device_scale: dpr,
+                input: receiver,
+                updates: updates.clone(),
+                inspector: false,
+            };
             if let Some(existing) = existing {
-                let request = Action::Attach(host::Attach {
-                    viewport: size,
-                    input: receiver,
-                    updates: updates.clone(),
-                    inspector: false,
-                });
-                if existing.try_send(request).is_err() {
+                if existing.try_send(Action::Attach(request)).is_err() {
                     let _ = updates.try_send(Update::Failure(
                         "Unable to add a tab to the browser profile.".into(),
                     ));
                 }
             } else {
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        host::run(profile, incognito, size, file, receiver, updates.clone()).await
-                    {
+                    if let Err(e) = host::run(profile, incognito, request, file).await {
                         let _ = updates.send(Update::Failure(e.to_string())).await;
                     }
                 });

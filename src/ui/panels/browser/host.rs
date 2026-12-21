@@ -64,6 +64,7 @@ pub(super) enum Update {
 // inside that process. A tab can outlive whichever tab opened it.
 pub(super) struct Attach {
     pub viewport: Viewport,
+    pub device_scale: f64,
     pub input: mpsc::Receiver<Action>,
     pub updates: Sender<Update>,
     pub inspector: bool,
@@ -71,6 +72,7 @@ pub(super) struct Attach {
 
 struct Page {
     viewport: Viewport,
+    device_scale: f64,
     updates: Sender<Update>,
     input: Option<mpsc::Receiver<Action>>,
     deadline: tokio::time::Instant,
@@ -89,6 +91,7 @@ impl From<Attach> for Page {
     fn from(request: Attach) -> Self {
         Self {
             viewport: request.viewport,
+            device_scale: request.device_scale,
             updates: request.updates,
             input: Some(request.input),
             deadline: tokio::time::Instant::now() + Duration::from_secs(12),
@@ -261,22 +264,15 @@ fn initialize_profile(profile: &std::path::Path) -> Result<()> {
 pub(super) async fn run(
     profile: PathBuf,
     incognito: bool,
-    initial: Viewport,
+    request: Attach,
     file: Option<std::sync::Arc<g3_server::protocol::HtmlRender>>,
-    input: mpsc::Receiver<Action>,
-    updates: Sender<Update>,
 ) -> Result<()> {
     let mut pages: HashMap<u64, Page> = HashMap::new();
     let mut attaching = HashMap::<u64, u64>::new();
     let mut sessions = HashMap::<String, u64>::new();
     let mut commands = FuturesUnordered::new();
-    let mut first_page: Page = Attach {
-        viewport: initial,
-        input,
-        updates,
-        inspector: false,
-    }
-    .into();
+    let initial = request.viewport;
+    let mut first_page = Page::from(request);
     let (mut child, _profile, mut pipe, mut incoming, first) = if let Some(document) = file {
         // Keep this target on the same offline pipe used by inline previews,
         // including when the user opens DevTools or resizes the panel.
@@ -405,7 +401,8 @@ pub(super) async fn run(
                     pipe.session=page.session.clone();
                     sessions.insert(session.into(),tab);
                     pipe.send("Page.enable",json!({})).await?;
-                    pipe.viewport(page.viewport).await?;
+                    // Set the display scale before Chrome captures its first frame.
+                    pipe.viewport_scaled(page.viewport, page.device_scale).await?;
                     let stream = if page.inspector {
                         json!({"format":"png","maxWidth":3840,"maxHeight":3840})
                     } else {
