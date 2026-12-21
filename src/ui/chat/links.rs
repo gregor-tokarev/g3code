@@ -695,3 +695,504 @@ impl Render for FocusHint {
         })
     }
 }
+
+struct FileLink {
+    path: PathBuf,
+    line: Option<usize>,
+}
+
+enum ResolvedLink {
+    Workspace(PathBuf),
+    External(PathBuf),
+}
+
+fn parse_pos(s: &str) -> Option<usize> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<usize>().ok())
+        .flatten()
+        .filter(|&n| n > 0)
+}
+
+fn parse_fragment_line(fragment: &str) -> Option<usize> {
+    let parse_lc = |part: &str, require_l: bool| -> Option<usize> {
+        let rest = match part.strip_prefix(['L', 'l']) {
+            Some(r) => r,
+            None if !require_l => part,
+            None => return None,
+        };
+        let (line_str, col_str) = match rest.split_once(['C', 'c']) {
+            Some((l, c)) => (l, Some(c)),
+            None => (rest, None),
+        };
+        let line = parse_pos(line_str)?;
+        if let Some(c) = col_str {
+            parse_pos(c)?;
+        }
+        Some(line)
+    };
+    match fragment.split_once('-') {
+        Some((start, end)) => {
+            let line = parse_lc(start, true)?;
+            parse_lc(end, false)?;
+            Some(line)
+        }
+        None => parse_lc(fragment, true),
+    }
+}
+
+fn split_line_col(raw: &str) -> (&str, Option<usize>) {
+    let Some((left, last)) = raw.rsplit_once(':') else {
+        return (raw, None);
+    };
+    let Some(first_num) = parse_pos(last) else {
+        return (raw, None);
+    };
+    if left.is_empty() {
+        return (raw, None);
+    }
+    if let Some((base, mid)) = left.rsplit_once(':')
+        && let Some(line_num) = parse_pos(mid)
+        && !base.is_empty()
+    {
+        return (base, Some(line_num));
+    }
+    (left, Some(first_num))
+}
+
+fn infer_home(cwd: Option<&Path>, remote: bool) -> Option<PathBuf> {
+    if !remote && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    let cwd = cwd?.to_str()?;
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = cwd.strip_prefix(prefix)
+            && let Some(user) = rest.split('/').next().filter(|u| !u.is_empty())
+        {
+            return Some(PathBuf::from(format!("{prefix}{user}")));
+        }
+    }
+    None
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_unsupported_uri_scheme(raw: &str) -> bool {
+    let Some((scheme, _)) = raw.split_once(':') else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "about"
+            | "blob"
+            | "chrome"
+            | "data"
+            | "devtools"
+            | "facetime"
+            | "fax"
+            | "filesystem"
+            | "ftp"
+            | "ftps"
+            | "javascript"
+            | "mailto"
+            | "sms"
+            | "ssh"
+            | "tel"
+            | "urn"
+            | "view-source"
+            | "vscode"
+            | "ws"
+            | "wss"
+    )
+}
+
+fn parse_file_link(url: &str, cwd: Option<&Path>, remote: bool) -> Option<FileLink> {
+    let raw = url.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        let parsed = url::Url::parse(raw).ok()?;
+        if parsed.scheme() != "file"
+            || parsed
+                .host_str()
+                .is_some_and(|host| !host.eq_ignore_ascii_case("localhost"))
+        {
+            return None;
+        }
+        let mut line = parsed.fragment().and_then(parse_fragment_line);
+        let mut path = parsed.to_file_path().ok()?;
+        if line.is_none()
+            && let Some(text) = path.to_str()
+        {
+            let (base, l) = split_line_col(text);
+            if l.is_some() && Path::new(base).file_name().is_some() {
+                path = PathBuf::from(base);
+                line = l;
+            }
+        }
+        let path = normalize_path(&path);
+        path.file_name()?;
+        return Some(FileLink { path, line });
+    }
+    if raw.contains("://")
+        || raw.starts_with("//")
+        || raw.starts_with("\\\\")
+        || raw.starts_with(['#', '?'])
+    {
+        return None;
+    }
+    let (before_frag, fragment) = match raw.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (raw, None),
+    };
+    if before_frag.is_empty() {
+        return None;
+    }
+    let mut line = fragment.and_then(parse_fragment_line);
+    let decoded = percent_encoding::percent_decode_str(before_frag)
+        .decode_utf8()
+        .ok()?;
+    if decoded.is_empty()
+        || decoded.chars().any(char::is_control)
+        || decoded.starts_with("//")
+        || decoded.starts_with("\\\\")
+    {
+        return None;
+    }
+    let (path_str, l) = if line.is_none() {
+        split_line_col(&decoded)
+    } else {
+        (decoded.as_ref(), None)
+    };
+    if l.is_some() {
+        line = l;
+    }
+    let expanded = if let Some(rest) = path_str.strip_prefix("~/") {
+        infer_home(cwd, remote)?.join(rest)
+    } else if path_str.starts_with('/')
+        || path_str.starts_with("./")
+        || path_str.starts_with("../")
+    {
+        PathBuf::from(path_str)
+    } else {
+        if is_unsupported_uri_scheme(&decoded) || path_str.contains(':') {
+            return None;
+        }
+        PathBuf::from(path_str)
+    };
+    let path = normalize_path(&expanded);
+    path.file_name()?;
+    Some(FileLink { path, line })
+}
+
+fn resolve_workspace_link(
+    path: PathBuf,
+    cwd: Option<&Path>,
+    projects: &[Project],
+    remote: bool,
+) -> Option<ResolvedLink> {
+    let abs = if path.is_absolute() {
+        path
+    } else if path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Some(ResolvedLink::Workspace(path));
+    } else {
+        normalize_path(&cwd?.join(&path))
+    };
+    if let Some(cwd) = cwd {
+        if let Ok(rel) = abs.strip_prefix(cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(ResolvedLink::Workspace(rel.to_path_buf()));
+        }
+        if !remote
+            && let (Ok(canon_file), Ok(canon_cwd)) = (abs.canonicalize(), cwd.canonicalize())
+            && let Ok(rel) = canon_file.strip_prefix(&canon_cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(ResolvedLink::Workspace(rel.to_path_buf()));
+        }
+    }
+    if projects
+        .iter()
+        .any(|p| abs.starts_with(&p.path) && abs != p.path)
+    {
+        return Some(ResolvedLink::Workspace(abs));
+    }
+    if !remote
+        && let Ok(canon_file) = abs.canonicalize()
+        && let Some(resolved) = projects
+            .iter()
+            .filter_map(|p| {
+                let canon_proj = p.path.canonicalize().ok()?;
+                let rel = canon_file.strip_prefix(&canon_proj).ok()?;
+                (!rel.as_os_str().is_empty())
+                    .then(|| (p.path.components().count(), p.path.join(rel)))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, path)| path)
+    {
+        return Some(ResolvedLink::Workspace(resolved));
+    }
+    Some(ResolvedLink::External(abs))
+}
+
+fn is_launchable_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "command"
+            | "tool"
+            | "action"
+            | "workflow"
+            | "scpt"
+            | "scptd"
+            | "applescript"
+            | "osa"
+            | "osax"
+            | "pkg"
+            | "mpkg"
+            | "dmg"
+            | "terminal"
+            | "inetloc"
+            | "webloc"
+            | "prefpane"
+            | "bundle"
+            | "service"
+            | "plugin"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "fish"
+            | "bat"
+            | "cmd"
+            | "exe"
+            | "msi"
+            | "msp"
+            | "com"
+            | "scr"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "jar"
+            | "jnlp"
+            | "run"
+            | "appimage"
+            | "desktop"
+            | "lnk"
+            | "url"
+    )
+}
+
+fn is_macos_alias(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Read as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            let mut info = [0u8; 32];
+            let len = unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    c"com.apple.FinderInfo".as_ptr(),
+                    info.as_mut_ptr().cast(),
+                    info.len(),
+                    0,
+                    0,
+                )
+            };
+            if len >= 10 && (info[8] & 0x80) != 0 {
+                return true;
+            }
+        }
+        if let Ok(mut file) = std::fs::File::open(path) {
+            let mut magic = [0u8; 16];
+            if file.read_exact(&mut magic).is_ok() && &magic == b"book\0\0\0\0mark\0\0\0\0" {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+impl Workspace {
+    pub(in crate::ui) fn open_file_link(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.current().map(|t| t.cwd.clone());
+        let Some(target) = parse_file_link(url, cwd.as_deref(), self.client.remote) else {
+            return;
+        };
+        let Some(resolved) = resolve_workspace_link(
+            target.path,
+            cwd.as_deref(),
+            &self.state.projects,
+            self.client.remote,
+        ) else {
+            return;
+        };
+        match resolved {
+            ResolvedLink::Workspace(path) => {
+                let Some(thread) = self.selected else {
+                    return;
+                };
+                if !self.client.remote
+                    && let Some(full) = if path.is_absolute() {
+                        Some(path.clone())
+                    } else {
+                        cwd.as_deref().map(|root| root.join(&path))
+                    }
+                    && full.is_dir()
+                {
+                    if !path.is_absolute() || self.state.projects.iter().any(|p| p.path == path) {
+                        self.browse_reference_folder(path);
+                        cx.notify();
+                    } else {
+                        self.open_external_local_file(full, cx);
+                    }
+                    return;
+                }
+                if !self.guard_document(thread, window, cx) {
+                    return;
+                }
+                if self.files.is_empty() {
+                    self.workspace(WorkspaceAction::Files(String::new()));
+                }
+                if let Some(line) = target.line {
+                    self.act(Act::Jump(path, line), window, cx);
+                } else {
+                    self.choose_file(path, false, cx);
+                }
+                cx.notify();
+            }
+            ResolvedLink::External(path) => {
+                if self.client.remote {
+                    self.toast = Some(
+                        "Cannot open files outside the project on a remote workspace.".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.open_external_local_file(path, cx);
+            }
+        }
+    }
+
+    fn open_external_local_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        enum Outcome {
+            Opened,
+            Reveal(PathBuf),
+            Error(String),
+        }
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = match std::fs::metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return Outcome::Error(format!("File not found: {}", path.display()));
+                        }
+                        Err(err) => {
+                            return Outcome::Error(format!(
+                                "Cannot open {}: {err}",
+                                path.display()
+                            ));
+                        }
+                    };
+                    if !meta.is_file() && !meta.is_dir() {
+                        return Outcome::Error(format!("Cannot open {}", path.display()));
+                    }
+                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if is_launchable_extension(&path)
+                        || is_launchable_extension(&canonical)
+                        || is_executable_metadata(&meta)
+                        || (meta.is_file() && is_macos_alias(&canonical))
+                    {
+                        return Outcome::Reveal(canonical);
+                    }
+                    match open::that_detached(&canonical) {
+                        Ok(()) => Outcome::Opened,
+                        Err(err) => {
+                            Outcome::Error(format!("Cannot open {}: {err}", path.display()))
+                        }
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| match outcome {
+                Outcome::Opened => {}
+                Outcome::Reveal(target) => {
+                    cx.reveal_path(&target);
+                    this.toast = Some(format!(
+                        "Revealed in {} instead of launching.",
+                        if cfg!(target_os = "macos") {
+                            "Finder"
+                        } else if cfg!(target_os = "windows") {
+                            "File Explorer"
+                        } else {
+                            "Files"
+                        }
+                    ));
+                    cx.notify();
+                }
+                Outcome::Error(message) => {
+                    this.toast = Some(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
