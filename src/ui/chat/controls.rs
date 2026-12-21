@@ -736,7 +736,7 @@ impl Workspace {
             _ => !toolbar_focused && !editor_focused,
         };
         let editing_quote = self.citations.edited_token_span(owner);
-        let collapse_on_scroll = self.pref_on("composer-collapse", true);
+        let collapse_on_scroll = self.pref_on("composer-collapse", false);
         if !inactive || !collapse_on_scroll {
             if self.composer_scroll_collapsed.get() == Some(owner) {
                 self.composer_scroll_collapsed.set(None);

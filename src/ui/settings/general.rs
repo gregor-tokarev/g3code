@@ -572,7 +572,7 @@ impl Workspace {
                 "composer-collapse",
                 "Collapse composer on scroll",
                 "Rest the composer of an existing thread into a single line when you scroll the conversation. Focus the composer or start typing to expand it again.",
-                true,
+                false,
                 cx,
             ),
             self.settings_row_with_reset(

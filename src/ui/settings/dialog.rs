@@ -64,7 +64,7 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     ),
     ("skills", "true", "Show skills in slash menu"),
     ("rich-text", "true", "Rich text composer"),
-    ("composer-collapse", "true", "Collapse composer on scroll"),
+    ("composer-collapse", "false", "Collapse composer on scroll"),
     ("send", "Enter", "Send shortcut"),
     (
         "resize-image-attachments",
