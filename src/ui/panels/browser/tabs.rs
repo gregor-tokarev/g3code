@@ -69,10 +69,7 @@ impl Workspace {
         if self.terminal_in_panel() {
             self.leave_side_terminal();
         }
-        let chosen = bookmark.chosen.or_else(|| {
-            self.browser_profile_dir()
-                .map(|dir| (self.browser_profile_name(), Some(dir)))
-        });
+        let chosen = bookmark.chosen.or_else(|| self.default_browser_profile());
         self.panel_state.install_browser(
             Id::new_v4(),
             Browser {

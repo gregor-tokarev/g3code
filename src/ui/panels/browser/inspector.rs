@@ -116,6 +116,7 @@ impl Workspace {
         if source
             .try_send(Action::Attach(host::Attach {
                 viewport,
+                device_scale: 1.0,
                 input,
                 updates,
                 inspector: true,

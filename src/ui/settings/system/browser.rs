@@ -126,6 +126,16 @@ impl Workspace {
         ))
     }
 
+    pub(in crate::ui) fn default_browser_profile(&self) -> Option<(String, Option<PathBuf>)> {
+        let profiles = self.profiles().ok()?;
+        // Headless Chrome for Testing can block indefinitely on a macOS Keychain
+        // prompt. Only temporary sessions may use Chromium's mock keychain.
+        if profiles.selected.is_nil() && g3_server::browser::uses_chrome_for_testing() {
+            return Some(("Incognito".into(), None));
+        }
+        Some((self.browser_profile_name(), Some(self.browser_profile_dir()?)))
+    }
+
     pub(in crate::ui) fn available_browser_profiles(&self) -> Vec<(Id, String, PathBuf)> {
         let (Some(root), Ok(profiles)) = (self.profiles_root(), self.profiles()) else {
             return vec![];

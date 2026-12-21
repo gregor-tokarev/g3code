@@ -61,30 +61,8 @@ pub enum Surface {
     Diagram,
 }
 
-pub fn start(
-    profile: &Path,
-    dark: bool,
-    incognito: bool,
-    surface: Surface,
-) -> Result<(Child, Reader, Writer)> {
-    ensure!(
-        profile.is_absolute()
-            && !profile.is_symlink()
-            && profile.parent().is_some_and(|p| !p.is_symlink()),
-        "Choose a private browser profile."
-    );
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(profile)?;
-    let (child_in, parent_out) = make_pipe()?;
-    let (parent_in, child_out) = make_pipe()?;
-    set_nonblocking(&parent_in)?;
-    set_nonblocking(&parent_out)?;
-    // Keep the child pipe descriptors >= 5 so dup2(..., 3/4) cannot collide.
-    let child_in = dup_high_cloexec(&child_in)?;
-    let child_out = dup_high_cloexec(&child_out)?;
-    let browsers: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
+fn browser_candidates() -> Vec<std::path::PathBuf> {
+    if cfg!(target_os = "macos") {
         // Chrome can be installed system-wide, per-user, or in browser automation caches.
         let mut list: Vec<std::path::PathBuf> = std::iter::once(std::path::PathBuf::from("/Applications"))
             .chain(dirs::home_dir().map(|d| d.join("Applications")))
@@ -134,8 +112,41 @@ pub fn start(
         .into_iter()
         .map(Into::into)
         .collect()
-    };
-    for bin in browsers {
+    }
+}
+
+pub fn uses_chrome_for_testing() -> bool {
+    cfg!(target_os = "macos")
+        && browser_candidates()
+            .into_iter()
+            .find(|bin| bin.is_file())
+            .is_some_and(|bin| bin.ends_with("Google Chrome for Testing"))
+}
+
+pub fn start(
+    profile: &Path,
+    dark: bool,
+    incognito: bool,
+    surface: Surface,
+) -> Result<(Child, Reader, Writer)> {
+    ensure!(
+        profile.is_absolute()
+            && !profile.is_symlink()
+            && profile.parent().is_some_and(|p| !p.is_symlink()),
+        "Choose a private browser profile."
+    );
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(profile)?;
+    let (child_in, parent_out) = make_pipe()?;
+    let (parent_in, child_out) = make_pipe()?;
+    set_nonblocking(&parent_in)?;
+    set_nonblocking(&parent_out)?;
+    // Keep the child pipe descriptors >= 5 so dup2(..., 3/4) cannot collide.
+    let child_in = dup_high_cloexec(&child_in)?;
+    let child_out = dup_high_cloexec(&child_out)?;
+    for bin in browser_candidates() {
         let mut cmd = Command::new(bin);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
             .args([
