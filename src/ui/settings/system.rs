@@ -179,11 +179,7 @@ impl Workspace {
         self.settings == Some("Labs") && !self.pref_on("labsWarningAccepted", false)
     }
 
-    pub(super) fn labs_warning_dialog(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn labs_warning_dialog(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let light = self.state.options.light;
         let sheet = window.viewport_size().width < px(640.);
         let back = self
@@ -314,7 +310,17 @@ impl Workspace {
             .section(
                 "Beta",
                 vec![
-                    self.toggle("group","Boring sidebar (group by project)","Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",self.state.options.group_by_project,cx),
+                    col().child(self.toggle("group","Boring sidebar (group by project)","Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",self.state.options.group_by_project,cx))
+                        .when(self.state.options.group_by_project, |r| r.child(div().pl(px(16.)).mb(px(12.)).child(
+                            self.toggle("boring-sidebar-multiline", "Two-line folder rows",
+                                "Show the thread title above the details chosen for sidebar cards in Appearance.",
+                                self.pref_on("boring-sidebar-multiline",false),cx)
+                                .border_l_2().border_color(self.settings_line())))),
+                    self.toggle("thread-groups","Thread groups","Keep related threads together across projects. Turning this off hides groups on this machine and keeps their members.",self.state.options.thread_groups_enabled(),cx)
+                        .when(!self.state.thread_groups, |r| r.opacity(0.45)),
+                    self.toggle("group-color-background", "Group color background", "Tint a thread group and its threads with the group’s icon color.", self.pref_on("group-color-background", false), cx),
+                    self.toggle("broadcast-mode", "Broadcast mode", "Hide detected emails, IP addresses, API keys and prices on screen. Some details may still be visible. Sent and copied text stays unchanged.", broadcast::enabled(cx), cx),
+                    self.toggle("thread-popout-windows","Thread pop-out windows","Open a thread in its own window, from its title or right-click menu.",self.pref_on("thread-popout-windows",false),cx),
                     self.settings_row("Guest links","Share a thread with a guest who watches it live in a browser and sends messages you approve. Sign in to G3 Connect to use guest links.",
                         self.settings_button("guest-connect",cx,|this,_,_|this.preferences.dialog=Some(Dialog::Connect))
                             .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
@@ -327,6 +333,9 @@ impl Workspace {
                 ],
             )
             .when(pending, |s| s.opacity(0.35));
-        vec![self.scope_row(false, cx).when(pending, |s| s.opacity(0.35)), beta]
+        vec![
+            self.scope_row(false, cx).when(pending, |s| s.opacity(0.35)),
+            beta,
+        ]
     }
 }

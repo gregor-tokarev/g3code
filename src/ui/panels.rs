@@ -5,14 +5,19 @@ mod device;
 pub(super) use details::tasks::{next_run_label, schedule_label};
 pub(super) mod diff;
 mod files;
-pub(super) use files::{Autosave, FileReview, drag_file_icon, file_icon, specific_file_icon};
+pub(super) use files::{
+    Autosave, FileReview, TablePreview, drag_file_icon, file_icon, markdown_supported,
+    specific_file_icon, table_supported,
+};
 mod frame;
+mod reader;
+pub(super) use reader::read_only_markdown;
 mod restore;
 pub(super) use restore::{FileOpenMode, FileOpenReply};
 mod side;
 mod surfaces;
 mod syntax;
-pub(super) use syntax::{diff_highlighter, search_spans};
+pub(super) use syntax::{diff_highlighter, search_spans, supplement};
 
 // Preserve the actual path for file operations. Desktop labels collapse
 // line breaks and tabs so a filename cannot occupy the following row.
@@ -89,6 +94,7 @@ pub(super) struct PanelState {
     last_detail_focus: Option<details::LastFocus>,
     inline: bool,
     hidden_details: HashSet<Id>,
+    readers: reader::Readers,
     side: Option<side::SideChat>,
     creating_side: Option<(u64, Id)>,
     diff: diff::DiffPanelState,
@@ -185,6 +191,7 @@ impl PanelState {
             self.width = None;
             self.maximized = false;
             self.tabs.clear();
+            self.readers.clear();
             self.tab_order.clear();
             self.tab_drag = None;
             self.tab_selection = None;
@@ -299,6 +306,7 @@ impl PanelState {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Panel {
     Side(Id),
+    LinkedThread(Id, Id),
     Browser,
     // Tabs have stable identities even when several show the same profile.
     // The active view is always Panel::Browser.
@@ -413,6 +421,10 @@ fn review_quote(text: &str, (source, path, number): LineContext<'_>) -> String {
 }
 
 impl Workspace {
+    pub(super) fn refresh_diff_masks(&mut self, cx: &mut App) {
+        self.panel_state.diff.refresh_syntax(cx);
+    }
+
     pub(super) fn review_context(
         &self,
         id: Id,
@@ -440,6 +452,11 @@ impl Workspace {
         Some(review_quote(text, context?))
     }
     pub(super) fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(id) = self.popout.as_ref().map(|o| o.thread)
+            && self.waiting_for_attachments(id, cx)
+        {
+            return false;
+        }
         self.prepare_quit(false, window, cx)
     }
 
@@ -461,9 +478,10 @@ impl Workspace {
         if (self.disconnected
             && (!self.uncertain.is_empty()
                 || !self.drafts.is_empty()
-                || self.attachments.values().any(|v| !v.is_empty())))
+                || self.has_unconfirmed_files()))
             || self.docs.values().any(|d| d.dirty(cx) || d.reviewing(cx))
             || self.unfinished_diff(cx)
+            || self.has_edited_answers(cx)
             || self.desktop_running_agents(cx)
         {
             self.show_menu(Menu::ConfirmQuit { restart }, window, cx);
@@ -475,13 +493,27 @@ impl Workspace {
     pub(super) fn flush_and_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.remember_panels();
         if self.disconnected {
+            if !self.can_operate_threads() && !self.drafts.is_empty() {
+                self.save_draft();
+                if self.drafts.values().any(|d| d.saving.is_some()) {
+                    self.toast = Some("Please wait for the local draft to finish saving.".into());
+                    return false;
+                }
+            }
+            // Restored attachment chips are already part of the saved draft.
+            // Do not detach or create recovery files for unchanged documents.
             let before = self.recovery.len();
             let affected = self
                 .docs
-                .keys()
+                .iter()
+                .filter_map(|(id, d)| (d.dirty(cx) || d.reviewing(cx)).then_some(id))
                 .chain(self.drafts.keys())
                 .chain(self.uncertain.keys())
-                .chain(self.attachments.keys())
+                .chain(
+                    self.attachments
+                        .iter()
+                        .filter_map(|(id, files)| self.unconfirmed_files(*id, files).then_some(id)),
+                )
                 .copied()
                 .chain(self.reviewed_threads(cx))
                 .collect::<HashSet<_>>();
@@ -527,6 +559,19 @@ impl Workspace {
             return false;
         }
         true
+    }
+    fn unconfirmed_files(&self, id: Id, files: &[PathBuf]) -> bool {
+        !files.is_empty()
+            && !self
+                .state
+                .threads
+                .iter()
+                .any(|t| t.id == id && t.draft_files == files)
+    }
+    pub(super) fn has_unconfirmed_files(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|(id, files)| self.unconfirmed_files(*id, files))
     }
     pub(super) fn guard_document(
         &mut self,
@@ -759,11 +804,14 @@ impl Workspace {
                 let changed = self.status != status;
                 self.status = status;
                 self.status_loaded = true;
+                if self.status.missing && self.completing(id) {
+                    self.completion = None;
+                }
                 self.discover_branch_pull();
                 if self.details_open() {
                     self.update_git_preview(true);
                 }
-                if changed && self.selected == Some(id) {
+                if changed && !self.status.missing && self.selected == Some(id) {
                     self.refresh_clean_document(id, cx);
                 }
             }
@@ -812,7 +860,7 @@ impl Workspace {
                 if self.menu == Some(Menu::Branches)
                     && !self.menu_navigated
                     && self.query.read(cx).value().is_empty()
-                    && let Some(plan) = self.current().and_then(|t| t.planned_worktree.as_ref())
+                    && let Some(plan) = self.current().and_then(|t| self.draft_worktree_plan(t))
                     && let Some(base) = plan.start_ref.as_deref()
                 {
                     self.cursor = branches
@@ -1249,6 +1297,7 @@ impl Workspace {
             | Panel::PullRequest
             | Panel::Linked
             | Panel::Agents
+            | Panel::LinkedThread(..)
             | Panel::Side(_) => {}
             Panel::Search => {
                 body = body.child(

@@ -53,6 +53,7 @@ impl<'a> ProviderCommand<'a> {
         let command = Self::parse(text, files)?;
         match driver {
             "Codex" => Some(command),
+            "Pi" if command == Self::Compact => Some(command),
             "Claude" if !matches!(command, Self::Feedback(_)) => Some(command),
             _ => None,
         }
@@ -73,13 +74,14 @@ impl<'a> ProviderCommand<'a> {
         if cmd.eq_ignore_ascii_case("/compact") && arg.is_empty() {
             return Some(Self::Compact);
         }
-        cmd.eq_ignore_ascii_case("/goal").then(|| match arg.to_ascii_lowercase().as_str() {
-            "" | "edit" => Self::Show,
-            "clear" => Self::Clear,
-            "pause" => Self::Pause,
-            "resume" => Self::Resume,
-            _ => Self::Set(arg),
-        })
+        cmd.eq_ignore_ascii_case("/goal")
+            .then(|| match arg.to_ascii_lowercase().as_str() {
+                "" | "edit" => Self::Show,
+                "clear" => Self::Clear,
+                "pause" => Self::Pause,
+                "resume" => Self::Resume,
+                _ => Self::Set(arg),
+            })
     }
 
     pub fn during_turn(self) -> bool {

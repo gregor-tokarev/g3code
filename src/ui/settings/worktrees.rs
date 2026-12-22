@@ -416,7 +416,7 @@ impl Workspace {
         self.preferences.worktree = self.current().map(|t| Draft {
             thread: t.id,
             cwd: t.cwd.clone(),
-            remote: t.planned_worktree.as_ref().map_or_else(
+            remote: self.draft_worktree_plan(t).map_or_else(
                 || self.default_worktree_for(t.project).from_remote,
                 |plan| plan.from_remote,
             ),
@@ -524,13 +524,14 @@ impl Workspace {
             branch: branch.to_owned(),
             directory: self.preference(LOCATION, "").to_owned(),
             from_remote: draft.remote,
+            allow_revision: false,
             base_branch: base.to_owned(),
             start_ref: self
                 .current()
-                .and_then(|t| t.planned_worktree.as_ref()?.start_ref.clone()),
+                .and_then(|t| self.draft_worktree_plan(t)?.start_ref.clone()),
             start_remote: self
                 .current()
-                .and_then(|t| t.planned_worktree.as_ref()?.start_remote.clone()),
+                .and_then(|t| self.draft_worktree_plan(t)?.start_remote.clone()),
             submodules: match self.checkout_setting(SUBMODULES) {
                 Some("Top level only") => Submodules::TopLevel,
                 Some("Recursive") => Submodules::Recursive,
@@ -541,10 +542,14 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn worktree_dialog(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let multiple = self.has_multiple_models();
         let input = self.query.read(cx).value();
         let branch = input.trim();
         let problem = self.worktree_problem(branch);
-        let base = self.worktree_branch();
+        let base = self
+            .current()
+            .and_then(|t| self.multiple_models.get(&t.id)?.plan.start_ref.as_deref())
+            .unwrap_or_else(|| self.worktree_branch());
         let remote =
             !base.is_empty() && self.preferences.worktree.as_ref().is_some_and(|d| d.remote);
         let source = if remote {
@@ -567,10 +572,12 @@ impl Workspace {
             .overflow_y_scroll()
             .p(px(24.))
             .gap(px(10.))
-            .child(title("Create worktree").text_size(px(20.)).line_height(px(28.)))
-            .child(div().text_color(self.dim()).child(
+            .child(title(if multiple {"Start models in worktrees"} else {"Create worktree"}).text_size(px(20.)).line_height(px(28.)))
+            .child(div().text_color(self.dim()).child(if multiple {
+                "Send the prompt to each selected model in a separate worktree. G3 adds a unique suffix to each branch name."
+            } else {
                 "This thread will move to a new branch in a separate folder. Uncommitted changes stay in the current checkout. Its thread terminals will close."
-            ))
+            }))
             .child(div().mt(px(4.)).font_weight(weight()).child("New branch name"))
             .child(
                 row().h(px(32.)).flex_none().rounded(px(8.)).px(px(10.))
@@ -597,7 +604,11 @@ impl Workspace {
             } else {
                 g3_server::data_dir().unwrap_or_default().join("worktrees")
             };
-            let destination = path.join(WorktreeRequest::folder(&draft.cwd, branch));
+            let destination = if multiple {
+                path
+            } else {
+                path.join(WorktreeRequest::folder(&draft.cwd, branch))
+            };
             body = body.child(
                 row()
                     .gap(px(7.))
@@ -667,7 +678,11 @@ impl Workspace {
                     .child(
                         self.primary("create-worktree", Act::Submit, cx)
                             .when(problem.is_some(), |s| s.opacity(0.5).cursor_default())
-                            .child("Create worktree"),
+                            .child(if multiple {
+                                "Send to models"
+                            } else {
+                                "Create worktree"
+                            }),
                     ),
             )
     }
@@ -675,6 +690,9 @@ impl Workspace {
 
 impl Workspace {
     pub(in crate::ui) fn previous_worktree(&self) -> Option<PathBuf> {
+        if self.has_multiple_models() {
+            return None;
+        }
         let current = self.current().filter(|t| t.unsent)?;
         let root = self
             .state

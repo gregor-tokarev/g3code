@@ -47,16 +47,109 @@ impl Workspace {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
+    // For a peer that is also a desktop destination, draw the link between
+    // the existing cards, with its permission in the gap beside the target.
+    pub(super) fn route_link(
+        &self,
+        source: Point<f32>,
+        target_y: f32,
+        scale: f32,
+        link: &api::EnvironmentLink,
+        m: &Machine,
+        cx: &Context<Self>,
+    ) -> Div {
+        let map = &self.preferences.environment.map;
+        let selected = map.selected == Some(Node::Peer(link.id, true));
+        let highlighted = match map.highlight() {
+            Some(Node::Peer(id, _)) => *id == link.id,
+            Some(Node::Machine(endpoint)) => {
+                *endpoint == m.endpoint
+                    || self
+                        .map_owner(cx)
+                        .is_some_and(|o| *endpoint == o.client.endpoint)
+            }
+            _ => false,
+        };
+        let fg = if selected {
+            self.settings_accent()
+        } else if matches!(
+            link.status.as_str(),
+            "Reachable" | "Status check unavailable"
+        ) {
+            self.fg()
+        } else {
+            rgb(0xff4848)
+        };
+        let alpha = if highlighted {
+            1.
+        } else if map.highlight().is_some() {
+            0.25
+        } else {
+            0.68
+        };
+        let color = fg.opacity(alpha);
+        let height = [1.25, 1.75, 2.25, 2.75, 3.5][access(link)] * scale;
+        let turn = source.x - 12. * scale;
+        let y = target_y + (source.y - target_y).signum() * STEP * scale / 2.;
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, w, _| {
+                        let at = |x, y| bounds.origin + point(px(x), px(y));
+                        let mut line = PathBuilder::stroke(px(height.max(1.)));
+                        line.move_to(at(source.x, source.y));
+                        line.line_to(at(turn, source.y));
+                        line.line_to(at(turn, target_y));
+                        line.line_to(at(source.x - 5. * scale, target_y));
+                        if let Ok(path) = line.build() {
+                            w.paint_path(path, color);
+                        }
+                        let mut arrow = PathBuilder::fill();
+                        arrow.move_to(at(source.x - 7. * scale, target_y - 4. * scale));
+                        arrow.line_to(at(source.x, target_y));
+                        arrow.line_to(at(source.x - 7. * scale, target_y + 4. * scale));
+                        arrow.close();
+                        if let Ok(path) = arrow.build() {
+                            w.paint_path(path, color);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                self.peer_action(link.id, true, cx)
+                    .absolute()
+                    .left(px(turn - 5. * scale))
+                    .top(px(y - 9. * scale))
+                    .h(px(18. * scale))
+                    .px(px(6. * scale))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(color.opacity(0.45))
+                    .bg(self.surface())
+                    .text_color(color)
+                    .gap(px(5. * scale))
+                    .text_size(px(11. * scale))
+                    .whitespace_nowrap()
+                    .child(meter(link, color, scale * 0.8))
+                    .child(links::option(access(link)).0),
+            )
+    }
+
     pub(super) fn peer_graph(
         &self,
         origin: Point<f32>,
         center: f32,
         g: Geometry,
-        scale: f32,
         query: &str,
+        links: &[api::EnvironmentLink],
         cx: &Context<Self>,
     ) -> Div {
-        let links = &self.state.links;
+        let scale = self.preferences.environment.map.scale.unwrap_or(g.fit);
         let selected = &self.preferences.environment.map.selected;
         let left = origin.x + (g.extra - g.target) * scale;
         let first = center - (links.len().saturating_sub(1) as f32) * PEER_STEP * scale / 2.;
@@ -83,7 +176,9 @@ impl Workspace {
             let edge = selected == &Some(Node::Peer(link.id, true));
             let lit = edge
                 || match map.highlight() {
-                    Some(Node::Machine(m)) => m == &self.client.endpoint,
+                    Some(Node::Machine(m)) => {
+                        self.map_owner(cx).is_some_and(|o| m == &o.client.endpoint)
+                    }
                     Some(Node::Peer(id, _)) => *id == link.id,
                     _ => false,
                 };
@@ -205,7 +300,7 @@ impl Workspace {
                                         .text_size(px(12. * scale))
                                         .line_height(px(16. * scale))
                                         .truncate()
-                                        .child(link.name.clone()),
+                                        .child(broadcast::label(link.name.clone(), cx)),
                                 )
                                 .child(
                                     div()
@@ -229,7 +324,12 @@ impl Workspace {
         graph
     }
 
-    pub(super) fn link_summary(&self, link: &api::EnvironmentLink, cx: &Context<Self>) -> Div {
+    pub(super) fn link_summary(
+        &self,
+        link: &api::EnvironmentLink,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> Div {
         let id = link.id;
         div().child(
             self.settings_click(format!("link-summary-{id}"), cx, move |this, _, _| {
@@ -243,7 +343,13 @@ impl Workspace {
             .gap(px(10.))
             .text_size(px(12.))
             .child(meter(link, self.fg().opacity(0.8), 1.))
-            .child(div().flex_1().min_w_0().truncate().child(link.name.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(broadcast::label(name.to_owned(), cx)),
+            )
             .child(div().flex_1().child(links::option(access(link)).0))
             .child(
                 div()
@@ -251,7 +357,7 @@ impl Workspace {
                     .w(px(110.))
                     .text_color(self.dim())
                     .truncate()
-                    .child(link.address.clone()),
+                    .child(broadcast::label(link.address.clone(), cx)),
             )
             .child(self.peer_dot(link))
             .child(
@@ -291,7 +397,19 @@ impl Workspace {
                 .child(field(name))
                 .child(text)
         };
-        let label = link.name.clone();
+        let destination = self
+            .machines(cx)
+            .into_iter()
+            .find(|m| m.environment == Some(link.id));
+        let label = broadcast::label(
+            destination
+                .as_ref()
+                .map_or_else(|| link.name.clone(), |m| m.name.clone()),
+            cx,
+        );
+        let from = self.map_owner(cx).unwrap_or(self);
+        let source = Node::Machine(from.client.endpoint.clone());
+        let target = destination.map_or(Node::Peer(link.id, false), |m| Node::Machine(m.endpoint));
         let url = link.address.clone();
         let mut info = col()
             .flex_none()
@@ -328,9 +446,19 @@ impl Workspace {
             row()
                 .gap(px(8.))
                 .font_weight(weight())
-                .child(self.machine().to_owned())
+                .child(
+                    self.settings_click("show-link-source", cx, move |this, _, _| {
+                        this.preferences.environment.map.choose(source.clone())
+                    })
+                    .child(broadcast::label(from.desktop_host_name(cx), cx)),
+                )
                 .child(icon("arrow-right").size(px(14.)))
-                .child(label)
+                .child(
+                    self.settings_click("show-link-target", cx, move |this, _, _| {
+                        this.preferences.environment.map.choose(target.clone())
+                    })
+                    .child(label),
+                )
                 .child(spacer())
                 .child(self.peer_forget(link.id, cx)),
         )
@@ -353,7 +481,7 @@ impl Workspace {
                 row()
                     .gap(px(6.))
                     .child(self.peer_dot(link))
-                    .child(small().child(link.status.clone())),
+                    .child(small().child(broadcast::label(link.status.clone(), cx))),
             ),
         )
         .child(entry("Expires", date(link.reached + 30 * 86400)))
@@ -367,7 +495,7 @@ impl Workspace {
                         "Liberation Mono"
                     })
                     .truncate()
-                    .child(link.address.clone()),
+                    .child(broadcast::label(link.address.clone(), cx)),
             ),
         )
         .child(entry("Linked", date(link.linked)))

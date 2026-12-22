@@ -1,4 +1,5 @@
 use super::{FileState, safe_relative};
+use crate::{DelegationStatus, Engine, Snapshot, Thread, workspace};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -6,6 +7,116 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
+
+fn overlaps(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+impl Snapshot {
+    pub fn isolated_for_restore(&self, thread: &Thread) -> bool {
+        self.restore_scope(thread, |other| overlaps(&thread.cwd, other))
+    }
+
+    fn restore_scope(&self, thread: &Thread, mut touches: impl FnMut(&Path) -> bool) -> bool {
+        let scratch = self.scratch_workspace_root.as_deref();
+        let dedicated = match thread.project {
+            Some(id) => self
+                .projects
+                .iter()
+                .any(|p| p.id == id && p.path != thread.cwd),
+            None => scratch.is_some_and(|root| thread.cwd != root && thread.cwd.starts_with(root)),
+        };
+        dedicated
+            && !self.projects.iter().any(|p| p.path == thread.cwd)
+            && !self.threads.iter().any(|other| {
+                if other.id == thread.id
+                    || (other.unsent
+                        && other.project.is_none()
+                        && Some(other.cwd.as_path()) == scratch)
+                {
+                    return false;
+                }
+                // A finished shared child is part of this turn. A conversation
+                // continued independently in that child is a separate writer.
+                if other.cwd == thread.cwd
+                    && other.parent == Some(thread.id)
+                    && !other.running
+                    && other.queue.is_empty()
+                    && other.tasks.is_empty()
+                    && other.delegation.as_ref().is_some_and(|task| {
+                        task.status == DelegationStatus::Completed
+                            && other.latest_turn == Some(task.turn)
+                            && task.remote.is_none()
+                    })
+                {
+                    return false;
+                }
+                touches(&other.cwd)
+            })
+    }
+}
+
+// Check aliases again on the server at the point of mutation. A missing leaf
+// can still have a symlinked parent inside the checkout being restored.
+fn resolved(path: &Path) -> PathBuf {
+    for parent in path.ancestors() {
+        match parent.canonicalize() {
+            Ok(real) => return real.join(path.strip_prefix(parent).unwrap()),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => break,
+        }
+    }
+    path.into()
+}
+
+impl Engine {
+    pub(crate) fn ensure_restore_isolated(
+        &self,
+        thread: &Thread,
+        turns: &[crate::Id],
+    ) -> Result<()> {
+        let root = &thread.cwd;
+        self.check_worktree(root)?;
+        ensure!(root.canonicalize()? == *root, "Workspace folder changed.");
+        let mut seen = std::collections::HashSet::new();
+        let touches = |path: &Path| {
+            overlaps(root, path)
+                || (seen.insert(path.to_owned()) && overlaps(root, &resolved(path)))
+        };
+        ensure!(
+            self.state.restore_scope(thread, touches),
+            "Restoring files requires an isolated worktree. Rewind messages only to keep changes from other conversations."
+        );
+        if let Some(id) = thread.project {
+            let project = self
+                .state
+                .projects
+                .iter()
+                .find(|p| p.id == id)
+                .context("Project unavailable")?;
+            let (common, branch) = workspace::linked_checkout(root)
+                .context("File restore requires a registered worktree.")?;
+            ensure!(
+                workspace::git_common_directory(&project.path).as_ref() == Some(&common)
+                    && project.path.canonicalize()? != *root,
+                "This checkout no longer belongs to the project."
+            );
+            ensure!(
+                thread.rollback_matches_branch(turns, &branch),
+                "The checkpoint has no matching branch. Switch back to the original branch or rewind messages only."
+            );
+        }
+        ensure!(
+            !self
+                .busy
+                .values()
+                .chain(&self.removing_worktrees)
+                .any(|p| overlaps(root, p)),
+            "Finish other workspace operations before restoring files."
+        );
+        Ok(())
+    }
+}
 
 pub fn restore(cwd: &Path, home: &Path, files: BTreeMap<PathBuf, Option<FileState>>) -> Result<()> {
     // Validate the entire plan before touching any file. In particular, an

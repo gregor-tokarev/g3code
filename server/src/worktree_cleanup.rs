@@ -1,7 +1,9 @@
 //! Only the server can register a new worktree. Neither manual removal nor
 //! opt-in retention policies accept a path from the client.
+mod restore;
 use crate::{Engine, Event, Id, Request, Section, UnusedWorktree, now, workspace};
 use anyhow::{Context, Result, ensure};
+pub(super) use restore::{dispatch, launch_target};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -80,7 +82,9 @@ pub(super) fn configure(
 pub(super) fn watch(engine: Weak<Mutex<Engine>>, resources: crate::resources::Sampler) {
     tokio::spawn(async move {
         let mut delay = {
-            let Some(inner) = engine.upgrade() else { return };
+            let Some(inner) = engine.upgrade() else {
+                return;
+            };
             let e = inner.lock().unwrap();
             if has_cleanup_policy(&e) {
                 Duration::from_secs(20)
@@ -106,19 +110,24 @@ pub(super) fn watch(engine: Weak<Mutex<Engine>>, resources: crate::resources::Sa
                 } else if !e.scheduling {
                     (Vec::new(), Duration::from_secs(20))
                 } else {
-                    let records = e
-                        .db
-                        .worktrees()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|r| r.policy(&e).is_some())
-                        .collect::<Vec<_>>();
+                    let records =
+                        e.db.worktrees()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|r| r.policy(&e).is_some())
+                            .collect::<Vec<_>>();
                     (records, Duration::from_secs(20))
                 }
             };
             delay = next_delay;
             if !records.is_empty()
                 && let Ok(report) = tokio::task::spawn_blocking(move || {
+                    // Retained conversations keep their records after removal.
+                    // An absent folder is already clean, not a failed sweep.
+                    let records: Vec<_> = records
+                        .into_iter()
+                        .filter(|r| !matches!(r.candidate.path.try_exists(), Ok(false)))
+                        .collect();
                     let mut removed = 0;
                     let count = records.len();
                     for record in records {
@@ -147,6 +156,15 @@ pub(crate) struct Record {
     directory: (u64, u64),
     gitfile: (u64, u64),
     gitdata: String,
+    #[serde(default)]
+    repository: Option<(u64, u64)>,
+    /// The original branch remains the only one eligible for automatic cleanup.
+    #[serde(default)]
+    last_branch: Option<String>,
+    #[serde(default)]
+    pub(super) submodules: crate::Submodules,
+    #[serde(default)]
+    setup_pending: bool,
 }
 
 fn identity(path: &Path) -> Option<(u64, u64)> {
@@ -175,6 +193,10 @@ impl Record {
             directory: identity(path)?,
             gitfile: identity(&git)?,
             gitdata: fs::read_to_string(git).ok()?,
+            repository: workspace::git_common_directory(repo).and_then(|root| identity(&root)),
+            last_branch: None,
+            submodules: crate::Submodules::Skip,
+            setup_pending: false,
         })
     }
 
@@ -207,7 +229,8 @@ impl Record {
         let Ok(t) = e.thread(self.owner) else {
             return (rule("cleanup-deleted") == "true" && self.unused(e)).then(keep);
         };
-        if t.project != project
+        if self.setup_pending
+            || t.project != project
             || t.cwd != *root
             || t.unsent
             || t.running
@@ -269,6 +292,14 @@ impl Record {
                 self.policy(&e).as_ref() == Some(&policy),
                 "Cleanup policy or checkout changed."
             );
+            self.verify_checkout()?;
+            if let Some(record) = e.db.worktree_at(path)? {
+                ensure!(
+                    record.candidate.id == self.candidate.id,
+                    "Worktree changed."
+                );
+                record.remember_branch(&e, &self.candidate.branch)?;
+            }
             e.removing_worktrees.insert(path.clone());
             e.busy.insert(self.owner, path.clone());
         }
@@ -288,17 +319,12 @@ impl Record {
         e.busy.remove(&self.owner);
         e.removing_worktrees.remove(path);
         result?;
-        if let Ok(t) = e.thread(self.owner)
-            && t.cwd == *path
-        {
-            let mut t = t.clone();
-            t.cwd = self.repo.clone();
-            t.clear_sessions();
-            t.checkpoints.clear();
-            t.latest_turn = None;
-            e.save(t, None)?;
+        // Keep the branch and worktree binding of a retained conversation. A
+        // future send must never silently switch it into the main checkout.
+        if !e.state.threads.iter().any(|t| t.cwd == *path) {
+            e.db.forget_worktree(self.candidate.id)?;
         }
-        e.db.forget_worktree(self.candidate.id)
+        Ok(())
     }
 
     fn check(&self, policy: &str) -> Result<()> {

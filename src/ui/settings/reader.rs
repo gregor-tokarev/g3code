@@ -158,6 +158,9 @@ impl Workspace {
         };
         let project = self.project_name(t.project);
         let thread = Self::chat_title(t).trim();
+        if self.popout.is_some() && !thread.is_empty() {
+            return thread.to_owned();
+        }
         if !self.pref_on("reader-title", false) {
             return if thread.is_empty() {
                 "G3 Code".into()

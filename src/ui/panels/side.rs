@@ -126,6 +126,11 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn thread_drop_owner(&self, at: Point<Pixels>) -> Option<Id> {
+        self.desktop_drop_owner(at)
+            .filter(|owner| !self.answer_drafts.contains_key(owner))
+    }
+
+    pub(in crate::ui) fn desktop_drop_owner(&self, at: Point<Pixels>) -> Option<Id> {
         if !self.loaded
             || self.welcome
             || self.settings.is_some()
@@ -133,6 +138,7 @@ impl Workspace {
             || self.inbox.is_some()
             || self.media.is_some()
             || self.removing_image.is_some()
+            || self.attachment_transfers.previewing()
             || self.html_expanded.is_some()
             || self.sidebar_drawer
             || self.menu.is_some()
@@ -150,9 +156,13 @@ impl Workspace {
         }
         let t = self.current()?;
         (t.section != Section::Archived
+            && !self.popouts.contains(t.id)
             && !self.queue_saving(t.id)
             && self.composer_bounds.get().contains(&at))
-        .then(|| self.queue_owner(t.id))
+        .then(|| {
+            self.answer_for(t.id)
+                .unwrap_or_else(|| self.queue_owner(t.id))
+        })
     }
 
     pub(in crate::ui) fn reply_context(
@@ -161,6 +171,9 @@ impl Workspace {
     ) -> Option<(&[Message], &ScrollHandle, &Entity<TextareaState>)> {
         if self.selected == Some(id) {
             return Some((&self.messages, &self.timeline, &self.composer));
+        }
+        if let Some(draft) = self.answer_drafts.get(&id) {
+            return Some((&self.messages, &self.timeline, &draft.input));
         }
         if let Some(input) = self.queue.input(id) {
             return Some((&self.messages, &self.timeline, input));
@@ -478,7 +491,9 @@ impl Workspace {
                 })
         };
         self.panel_state.tabs.retain(|panel| *panel != tab);
-        self.panel_state.tab_order.retain(|(panel, _)| *panel != tab);
+        self.panel_state
+            .tab_order
+            .retain(|(panel, _)| *panel != tab);
         if active {
             self.activate_neighbor_tab(next);
         }
@@ -675,6 +690,11 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn send_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.panel_state.side.as_ref().map(|side| side.id)
+            && self.waiting_for_attachments(id, cx)
+        {
+            return;
+        }
         let Some(side) = &self.panel_state.side else {
             return;
         };
@@ -739,6 +759,7 @@ impl Workspace {
         };
         let text = self.reply_prompt(id, &text);
         let prompt = api::Prompt {
+            readable_threads: self.readable_threads(id, cx),
             agent_origin: false,
             id: Id::new_v4(),
             text: text.clone(),
@@ -1149,7 +1170,7 @@ impl Workspace {
         // parent. send_side still checks the provider before submission.
         let show_model =
             self.has_composer_model(t, selection) || self.retained_unavailable_choice(t, selection);
-        let input = composer::rich::editor(&side.input)
+        let input = composer::rich::editor(&side.input, self.state.environment_id)
             .relative()
             .min_h(px(50.))
             .mx(px(-2.))
@@ -1192,7 +1213,7 @@ impl Workspace {
                             if token.token().id().starts_with("skill:") {
                                 return composer::skill::chip(token, hovered_skill, cx);
                             }
-                            composer::reference::chip(token, root.as_deref(), cx)
+                            composer::reference::chip(token, root.as_deref(), &context, id, cx)
                                 .or_else(|| Self::thread_token(token, &context, cx))
                                 .or_else(|| Self::image_token(token, &images, cx))
                                 .or_else(|| Self::quote_token(token, editing_quote.as_ref(), cx))
@@ -1367,7 +1388,9 @@ impl Workspace {
             .border_color(self.edge())
             .map(|s| self.thread_drop_surface(s, id));
         if !resting {
-            composer = composer.children(self.attachment_row(id, files, phone, cx));
+            composer = composer
+                .children(self.upload_progress(id, cx))
+                .children(self.attachment_row(id, files, phone, cx));
             if phone {
                 composer = composer.pt(px(6.));
             }

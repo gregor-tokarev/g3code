@@ -1,6 +1,8 @@
 use super::*;
 use std::{cell::Cell, rc::Rc};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+mod hosts;
+use hosts::MachineChoice;
 
 fn fold(value: &str) -> String {
     value
@@ -16,6 +18,8 @@ pub(super) struct ProjectMenu {
     pub(super) trigger: std::cell::OnceCell<FocusHandle>,
     pub(super) results: std::cell::OnceCell<FocusHandle>,
     pub(super) details: HashMap<Id, String>,
+    pub(super) projects: HashMap<Id, menus::ScopeProject>,
+    pub(super) machines: Vec<MachineChoice>,
     placement: Rc<Cell<Placement>>,
 }
 
@@ -162,21 +166,11 @@ impl Workspace {
             })
     }
 
-    pub(super) fn project_scopes(&self) -> Vec<(Option<Id>, &str)> {
-        // The settings list is alphabetical, independent of sidebar sort or pin state.
-        let mut entries = vec![(None, "All projects")];
-        if self.has_scratch_project() {
-            entries.push((Some(Id::nil()), self.scratch_project_name()));
-        }
-        entries.extend(
-            self.state
-                .projects
-                .iter()
-                .filter(|p| self.project_group_id(p.id) == p.id)
-                .map(|p| (Some(p.id), self.group_label(p.id))),
-        );
-        entries[1..].sort_by_cached_key(|(_, name)| fold(name));
-        entries
+    pub(super) fn settings_project_label<'a>(&'a self, id: Id, cx: &'a App) -> &'a str {
+        self.group_label_on(
+            id,
+            std::iter::once(self).chain(self.other_hosts(cx).into_iter().map(|(_, w)| w)),
+        )
     }
 
     pub(super) fn open_project_scope(
@@ -185,37 +179,71 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let projects = self.project_scopes();
+        let projects = self.settings_projects(cx);
         let mut counts = HashMap::new();
-        for (_, label) in projects.iter().skip(1) {
+        for (_, _, label) in &projects {
             *counts.entry(*label).or_insert(0usize) += 1;
         }
         let mut details = HashMap::new();
-        let mut options = Vec::with_capacity(projects.len());
-        let mut ids = Vec::with_capacity(projects.len());
-        for (id, label) in projects {
-            options.push(label.to_owned());
-            ids.push(id);
-            let Some(id) = id else { continue };
+        let mut targets = HashMap::new();
+        let mut options = vec!["All projects".to_owned()];
+        let mut ids = vec![None];
+        let mut entries = vec![(None, options[0].clone(), fold(&options[0]))];
+        let peers = self.other_hosts(cx);
+        let multiple_hosts = !peers.is_empty();
+        for (target, owner, label) in projects {
+            let id = target.id;
+            let key = target.key;
+            let Some(project) = owner.settings_project(id) else {
+                continue;
+            };
+            let path = project.path.to_string_lossy();
+            let machine = owner.desktop_host_name(cx);
+            let archived = owner.project_archived(id);
             let mut parts = Vec::new();
-            if self.project_archived(id) {
+            if target.host.is_some() && !owner.can_edit_machine() {
+                parts.push("Read only".into());
+            }
+            if archived {
                 parts.push("Archived".to_owned());
             }
-            if counts[label] > 1
-                && let Some(project) = self.settings_project(id)
-            {
-                parts.push(self.machine().to_owned());
-                if !project.path.as_os_str().is_empty() {
-                    parts.push(project.path.display().to_string());
-                }
+            if counts[label] > 1 || target.host.is_some() {
+                parts.push(machine.clone());
+            }
+            if (multiple_hosts || counts[label] > 1) && !path.is_empty() {
+                parts.push(path.to_string());
             }
             if !parts.is_empty() {
-                details.insert(id, parts.join(" · "));
+                details.insert(key, parts.join(" · "));
             }
+            let mut query = format!(
+                "{label} {machine} {path} {id} {}",
+                if archived { "Archived" } else { "" }
+            );
+            if !self.preferences.this_machine && !self.machine_only_page() {
+                for &(_, peer) in &peers {
+                    if peer.host_id != owner.host_id
+                        && let Some(pid) = peer.project_for_scope(key)
+                        && let Some(p) = peer.settings_project(pid)
+                    {
+                        query.push_str(&format!(
+                            " {} {} {pid}",
+                            peer.desktop_host_name(cx),
+                            p.path.display()
+                        ));
+                    }
+                }
+            }
+            let query = fold(&query);
+            options.push(label.to_owned());
+            ids.push(Some(key));
+            targets.insert(key, target);
+            entries.push((Some(key), label.to_owned(), query));
         }
+        self.preferences.project_menu.projects = targets;
         let index = ids
             .iter()
-            .position(|id| *id == self.preferences.scope.map(|id| self.project_group_id(id)))
+            .position(|id| *id == self.project_scope_key())
             .unwrap_or_default();
         let searchable = ProjectMenu::searchable(ids.len());
         self.preferences.project_menu.place(trigger, window);
@@ -238,36 +266,6 @@ impl Workspace {
             self.preferences.phone,
         );
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
-        let paths = self
-            .state
-            .projects
-            .iter()
-            .map(|p| (p.id, &p.path))
-            .collect::<HashMap<_, _>>();
-        let picker = self.preferences.picker.as_ref().unwrap();
-        let entries = picker
-            .options
-            .iter()
-            .zip(&self.preferences.scope_ids)
-            .map(|(name, id)| {
-                let detail = id
-                    .and_then(|id| self.preferences.project_menu.details.get(&id))
-                    .map_or("", String::as_str);
-                // A path is searchable even when only duplicate names display it.
-                let path = id
-                    .and_then(|id| paths.get(&id))
-                    .map(|p| p.to_string_lossy())
-                    .unwrap_or_default();
-                let query = fold(&format!(
-                    "{} {} {} {}",
-                    name,
-                    detail,
-                    path,
-                    id.map_or_else(|| "all".to_string(), |id| id.to_string())
-                ));
-                (*id, name.clone(), query)
-            })
-            .collect::<Vec<_>>();
         cx.subscribe(&input, move |this, field, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change)
                 || this.preferences.project_menu.search.as_ref() != Some(&field)

@@ -1,10 +1,18 @@
-// The sidebar filters conversations in place and clears when opening a result.
-// Its query survives opening an unrelated palette or the in-thread Find bar.
+// A search stays mounted while the user compares the matching conversations.
+// Focusing an empty field shows the recent searches in place of the thread list.
 use super::*;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
+mod hosts;
 mod ranking;
+pub(in crate::ui) use hosts::Matches;
+
+pub(in crate::ui) struct SearchCarry {
+    query: SharedString,
+    selected: Option<(EntityId, Id)>,
+    history: Vec<String>,
+}
 
 fn save_json(path: &std::path::Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
@@ -23,20 +31,19 @@ pub(super) struct ThreadSearch {
     pub usage: ranking::Usage,
     compact: bool,
     drawer_open: bool,
-    selected: Option<Id>,
-    hits: Vec<MessageMatch>,
+    selected: Option<(EntityId, Id)>,
+    matches: Matches,
+    routes: HashMap<u64, hosts::Destination>,
     search: Option<Task<()>>,
-    request: Option<u64>,
-    error: bool,
     pub(super) scroll: ScrollHandle,
     history: Vec<String>,
     history_file: PathBuf,
-    history_trigger: FocusHandle,
+    clear_history: FocusHandle,
     clear: FocusHandle,
     history_cursor: Option<usize>,
-    history_nav: menus::MenuNavigation,
+    history_in_toolbar: bool,
+
     history_scroll: ScrollHandle,
-    anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 pub(super) fn fold(text: &str) -> String {
@@ -47,37 +54,74 @@ pub(super) fn fold(text: &str) -> String {
 }
 
 impl ThreadSearch {
+    pub(in crate::ui) fn carry(&self) -> SearchCarry {
+        SearchCarry {
+            query: self.cached_value.clone(),
+            selected: self.selected,
+            history: self.history.clone(),
+        }
+    }
+
+    pub(in crate::ui) fn restore(
+        &mut self,
+        carry: SearchCarry,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        self.history = carry.history;
+        if self.cached_value != carry.query {
+            self.cached_value = carry.query;
+            self.input
+                .update(cx, |q, cx| q.set_value(self.cached_value.clone(), w, cx));
+        }
+        self.changed(self.cached_value.trim().to_string(), cx);
+        self.selected = carry.selected;
+    }
+
     pub(in crate::ui) fn fingerprint(&self, window: &Window) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.cached_value.hash(&mut h);
         self.input_focus.is_focused(window).hash(&mut h);
-        self.history_trigger.is_focused(window).hash(&mut h);
+        self.clear_history.is_focused(window).hash(&mut h);
         self.clear.is_focused(window).hash(&mut h);
         self.compact.hash(&mut h);
         self.drawer_open.hash(&mut h);
         self.selected.hash(&mut h);
-        self.hits.len().hash(&mut h);
-        self.request.hash(&mut h);
-        self.error.hash(&mut h);
+        self.matches.hits.len().hash(&mut h);
+        self.matches.pending.len().hash(&mut h);
+        self.matches.failed.hash(&mut h);
+        self.search.is_some().hash(&mut h);
         self.history.len().hash(&mut h);
         self.history_cursor.hash(&mut h);
+        self.history_in_toolbar.hash(&mut h);
         h.finish()
     }
 
-    pub(super) fn history_open(&self) -> bool {
-        self.history_cursor.is_some()
+    pub(super) fn show_history(&self, w: &Window) -> bool {
+        !self.history.is_empty()
+            && self.cached_value.trim().is_empty()
+            && (self.input_focus.is_focused(w)
+                || self.clear_history.is_focused(w)
+                || self.history_in_toolbar)
     }
 
     pub fn new(client: &Client, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let input_focus = input.read(cx).focus_handle(cx);
+        let clear_history = cx.focus_handle().tab_stop(true);
+        for focus in [&input_focus, &clear_history] {
+            cx.on_focus(focus, window, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(focus, window, |this, w, cx| {
+                this.update_history_focus(w, cx)
+            })
+            .detach();
+        }
         cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let value = input.read(cx).value();
                 this.thread_search.cached_value = value.clone();
-                this.thread_search
-                    .changed(value.trim().to_owned(), cx);
+                this.thread_search.changed(value.trim().to_owned(), cx);
             }
             cx.notify();
         })
@@ -94,23 +138,28 @@ impl ThreadSearch {
             input,
             input_focus,
             cached_value: SharedString::default(),
-            usage: ranking::Usage::load(dir.join("thread-visits.json")),
+            usage: ranking::Usage::load(if client.remote {
+                client
+                    .local_state_path("thread-visits")
+                    .with_extension("json")
+            } else {
+                dir.join("thread-visits.json")
+            }),
             compact: window.viewport_size().width < px(768.),
             drawer_open: false,
             selected: None,
-            hits: vec![],
+            matches: Matches::default(),
+            routes: HashMap::new(),
             search: None,
-            request: None,
-            error: false,
             scroll: Default::default(),
             history,
             history_file,
-            history_trigger: cx.focus_handle().tab_stop(true),
+            clear_history,
             clear: cx.focus_handle().tab_stop(true),
             history_cursor: None,
-            history_nav: Default::default(),
+            history_in_toolbar: false,
+
             history_scroll: Default::default(),
-            anchor: Default::default(),
         }
     }
 
@@ -118,9 +167,7 @@ impl ThreadSearch {
         let state = self;
         state.selected = None;
         state.history_cursor = None;
-        state.hits.clear();
-        state.error = false;
-        state.request = None;
+        state.matches = Matches::default();
         state.scroll.set_offset(Point::default());
         state.search = (!query.is_empty()).then(|| {
             cx.spawn(async move |weak, cx| {
@@ -131,31 +178,12 @@ impl ThreadSearch {
                     if this.thread_search.input.read(cx).value().trim() != query {
                         return;
                     }
-                    let request = this.client.send(Request::SearchMessages(query)).ok();
-                    this.thread_search.request = request;
-                    this.thread_search.error = request.is_none();
+                    this.thread_search.matches = this.start_message_search(query, false, cx);
                     this.thread_search.search = None;
                     cx.notify();
                 });
             })
         });
-    }
-
-    pub fn receive(&mut self, serial: Option<u64>, event: &api::Event, threads: &[Thread]) -> bool {
-        if matches!(event, api::Event::Disconnected(_)) && self.request.take().is_some() {
-            self.error = true;
-        }
-        if serial.is_none() || serial != self.request {
-            return matches!(event, api::Event::MessageMatches(..));
-        }
-        self.request = None;
-        if let api::Event::MessageMatches(_, hits) = event {
-            self.hits.clone_from(hits);
-            self.usage.rank_messages(&mut self.hits, threads, None);
-        } else {
-            self.error = true;
-        }
-        true
     }
 
     pub fn active(&self, _cx: &App) -> bool {
@@ -186,14 +214,6 @@ impl ThreadSearch {
         save_json(&self.history_file, &self.history)
     }
 
-    fn clear_query(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
-        self.cached_value = SharedString::default();
-        self.changed(String::new(), cx);
-        self.input.update(cx, |i, cx| {
-            i.set_value("", w, cx);
-        });
-    }
-
     fn replace(&mut self, value: String, w: &mut Window, cx: &mut Context<Workspace>) {
         // Programmatic input changes need the same reset as typed queries.
         self.cached_value = value.clone().into();
@@ -206,11 +226,31 @@ impl ThreadSearch {
 }
 
 struct ResultRow<'a> {
+    owner: &'a Workspace,
     thread: &'a Thread,
     matched: Option<&'a MessageMatch>,
 }
 
 impl Workspace {
+    pub(in crate::ui) fn update_history_focus(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let state = &mut self.thread_search;
+        state.history_in_toolbar = !state.history.is_empty()
+            && state.cached_value.trim().is_empty()
+            && (self.area_focus.project_filter.is_focused(w)
+                || self.area_focus.navigation["square-pen"].is_focused(w));
+        if !state.show_history(w) {
+            state.history_cursor = None;
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn refresh_thread_search(&mut self, cx: &mut Context<Self>) {
+        if self.thread_search.active(cx) {
+            let query = self.thread_search.cached_value.trim().to_owned();
+            self.thread_search.changed(query, cx);
+        }
+    }
+
     // Crossing the desktop breakpoint remounts Search. The drawer has its
     // own visibility preference, independent of the full-width sidebar.
     pub(super) fn update_sidebar_layout(
@@ -239,9 +279,8 @@ impl Workspace {
         self.thread_hint = Default::default();
         if !self.sidebar_drawer
             && (state.input_focus.is_focused(window)
-                || state.history_trigger.is_focused(window)
-                || state.clear.is_focused(window)
-                || state.history_cursor.is_some())
+                || state.clear_history.is_focused(window)
+                || state.clear.is_focused(window))
         {
             self.focus.focus(window, cx);
         }
@@ -254,7 +293,7 @@ impl Workspace {
         }
     }
 
-    fn sidebar_matches(&self, _cx: &App) -> Vec<ResultRow<'_>> {
+    fn sidebar_matches<'a>(&'a self, cx: &'a App) -> Vec<ResultRow<'a>> {
         let state = &self.thread_search;
         let query = fold(state.cached_value.trim());
         if query.is_empty() {
@@ -264,63 +303,81 @@ impl Workspace {
         let mut content = HashMap::new();
         let filter = menus::PaletteQuery::thread_filter(&query);
         let mut misses = Vec::new();
-        for t in self.state.threads.iter().filter(|t| {
-            !t.unsent
-                && !t.side_chat
-                && t.section != Section::Archived
-                && self.in_project_scope(t.project)
-        }) {
-            content.insert(t.id, t);
-            let title = fold(&t.title);
-            let mut fields = Vec::new();
-            if let Some(project) = t.project {
-                fields.push(fold(self.group_label(project)));
-            }
-            if let Some(branch) = self.thread_branch(t) {
-                fields.push(fold(branch));
-            }
-            for p in &t.linked_pulls {
-                fields.push(fold(&format!(
-                    "#{} {} {}",
-                    p.number, p.title, p.head_ref_name
-                )));
-            }
-            if let Some(score) = filter.score(&title, &fields, false) {
-                titles.push((score, t));
-            } else if filter.matches_thread_id(t.id) {
-                titles.push((600, t));
-            } else {
-                misses.push((t, title, fields));
+        let owners = self
+            .search_hosts(cx)
+            .into_iter()
+            .filter(|owner| owner.sidebar_visible())
+            .collect::<Vec<_>>();
+        let listed = |owner: &'a Workspace| {
+            owner.state.threads.iter().filter(move |t| {
+                !t.unsent
+                    && !t.side_chat
+                    && t.section != Section::Archived
+                    && self.in_owner_scope(owner, t.project)
+            })
+        };
+        let hidden =
+            sidebar::moved_copies(owners.iter().flat_map(|&o| listed(o).map(move |t| (o, t))));
+        for &owner in &owners {
+            let host = (owners.len() > 1).then(|| fold(&owner.desktop_host_name(cx)));
+            for t in listed(owner).filter(|t| !hidden.contains(&(owner.host_id, t.id))) {
+                content.insert((owner.host_id, t.id), (owner, t));
+                let title = fold(&t.title);
+                let mut fields = Vec::new();
+                if let Some(project) = t.project {
+                    fields.push(fold(owner.group_label(project)));
+                }
+                if let Some(host) = &host {
+                    fields.push(host.clone());
+                }
+                if let Some(branch) = owner.thread_branch(t) {
+                    fields.push(fold(branch));
+                }
+                for p in &t.linked_pulls {
+                    fields.push(fold(&format!(
+                        "#{} {} {}",
+                        p.number, p.title, p.head_ref_name
+                    )));
+                }
+                if let Some(score) = filter.score(&title, &fields, false) {
+                    titles.push((score, owner, t));
+                } else if filter.matches_thread_id(t.id) {
+                    titles.push((600, owner, t));
+                } else {
+                    misses.push((owner, t, title, fields));
+                }
             }
         }
         let typos = titles.is_empty();
         let interior = !query.starts_with('"') && query.chars().count() >= 4;
-        for (t, title, fields) in misses {
+        for (owner, t, title, fields) in misses {
             if typos && let Some(score) = filter.score(&title, &fields, true) {
-                titles.push((score, t));
+                titles.push((score, owner, t));
             } else if interior && title.contains(&query) {
-                titles.push((300, t));
+                titles.push((300, owner, t));
             }
         }
-        // Only exclude titles that fit in the list from the message results.
         let time = now();
-        titles.sort_by_cached_key(|(score, t)| {
-            std::cmp::Reverse(state.usage.title_key(t, *score, time, None))
+        titles.sort_by_cached_key(|(score, owner, t)| {
+            std::cmp::Reverse(owner.thread_search.usage.title_key(t, *score, time, None))
         });
         titles.truncate(50);
-        for (_, t) in &titles {
-            content.remove(&t.id);
+        for (_, owner, t) in &titles {
+            content.remove(&(owner.host_id, t.id));
         }
         titles
             .into_iter()
-            .map(|(_, thread)| ResultRow {
+            .map(|(_, owner, thread)| ResultRow {
+                owner,
                 thread,
                 matched: None,
             })
-            .chain(state.hits.iter().filter_map(|m| {
+            .chain(state.matches.hits.iter().filter_map(|hit| {
+                let (owner, thread) = *content.get(&(hit.host, hit.message.thread))?;
                 Some(ResultRow {
-                    thread: *content.get(&m.thread)?,
-                    matched: Some(m),
+                    owner,
+                    thread,
+                    matched: Some(&hit.message),
                 })
             }))
             .collect()
@@ -328,15 +385,21 @@ impl Workspace {
 
     fn choose_search_thread(
         &mut self,
+        host: EntityId,
         id: Id,
-        hit: Option<(Id, String)>,
+        hit: Option<MessageMatch>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.thread_search.remember(cx);
-        self.thread_search.clear_query(w, cx);
-        if let Some((message, query)) = hit {
-            self.open_message_match(id, message, query, w, cx);
+        self.thread_search.selected = Some((host, id));
+        if host != self.host_id {
+            let action = hit.map_or(Act::HostThread(host, id), |m| {
+                Act::HostMatch(host, Box::new(m))
+            });
+            self.act(action, w, cx);
+        } else if let Some(hit) = hit {
+            self.open_message_match(id, hit.message, hit.query, w, cx);
         } else {
             self.act(Act::Open(id), w, cx);
         }
@@ -382,18 +445,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_search_history(&mut self, start: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let state = &mut self.thread_search;
-        state.history_nav = Default::default();
-        state.history_cursor = Some(start);
-        state.history_scroll.set_offset(Point::default());
-        if start == state.history.len() {
-            state.history_scroll.scroll_to_item(start);
-        }
-        self.focus.focus(w, cx);
-        cx.notify();
-    }
-
     pub(super) fn sidebar_search_key(
         &mut self,
         k: &Keystroke,
@@ -410,71 +461,55 @@ impl Workspace {
         if self.input_menu_key(key, &self.thread_search.input.clone(), w, cx) {
             return true;
         }
-        if self.thread_search.history_open() {
-            match self.bound_command(&shortcuts::chord(k), w, cx) {
-                // The history popup owns its keyboard session. Global
-                // dialogs replace it, while panel shortcuts stay inactive.
-                Some("palette.open" | "settings.open") => {
-                    self.thread_search.history_cursor = None;
-                    return false;
-                }
-                Some("rightPanel.toggle" | "rightPanel.toggleMaximized") => return true,
-                _ => {}
-            }
-        }
         let state = &mut self.thread_search;
-        if let Some(pos) = state.history_cursor {
-            let labels = state
-                .history
-                .iter()
-                .map(String::as_str)
-                .chain(["Clear search history"])
-                .collect::<Vec<_>>();
-            if let Some(next) = state.history_nav.next(k, pos, &labels) {
-                state.history_cursor = Some(next);
-                if next < labels.len() {
-                    state.history_scroll.scroll_to_item(next);
-                }
-            } else {
-                match key {
-                    "tab" if !k.modifiers.shift => {
-                        // Forward Tab continues after the trigger. Dismissing
-                        // or going backwards restores the search input.
-                        state.history_cursor = None;
-                        state.history_trigger.focus(w, cx);
-                        w.focus_next(cx);
-                    }
-                    "escape" | "tab" => {
-                        state.history_cursor = None;
-                        state.input.update(cx, |s, cx| s.focus(w, cx));
-                    }
-                    "enter" | "space" if pos < labels.len() => self.recent_action(pos, w, cx),
-                    _ => return false,
-                }
-            }
-            cx.notify();
-            return true;
-        }
-        let recent = state.history_trigger.is_focused(w);
         let clear = state.clear.is_focused(w);
-        if (recent || clear) && !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform {
-            match key {
-                "tab" if k.modifiers.shift && (recent || state.history.is_empty()) => {
-                    state.input.update(cx, |input, cx| {
-                        input.focus(w, cx);
-                        input.select_all(w, cx);
-                    });
+        let clear_history = state.clear_history.is_focused(w);
+        if key == "tab"
+            && state.show_history(w)
+            && !k.modifiers.control
+            && !k.modifiers.platform
+            && !k.modifiers.alt
+        {
+            let mut order = vec![&state.input_focus];
+            if self.area_focus.project_filter.is_rendered(w) {
+                order.push(&self.area_focus.project_filter);
+            }
+            order.extend([
+                &self.area_focus.navigation["square-pen"],
+                &state.clear_history,
+            ]);
+            if let Some(i) = order.iter().position(|h| h.is_focused(w)) {
+                if k.modifiers.shift && i == 0 {
+                    w.focus_prev(cx);
+                } else if k.modifiers.shift {
+                    order[i - 1].focus(w, cx);
+                } else if let Some(next) = order.get(i + 1) {
+                    next.focus(w, cx);
+                } else {
+                    w.focus_next(cx);
                 }
-                "tab" if k.modifiers.shift => w.focus_prev(cx),
+                cx.notify();
+                return true;
+            }
+        }
+        if (clear || clear_history)
+            && !k.modifiers.control
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+        {
+            match key {
+                "tab" if k.modifiers.shift => {
+                    state.input.update(cx, |input, cx| input.focus(w, cx))
+                }
                 "tab" => w.focus_next(cx),
+                "escape" => self.focus.focus(w, cx),
                 "enter" | "space" if clear => {
                     state.remember(cx);
                     state.replace(String::new(), w, cx);
                 }
-                "enter" | "space" | "down" if recent => self.open_search_history(0, w, cx),
-                "up" if recent => {
-                    let last = state.history.len();
-                    self.open_search_history(last, w, cx);
+                "enter" | "space" => {
+                    let count = state.history.len();
+                    self.recent_action(count, w, cx);
                 }
                 _ => return false,
             }
@@ -484,6 +519,29 @@ impl Workspace {
         let input = state.input.read(cx);
         if !input.focus_handle(cx).is_focused(w) || input.is_composing() {
             return false;
+        }
+        if state.show_history(w) {
+            let count = state.history.len();
+            match key {
+                "escape" => self.focus.focus(w, cx),
+                "down" | "up" => {
+                    let index = match (key, state.history_cursor) {
+                        ("down", None) => 0,
+                        ("down", Some(i)) => (i + 1) % count,
+                        (_, i) => (i.unwrap_or(0) + count - 1) % count,
+                    };
+                    state.history_cursor = Some(index);
+                    state.history_scroll.scroll_to_item(index);
+                }
+                "enter" => {
+                    if let Some(index) = state.history_cursor {
+                        self.recent_action(index, w, cx);
+                    }
+                }
+                _ => return false,
+            }
+            cx.notify();
+            return true;
         }
         match key {
             "escape" if state.active(cx) => {
@@ -499,19 +557,23 @@ impl Workspace {
                 }
                 let index = rows
                     .iter()
-                    .position(|r| Some(r.thread.id) == self.thread_search.selected)
+                    .position(|r| {
+                        Some((r.owner.host_id, r.thread.id)) == self.thread_search.selected
+                    })
                     .unwrap_or_default();
                 if key == "enter" {
                     let item = &rows[index];
                     self.choose_search_thread(
+                        item.owner.host_id,
                         item.thread.id,
-                        item.matched.map(|m| (m.message, m.query.clone())),
+                        item.matched.cloned(),
                         w,
                         cx,
                     );
                 } else {
                     let idx = (index + if key == "down" { 1 } else { rows.len() - 1 }) % rows.len();
-                    self.thread_search.selected = Some(rows[idx].thread.id);
+                    self.thread_search.selected =
+                        Some((rows[idx].owner.host_id, rows[idx].thread.id));
                     self.thread_search.scroll.scroll_to_item(idx);
                 }
             }
@@ -523,9 +585,7 @@ impl Workspace {
 
     pub(super) fn thread_search_box(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let state = &self.thread_search;
-        let focused = state.input_focus.is_focused(w)
-            || state.history_trigger.is_focused(w)
-            || state.clear.is_focused(w);
+        let focused = state.input_focus.is_focused(w) || state.clear.is_focused(w);
         let bg = self.scheme_color(
             "over",
             rgb(if self.state.options.light {
@@ -536,8 +596,6 @@ impl Workspace {
                 0x161616
             }),
         );
-        let history = state.history_cursor.is_some();
-        let anchor = state.anchor.clone();
         row()
             .id("thread-search")
             .flex_1()
@@ -550,10 +608,7 @@ impl Workspace {
             .text_color(self.dim())
             .cursor_text()
             .hover(move |s| s.bg(bg))
-            .when(
-                focused || (history && anchor.get().contains(&w.mouse_position())),
-                |s| s.bg(bg),
-            )
+            .when(focused, |s| s.bg(bg))
             .when(focused, |s| {
                 s.shadow(vec![BoxShadow {
                     color: self
@@ -600,42 +655,6 @@ impl Workspace {
                             .w_full(),
                     ),
             )
-            .when(!state.history.is_empty(), |s| {
-                s.child(
-                    row()
-                        .id("recent-searches")
-                        .track_focus(&state.history_trigger)
-                        .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
-                        .relative()
-                        .flex_none()
-                        .size(px(20.))
-                        .rounded(px(4.))
-                        .justify_center()
-                        .cursor_pointer()
-                        .aria_label("Recent searches")
-                        .when(history, |s| s.bg(self.over()).text_color(self.fg()))
-                        .hover(|s| s.bg(self.over()))
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.open_search_history(usize::MAX, w, cx);
-                        }))
-                        .child(
-                            canvas(
-                                move |bounds, w, _| {
-                                    // Resizing a drawer moves the trigger after
-                                    // we have already positioned its popup.
-                                    if anchor.replace(bounds) != bounds && history {
-                                        w.on_next_frame(|w, _| w.refresh());
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                        .child(icon("history").size(px(12.))),
-                )
-            })
             .when(state.active(cx), |s| {
                 s.child(
                     row()
@@ -660,139 +679,99 @@ impl Workspace {
             })
     }
 
-    pub(super) fn thread_history_popup(&self, w: &Window, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn recent_search_rows(&self, cx: &Context<Self>) -> Stateful<Div> {
         let state = &self.thread_search;
-        let current = state.history_cursor?;
-        let anchor = state.anchor.get();
-        let top = anchor.bottom() + px(4.);
-        let viewport = w.viewport_size();
-        let narrow = viewport.width < px(640.);
-        let font_size = px(if narrow { 16. } else { 14. });
-        let row_height = px(if narrow { 32. } else { 28. });
-        let max_height = (viewport.height - top - px(3.)).max(px(0.));
-        let scroll = row_height * (state.history.len() + 1) as f32 + px(19.) > max_height;
-        let labels = state
-            .history
-            .iter()
-            .map(String::as_str)
-            .chain(["Clear search history"]);
-        // The popup is measured before the workspace applies its font.
-        let mut style = w.text_style();
-        style.font_family = self
-            .preference(
-                "interface-font",
-                if cfg!(target_os = "macos") {
-                    ".SystemUIFont"
-                } else {
-                    "Inter Variable"
-                },
-            )
-            .to_owned()
-            .into();
-        let width = labels
-            .clone()
-            .map(|label| {
-                let run = style.to_run(label.len());
-                let text = label.replace(['\r', '\n'], " ");
-                let line = w
-                    .text_system()
-                    .shape_line(text.into(), font_size, &[run], None);
-                line.width.ceil() + px(if scroll { 32. } else { 26. })
-            })
-            .fold(px(160.), Pixels::max)
-            .min((viewport.width - px(32.)).max(px(0.)));
-        let left = if anchor.right() >= width + px(5.) {
-            anchor.right() - width
-        } else if anchor.left() + width + px(5.) <= viewport.width {
-            anchor.left()
-        } else {
-            px(5.)
-        };
-        let mut popup = col()
-            .id("query-history")
-            .w_full()
-            .text_size(font_size)
-            .max_h(max_height)
-            .track_scroll(&state.history_scroll)
+        let count = state.history.len();
+        let hover = self.sidebar_hover();
+        let mut list = col()
+            .id("recent-searches")
+            .aria_label("Recent searches")
+            .flex_1()
+            .min_h_0()
+            .gap(px(1.))
+            .px(px(8.))
             .overflow_y_scroll()
-            .p(px(4.))
-            .when(scroll, |s| s.pr(px(10.)))
-            .bg(self.surface())
-            .border_1()
-            .border_color(self.fg().opacity(0.12))
-            .rounded(px(8.))
-            .shadow_lg()
-            .on_click(|_, _, cx| cx.stop_propagation());
-        for (idx, query) in labels.enumerate() {
-            let clear = idx == state.history.len();
-            popup = popup.child(
-                col()
+            .track_scroll(&state.history_scroll);
+        for (idx, query) in state.history.iter().enumerate() {
+            let selected = state.history_cursor == Some(idx);
+            list = list.child(
+                row()
+                    .id(("recent", idx))
+                    .w_full()
                     .flex_none()
-                    .when(clear, |s| {
-                        s.child(div().my(px(4.)).mx(px(8.)).h(px(1.)).bg(self.edge()))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(if selected {
+                        self.fg()
+                    } else {
+                        self.fg().opacity(0.78)
                     })
+                    .when(selected, |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.thread_search.history_cursor != Some(idx) {
+                            this.thread_search.history_cursor = Some(idx);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, w, cx| this.recent_action(idx, w, cx)))
                     .child(
-                        row()
-                            .id(("recent", idx))
-                            .flex_none()
-                            .h(row_height)
-                            .rounded(px(4.))
-                            .px(px(8.))
-                            .cursor_pointer()
-                            .when(idx == current, |s| s.bg(self.over()))
-                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.thread_search.history_cursor != Some(idx) {
-                                    this.thread_search.history_cursor = Some(idx);
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.recent_action(idx, w, cx);
-                            }))
-                            .child(div().min_w_0().truncate().child(query.to_owned())),
-                    ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(broadcast::label(query.clone(), cx)),
+                    )
+                    .child(icon("arrow-up-left").size(px(14.)).opacity(if selected {
+                        1.
+                    } else {
+                        0.6
+                    })),
             );
         }
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, w, cx| {
-                        this.thread_search.history_cursor = None;
-                        this.thread_search.input.update(cx, |i, cx| i.focus(w, cx));
+        list.child(
+            row().mt(px(8.)).pl(px(2.)).child(
+                row()
+                    .id("clear-search-history")
+                    .track_focus(&state.clear_history)
+                    .cursor_pointer()
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(self.dim().opacity(0.75))
+                    .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
                         cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .occlude()
-                        .left(left)
-                        .top(top)
-                        .w(width)
-                        .child(popup)
-                        .when(scroll, |s| {
-                            s.child(settings::settings_scrollbar(&state.history_scroll))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                ),
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| this.recent_action(count, w, cx)))
+                    .child("Clear search history"),
+            ),
         )
     }
 }
 
 impl Workspace {
-    pub(super) fn search_snippet(&self, hit: &MessageMatch, query: &str) -> StyledText {
+    pub(super) fn search_snippet(&self, hit: &MessageMatch, query: &str, cx: &App) -> StyledText {
+        let text = broadcast::label(hit.excerpt.clone(), cx);
+        if text != hit.excerpt {
+            return StyledText::new(text);
+        }
         let style = HighlightStyle {
             font_weight: Some(FontWeight::SEMIBOLD),
             color: Some(self.fg().into()),
             ..Default::default()
         };
-        StyledText::new(hit.excerpt.clone()).with_highlights(
+        StyledText::new(text).with_highlights(
             hit.snippet_ranges(query)
                 .into_iter()
                 .map(|range| (range, style)),
@@ -811,10 +790,10 @@ impl Workspace {
             .px(px(8.))
             .gap(px(1.));
         if results.is_empty() {
-            let status = if state.error {
-                "Couldn't search thread messages"
-            } else if state.request.is_some() || state.search.is_some() {
+            let status = if !state.matches.pending.is_empty() || state.search.is_some() {
                 "Searching thread messages…"
+            } else if state.matches.failed {
+                "Couldn't search thread messages"
             } else {
                 "No threads found"
             };
@@ -827,12 +806,11 @@ impl Workspace {
                     .child(status),
             );
         }
-        let active = results
+        let selected = results
             .iter()
-            .find(|r| Some(r.thread.id) == state.selected)
-            .unwrap_or(&results[0])
-            .thread
-            .id;
+            .find(|r| Some((r.owner.host_id, r.thread.id)) == state.selected)
+            .unwrap_or(&results[0]);
+        let active = (selected.owner.host_id, selected.thread.id);
         let hover = self.scheme_color(
             "over",
             rgb(if self.state.options.light {
@@ -854,16 +832,19 @@ impl Workspace {
         for result in results {
             let t = result.thread;
             let id = t.id;
-            let lit = id == active || self.selected == Some(id);
+            let owner = result.owner;
+            let host = owner.host_id;
+            let local = host == self.host_id;
+            let lit = (host, id) == active || local && self.selected == Some(id);
             let muted = !lit && t.section == Section::Settled;
-            let age = (now() - t.updated).max(0);
+            let age = now().saturating_sub(t.activity_at()).max(0);
             let when = match age {
                 0..60 => "now".to_owned(),
                 60..3600 => format!("{}m", age / 60),
                 3600..86400 => format!("{}h", age / 3600),
                 _ => format!("{}d", age / 86400),
             };
-            let hit = result.matched.map(|m| (m.message, m.query.clone()));
+            let hit = result.matched.cloned();
             let mut details = col().flex_1().min_w_0().child(
                 row()
                     .gap(px(10.))
@@ -873,7 +854,7 @@ impl Workspace {
                             .flex_1()
                             .truncate()
                             .when(t.section != Section::Settled, |s| s.font_weight(weight()))
-                            .child(t.title.clone()),
+                            .child(broadcast::label(t.title.clone(), cx)),
                     )
                     .child(
                         small()
@@ -902,12 +883,12 @@ impl Workspace {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(dim.opacity(0.85))
-                                .child(self.search_snippet(m, &query)),
+                                .child(self.search_snippet(m, &query, cx)),
                         ),
                 );
             }
             let item = row()
-                .id(format!("sidebar-result-{id}"))
+                .id(format!("sidebar-result-{}-{id}", host.as_u64()))
                 .w_full()
                 .flex_none()
                 .h(px(if result.matched.is_some() { 44. } else { 36. }))
@@ -920,24 +901,38 @@ impl Workspace {
                 .when(!lit, |s| s.hover(|s| s.bg(pointer).text_color(fg)))
                 .text_color(if muted { dim.opacity(0.64) } else { fg })
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    if this.thread_search.selected != Some(id) {
-                        this.thread_search.selected = Some(id);
+                    if this.thread_search.selected != Some((host, id)) {
+                        this.thread_search.selected = Some((host, id));
                         cx.notify();
                     }
                 }))
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    this.choose_search_thread(id, hit.clone(), w, cx)
+                    this.choose_search_thread(host, id, hit.clone(), w, cx)
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _, w, cx| this.act(Act::Menu(Menu::Thread(id)), w, cx)),
+                    cx.listener(move |this, _, w, cx| {
+                        this.act(
+                            Act::Menu(if local {
+                                Menu::Thread(id)
+                            } else {
+                                Menu::HostThread(host, id)
+                            }),
+                            w,
+                            cx,
+                        )
+                    }),
                 )
                 .child(
-                    self.badge_variant(t.project, 16., muted)
+                    owner
+                        .badge_variant(t.project, 16., muted)
                         .when(muted, |s| s.opacity(0.4)),
                 )
                 .child(details);
-            list = list.child(self.with_thread_hint(item, t, w, cx));
+            let item = item.when(!local, |s| {
+                s.aria_label(format!("{} · {}", t.title, owner.desktop_host_name(cx)))
+            });
+            list = list.child(self.with_thread_hint(item, owner, t, w, cx));
         }
         // Keyboard selection scrolls the row to the visible edge. Keep the
         // padding below it scrollable, and fade only where more content exists.

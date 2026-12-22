@@ -1,4 +1,5 @@
 mod acp;
+mod activity;
 mod claude;
 mod codex;
 mod orchestration;
@@ -51,6 +52,7 @@ fn bundled_providers() -> &'static [Provider] {
             .iter()
             .map(|&(name, executable, key, args)| {
                 let mut provider = Provider {
+                    unconfigured: false,
                     health: Default::default(),
                     arguments: args.iter().map(|v| v.to_string()).collect(),
                     custom: false,
@@ -91,6 +93,7 @@ fn assemble_providers(mut custom: Vec<Provider>) -> Vec<Provider> {
     // Additional instances inherit the bundled catalog, never the live cache
     // of the account that happened to be active when they were created.
     for instance in &mut custom {
+        instance.unconfigured = false;
         if let Some(driver) = instance.driver.as_ref()
             && let Some(base) = providers.iter().find(|p| p.name == *driver)
         {
@@ -112,14 +115,11 @@ fn assemble_providers(mut custom: Vec<Provider>) -> Vec<Provider> {
 pub fn discover(custom: Vec<Provider>, db: &crate::store::Store) -> Result<Vec<Provider>> {
     let mut providers = assemble_providers(custom);
     for p in &mut providers {
-        if matches!(p.driver_name(), "Codex" | "Claude" | "Pi") {
-            let runtime = Runtime::load(db, p)?;
-            p.installed = which::which(&runtime.executable).is_ok();
-            if p.installed && p.driver_name() == "Codex" {
-                load_codex_catalog(p, &runtime);
-            }
-        } else {
-            p.installed = which::which(&p.executable).is_ok();
+        let runtime = Runtime::load(db, p)?;
+        p.unconfigured = !p.custom && !runtime.private;
+        p.installed = which::which(&runtime.executable).is_ok();
+        if p.installed && p.driver_name() == "Codex" {
+            load_codex_catalog(p, &runtime);
         }
     }
     Ok(providers)
@@ -344,12 +344,23 @@ pub enum Update {
     UsageLimit(Option<i64>),
     UsageBlocked,
     Session(String),
+    ExtensionStatus {
+        key: String,
+        text: String,
+    },
     CodexSession(String, tokio::sync::oneshot::Sender<()>),
     Steered(Result<()>),
     ForgetSession,
     PromptCacheExpiry(i64),
     Html(Box<HtmlRender>),
-    Part(String, Role, String, bool, Option<Box<str>>),
+    Part(
+        String,
+        Role,
+        String,
+        bool,
+        Option<Box<str>>,
+        Option<ActivityStatus>,
+    ),
     AgentTasks(Vec<AgentTask>),
     Goal(Option<Box<ThreadGoal>>),
     Usage {
@@ -358,11 +369,12 @@ pub enum Update {
         context_window: Option<ContextWindow>,
     },
     Question(Question),
+    QuestionExpired(Id),
     Done(Result<()>, Option<Box<Sample>>),
     Suggestion(Id, Option<String>),
 }
 
-pub type Replies = mpsc::UnboundedSender<(Id, String)>;
+pub type Replies = mpsc::Sender<(Id, String, usize)>;
 pub struct PendingSteer {
     pub text: String,
     pub queued: Option<Id>,
@@ -390,7 +402,9 @@ pub fn start(
     events: mpsc::Sender<(Id, Update)>,
     data_dir: std::path::PathBuf,
 ) -> Run {
-    let (answers, replies) = mpsc::unbounded_channel();
+    // Each run has one pending question. Reserve its reply slot before
+    // committing the answer so the provider cannot run ahead of storage.
+    let (answers, replies) = mpsc::channel(1);
     let id = prompt.id;
     let (steer, steering) = mpsc::channel(1);
     let steer = (provider.0.driver_name() == "Codex").then_some(steer);
@@ -414,6 +428,7 @@ pub fn start(
                 // A known no-op still covers this turn in a longer rewind.
                 if let Ok(cwd) = tokio::fs::canonicalize(&thread.cwd).await {
                     let patch = crate::checkpoints::Patch {
+                        branch: crate::workspace::linked_checkout(&cwd).map(|(_, branch)| branch),
                         cwd,
                         ..Default::default()
                     };
@@ -478,10 +493,12 @@ struct Session {
     fallback: Option<String>,
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
-    replies: mpsc::UnboundedReceiver<(Id, String)>,
+    process: GracefulChild,
+    replies: mpsc::Receiver<(Id, String, usize)>,
     events: mpsc::Sender<(Id, Update)>,
 }
 
+#[derive(Default)]
 struct GracefulChild {
     child: Option<tokio::process::Child>,
     graceful: bool,
@@ -524,7 +541,7 @@ async fn execute(
     thread: Thread,
     prompt: Prompt,
     fallback: Option<String>,
-    replies: mpsc::UnboundedReceiver<(Id, String)>,
+    replies: mpsc::Receiver<(Id, String, usize)>,
     steering: mpsc::Receiver<String>,
     events: mpsc::Sender<(Id, Update)>,
 ) -> Result<Option<Box<Sample>>> {
@@ -536,6 +553,7 @@ async fn execute(
     let args = provider.arguments;
     let program = which::which(exe).context("Agent executable no longer available")?;
     let mut command = Command::new(program);
+    crate::workspace::clear_checkout_env(&mut command);
     command.envs(&runtime.env);
     command
         .env_remove("G3_TOKEN")
@@ -562,7 +580,7 @@ async fn execute(
     }
     let mut tools = crate::gateway::Session::open(runtime.gateway).await?;
     let bridge = if thread.delegation.is_none() {
-        match orchestration::serve(&mut tools, prompt.id, events.clone()).await {
+        match orchestration::serve(&mut tools, &prompt, events.clone()).await {
             Ok(bridge) => Some(bridge),
             Err(_) => {
                 // A disabled loopback listener should not prevent ordinary chat.
@@ -572,6 +590,7 @@ async fn execute(
                     "Subagents unavailable. Could not open the local tool connection.".into(),
                     false,
                     None,
+                    Some(ActivityStatus::Notification),
                 );
                 let _ = events.send((prompt.id, warning)).await;
                 None
@@ -597,7 +616,12 @@ async fn execute(
             command.args(["--prompt-suggestions", "true"]);
         }
     } else if name == "Pi" {
-        pi_launch = Some(pi::configure(&mut command, &thread, selection, &runtime.arguments)?);
+        pi_launch = Some(pi::configure(
+            &mut command,
+            &thread,
+            selection,
+            &runtime.arguments,
+        )?);
         command.args(&runtime.arguments);
     }
     let mut child = command.spawn().with_context(|| {
@@ -630,10 +654,10 @@ async fn execute(
         events,
         input: child.stdin.take().unwrap(),
         lines: BufReader::new(child.stdout.take().unwrap()).lines(),
-    };
-    let mut child = GracefulChild {
-        child: Some(child),
-        graceful: name == "Pi",
+        process: GracefulChild {
+            child: Some(child),
+            graceful: name == "Pi",
+        },
     };
     let result = match name {
         "Codex" => {
@@ -643,11 +667,12 @@ async fn execute(
         "Claude" => claude::run(&mut session, runtime.ask_resume).await,
         "Pi" => {
             let forgot = pi_launch.as_ref().is_some_and(|l| l.forgot_session);
-            pi::run(&mut session, forgot).await
+            pi::run(&mut session, forgot, runtime.pi_command).await
         }
         _ => acp::run(&mut session, provider.auth_method.as_deref()).await,
     };
     drop(lease);
+    let mut child = std::mem::take(&mut session.process);
     if runtime.suggest && result.is_ok() && (name == "Claude" || session.completed_turn.is_some()) {
         return Ok(Some(Box::new(Sample::new(
             child.child.take().unwrap(),
@@ -848,7 +873,10 @@ impl Session {
         Self::check_frame(value)
     }
     async fn read_frame(&mut self) -> Result<Value> {
-        let line = self.lines.next_line().await?.ok_or_else(|| {
+        Self::read_json(&mut self.lines).await
+    }
+    async fn read_json(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<Value> {
+        let line = lines.next_line().await?.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Agent exited before finishing the turn",
@@ -875,31 +903,123 @@ impl Session {
     }
     async fn part(&self, key: &str, role: Role, text: &str, append: bool) -> Result<()> {
         if !text.is_empty() {
-            self.emit(Update::Part(key.into(), role, text.into(), append, None))
-                .await?;
+            let status = matches!(role, Role::Activity).then_some(ActivityStatus::Notification);
+            self.emit(Update::Part(
+                key.into(),
+                role,
+                text.into(),
+                append,
+                None,
+                status,
+            ))
+            .await?;
         }
         Ok(())
+    }
+    async fn tool(
+        &self,
+        key: &str,
+        status: ActivityStatus,
+        text: &str,
+        approval: Option<Box<str>>,
+    ) -> Result<()> {
+        let key = if key.is_empty() {
+            Id::new_v4().to_string()
+        } else {
+            format!("tool:{key}")
+        };
+        self.emit(Update::Part(
+            key,
+            Role::Activity,
+            format!("{}{text}", status.prefix()),
+            false,
+            approval,
+            Some(status),
+        ))
+        .await
     }
     async fn activity(&self, text: &str) -> Result<()> {
         self.part(&Id::new_v4().to_string(), Role::Activity, text, false)
             .await
     }
     async fn ask(&mut self, prompt: String, choices: Vec<String>) -> Result<String> {
+        self.ask_with(prompt, choices, QuestionInput::Choice)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    async fn ask_options(&mut self, question: &Value, remaining: &mut usize) -> Result<String> {
+        let prompt = question["question"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Choose an answer.")
+            .to_owned();
+        let (choices, descriptions) = question["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| {
+                let label = option["label"].as_str().filter(|l| !l.trim().is_empty())?;
+                Some((label.to_owned(), s(&option["description"]).to_owned()))
+            })
+            .unzip();
+        let input = if question["isSecret"] == true {
+            QuestionInput::Private
+        } else {
+            QuestionInput::Text(QuestionForm {
+                remaining: *remaining,
+                descriptions,
+                multiple: question["multiSelect"] == true,
+                header: s(&question["header"]).to_owned(),
+                ..Default::default()
+            })
+        };
+        let (text, count) = self.ask_with(prompt, choices, input).await?;
+        *remaining = remaining.saturating_sub(count);
+        Ok(text)
+    }
+
+    async fn ask_with(
+        &mut self,
+        prompt: String,
+        choices: Vec<String>,
+        input: QuestionInput,
+    ) -> Result<(String, usize)> {
         let id = Id::new_v4();
         self.emit(Update::Question(Question {
+            deadline: None,
             turn: self.run_id,
             id,
             thread: self.thread.id,
             prompt,
             choices,
+            input: Some(input),
         }))
         .await?;
-        while let Some((key, value)) = self.replies.recv().await {
+        // While a form or approval is open the adapter is not reading stdout.
+        // Watch the child directly so a crash cannot leave a phantom request.
+        // Both waits are cancel safe. Keep unread protocol frames in order.
+        let child = self
+            .process
+            .child
+            .as_mut()
+            .context("No active provider process")?;
+        loop {
+            let reply = tokio::select! {
+                biased;
+                status = child.wait() => {
+                    self.replies.close();
+                    let status = status.context("Could not wait for the provider")?;
+                    bail!("The provider exited while waiting for an answer ({status}). Retry the turn.");
+                }
+                reply = self.replies.recv() => reply.context("Question cancelled")?,
+            };
+            let (key, value, count) = reply;
             if key == id {
-                return Ok(value);
+                return Ok((value, count));
             }
         }
-        bail!("Question cancelled")
     }
 }
 

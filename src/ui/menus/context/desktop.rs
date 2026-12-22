@@ -85,6 +85,9 @@ impl Workspace {
         self.restore_thread_hover(origin, window, cx);
         if let Some(
             menu @ (Menu::Thread(_)
+            | Menu::HostThread(..)
+            | Menu::Folder(_)
+            | Menu::Group(GroupMenu::Heading)
             | Menu::Title(_)
             | Menu::Header(_)
             | Menu::CopyThread(_)
@@ -133,34 +136,33 @@ impl Workspace {
             let items = self.items_for(current, cx);
             let width = match current {
                 Menu::AutoSettle(_) => 168.,
-                Menu::Snooze(_) | Menu::CopyThread(_) => {
-                    self.thread_flyout_width(current, &items, cx)
-                }
-                _ => {
-                    self.thread_flyout_width(current, &items, cx)
-                        + if items.iter().any(|i| submenu(i).is_some()) {
-                            32.
-                        } else {
-                            0.
-                        }
-                }
+                _ => self.thread_flyout_width(current, &items, cx).min(420.),
             };
             let offset = |count: usize| {
                 // Include a separator attached to the destination row.
-                // Each divider occupies one pixel plus eight on each side.
                 let gaps = items
                     .iter()
                     .take(count + 1)
-                    .skip(1)
-                    .filter(|i| separator(&i.title))
+                    .enumerate()
+                    .filter(|(i, _)| separator(current, *i, &items))
                     .count();
-                px(count as f32 * 32. + gaps as f32 * 17.)
+                let (row, divider) = if compact(current) {
+                    (28., 9.)
+                } else {
+                    (32., 17.)
+                };
+                px(count as f32 * row + gaps as f32 * divider)
             };
-            let extent = size(px(width), px(8.) + offset(items.len())).min(&screen.size);
+            let extent = size(
+                px(width),
+                px(if compact(current) { 10. } else { 8. }) + offset(items.len()),
+            )
+            .min(&screen.size);
             if level == 1 && origin.x + extent.width > screen.right() {
                 origin.x = previous_left - extent.width;
             }
             if level == 0
+                && !compact(current)
                 && origin.y + extent.height > screen.bottom()
                 && origin.y - extent.height >= screen.top()
             {

@@ -557,15 +557,19 @@ impl Workspace {
                             .items_start()
                             .flex_wrap()
                             .max_w(px(max_width - 18.))
-                            .children(label.split_inclusive(['/', '\\']).map(|part| {
-                                div()
-                                    .flex_none()
-                                    .max_w(px(max_width - 18.))
-                                    .child(part.to_owned())
-                            }))
+                            .children(
+                                broadcast::label(label, cx)
+                                    .split_inclusive(['/', '\\'])
+                                    .map(|part| {
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(max_width - 18.))
+                                            .child(part.to_owned())
+                                    }),
+                            )
                             .into_any_element()
                     } else {
-                        label.into_any_element()
+                        broadcast::label(label, cx).into_any_element()
                     });
                 b.child(
                     deferred(
@@ -598,17 +602,6 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         self.navigation_tool(name, action, icon(name), false, cx)
-    }
-
-    fn has_reachable_history(&self, back: bool) -> bool {
-        let history = if back { &self.back } else { &self.forward };
-        history.iter().any(|&target| {
-            let reachable = match target {
-                Some(id) => self.state.threads.iter().any(|t| t.id == id),
-                None => self.state.projects.is_empty(),
-            };
-            reachable && target != self.selected
-        })
     }
 
     pub(super) fn load_sidebar_width(client: &Client) -> Option<f32> {
@@ -690,11 +683,7 @@ impl Workspace {
                     && this.settings.is_none()
                     && this.inbox.is_none()
                     && this.workflows.is_none()
-                    && this
-                        .state
-                        .threads
-                        .iter()
-                        .any(|t| t.id == id && !t.unsent)
+                    && this.state.threads.iter().any(|t| t.id == id && !t.unsent)
                 {
                     this.activate(Act::Menu(Menu::Title(id)), window, cx);
                 }
@@ -763,10 +752,10 @@ impl Workspace {
             _ => ("", "", false),
         };
         let disabled_opacity = if (matches!(action, Act::Back)
-            && !self.has_reachable_history(true)
+            && !self.has_reachable_history(true, cx)
             && self.inbox.is_none()
             && self.workflows.is_none())
-            || (matches!(action, Act::Forward) && !self.has_reachable_history(false))
+            || (matches!(action, Act::Forward) && !self.has_reachable_history(false, cx))
         {
             Some(0.64)
         } else if matches!(action, Act::NewDefault) && self.state.projects.is_empty() {
@@ -991,8 +980,9 @@ impl Workspace {
             (now() / 60).hash(&mut h);
         }
         self.selected.hash(&mut h);
-        self.has_reachable_history(true).hash(&mut h);
-        self.has_reachable_history(false).hash(&mut h);
+        self.area_focus.row_reveal.hash(&mut h);
+        self.has_reachable_history(true, cx).hash(&mut h);
+        self.has_reachable_history(false, cx).hash(&mut h);
         self.disconnected.hash(&mut h);
         self.welcome.hash(&mut h);
         self.settings.is_some().hash(&mut h);
@@ -1011,9 +1001,16 @@ impl Workspace {
         folded_xor.hash(&mut h);
         self.settled_page.hash(&mut h);
         self.renaming.hash(&mut h);
-        self.thread_drag.as_ref().map(|d| d.fingerprint()).hash(&mut h);
+        self.rename_host.hash(&mut h);
+        self.custom_snooze.host.hash(&mut h);
+        self.thread_drag
+            .as_ref()
+            .map(|d| d.fingerprint())
+            .hash(&mut h);
         self.thread_undo.fingerprint().hash(&mut h);
         self.thread_selection.fingerprint().hash(&mut h);
+        self.device_sidebar.revision().hash(&mut h);
+        self.groups_enabled().hash(&mut h);
         self.selected_draft_preview.hash(&mut h);
         self.thread_search.fingerprint(window).hash(&mut h);
         self.resources.shown().hash(&mut h);
@@ -1037,6 +1034,7 @@ impl Workspace {
             .hash(&mut h);
         match self.menu {
             Some(Menu::Thread(id)) => (1u8, Some(id)).hash(&mut h),
+            Some(Menu::Folder(folder)) => (7u8, folder).hash(&mut h),
             Some(Menu::FilterProjects) => (2u8, None::<Id>).hash(&mut h),
             Some(Menu::AutoSettle(id)) => (3u8, Some(id)).hash(&mut h),
             Some(Menu::Projects) => (4u8, None::<Id>).hash(&mut h),
@@ -1068,6 +1066,8 @@ impl Workspace {
         for t in &self.state.threads {
             t.id.hash(&mut h);
             t.revision.hash(&mut h);
+            t.group.hash(&mut h);
+            t.group_order.hash(&mut h);
             t.project.hash(&mut h);
             std::mem::discriminant(&t.section).hash(&mut h);
             t.running.hash(&mut h);
@@ -1138,7 +1138,7 @@ impl Workspace {
             tx_xor.hash(h);
             ws.after_new
                 .as_ref()
-                .and_then(|(_, d)| d.source)
+                .and_then(|(_, d)| d.source.as_ref().map(|(host, id, _)| (*host, *id)))
                 .hash(h);
         };
         let other_hosts = self.other_hosts(cx);
@@ -1147,6 +1147,7 @@ impl Workspace {
             host_id.hash(&mut h);
             host.desktop_host_name(cx).hash(&mut h);
             host.disconnected.hash(&mut h);
+            host.groups_enabled().hash(&mut h);
             host.setting_up.len().hash(&mut h);
             host.retire_drafts.len().hash(&mut h);
             host.retiring_drafts.len().hash(&mut h);
@@ -1155,6 +1156,8 @@ impl Workspace {
             for t in &host.state.threads {
                 t.id.hash(&mut h);
                 t.revision.hash(&mut h);
+                t.group.hash(&mut h);
+                t.group_order.hash(&mut h);
                 t.project.hash(&mut h);
                 t.running.hash(&mut h);
                 t.unsent.hash(&mut h);
@@ -1243,11 +1246,7 @@ impl Workspace {
         }));
     }
 
-    fn retained_sidebar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn retained_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let key = self.sidebar_fingerprint(window, cx);
         self.ensure_sidebar_pane(cx);
         let rebuild = self
@@ -1284,10 +1283,14 @@ impl Workspace {
         };
         let full_page = self.inbox.is_some() || self.workflows.is_some();
         let mut rows = sidebar::SidebarRows::default();
-        let list = if self.thread_search.active(cx) {
+        let list = if self.thread_search.show_history(window) {
+            self.recent_search_rows(cx)
+        } else if self.thread_search.active(cx) {
             self.thread_results(window, cx)
         } else {
-            self.thread_list(&mut rows, window, cx)
+            let list = self.thread_list(&mut rows, window, cx);
+            self.reveal_selected_row(&rows);
+            list
         };
         self.area_focus.rows = rows;
         let artwork = self.stage_art(false);
@@ -1371,20 +1374,16 @@ impl Workspace {
                     .px(px(8.))
                     .child(self.thread_search_box(window, cx))
                     .when(
-                        !self.state.projects.is_empty() || self.has_scratch_project(),
+                        !self.state.projects.is_empty()
+                            || self.has_scratch_project()
+                            || !self.sidebar_visible()
+                            || !self.other_hosts(cx).is_empty(),
                         |s| {
                             s.child(
                                 self.scope_trigger(window, cx)
                                     .track_focus(&self.area_focus.project_filter)
                                     .focus_visible(|s| s.shadow(self.inset_focus_ring(1.))),
                             )
-                            .child(self.navigation_tool(
-                                "folder-plus",
-                                Act::Menu(Menu::AddProject),
-                                icon("folder-plus"),
-                                false,
-                                cx,
-                            ))
                         },
                     )
                     .child(self.navigation_tool(
@@ -1513,7 +1512,7 @@ impl Workspace {
                 px(15.)
             })
             .gap(px(4.));
-        if closed {
+        if closed && self.popout.is_none() {
             header = header.child(self.tool("panel-left", Act::Sidebar, cx));
         }
         if let Some(t) = self.current() {
@@ -1702,7 +1701,7 @@ impl Workspace {
             if self.panel.is_some() && !self.panel_sheet(window) {
                 return header.pr(px(12.));
             }
-            let terminal_open = self.console.is_some() && !self.terminal_in_panel();
+            let terminal_open = self.terminal_drawer_visible();
             header = header
                 .child(
                     self.tool("panel-bottom", Act::Terminal, cx)
@@ -1920,7 +1919,7 @@ impl Render for Workspace {
             }
         }
         self.apply_syntax_theme(window, cx);
-        let title = self.desktop_title();
+        let title = broadcast::label(self.desktop_title(), cx);
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;
@@ -1941,8 +1940,11 @@ impl Render for Workspace {
         let mut root = row()
             .id("workspace")
             .pt(app_menu::height())
-            .when(self.console.is_some(), |s| self.terminal_menu_actions(s, cx))
+            .when(self.console.is_some(), |s| {
+                self.terminal_menu_actions(s, cx)
+            })
             .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                this.recent_threads.cancel_pending();
                 let workspace = cx.entity_id();
                 if has_pending_title_menu(workspace)
                     && (e.button != MouseButton::Left
@@ -1984,26 +1986,31 @@ impl Render for Workspace {
             .font_family(face.to_string())
             .text_size(px(size * 0.875))
             .line_height(px(20.))
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                if this.quit_key.is_some()
-                    && !(if cfg!(target_os = "macos") {
-                        event.platform
-                    } else {
-                        event.control
-                    })
-                {
-                    this.release_quit_key(cx);
-                }
-                // macOS may suppress the letter key-up while Command is pressed.
-                let modifier_released = |key: &mut Keystroke| {
-                    let m = key.modifiers;
-                    (m.platform && !event.platform)
-                        || (m.control && !event.control)
-                        || (m.alt && !event.alt)
-                        || (m.shift && !event.shift)
-                };
-                this.stash_drawer.held.take_if(modifier_released);
-            }))
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    if !event.control {
+                        this.commit_recent_thread(window, cx);
+                    }
+                    if this.quit_key.is_some()
+                        && !(if cfg!(target_os = "macos") {
+                            event.platform
+                        } else {
+                            event.control
+                        })
+                    {
+                        this.release_quit_key(cx);
+                    }
+                    // macOS may suppress the letter key-up while Command is pressed.
+                    let modifier_released = |key: &mut Keystroke| {
+                        let m = key.modifiers;
+                        (m.platform && !event.platform)
+                            || (m.control && !event.control)
+                            || (m.alt && !event.alt)
+                            || (m.shift && !event.shift)
+                    };
+                    this.stash_drawer.held.take_if(modifier_released);
+                }),
+            )
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
                 this.stash_drawer
                     .held
@@ -2073,9 +2080,23 @@ impl Render for Workspace {
                     this.end_panel_drag();
                 }),
             )
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if this.selected.is_some_and(|id| this.popouts.contains(id)) {
+                    return;
+                }
+                if let Some(owner) = this.desktop_drop_owner(window.mouse_position()) {
+                    this.attach_desktop_files(owner, paths.paths().to_owned(), window, cx);
+                    return;
+                }
+                if this.selected.and_then(|id| this.answer_for(id)).is_some() {
+                    this.temporary_notice(
+                        "Drop files on the answer box to attach them.".into(),
+                        cx,
+                    );
+                    return;
+                }
                 if this.client.remote {
-                    this.toast = Some("Attach files using their server path.".into());
+                    this.toast = Some("Drop local files on the message box to attach them.".into());
                     cx.notify();
                     return;
                 }
@@ -2108,6 +2129,15 @@ impl Render for Workspace {
         } else if self.loaded {
             let compact = window.viewport_size().width < px(768.);
             self.update_sidebar_layout(compact, window, cx);
+            self.prepare_row_reveal(
+                if compact {
+                    self.sidebar_drawer
+                } else {
+                    self.sidebar
+                },
+                window,
+                cx,
+            );
             let sidebar = if compact {
                 0.
             } else {
@@ -2144,6 +2174,8 @@ impl Render for Workspace {
                 main = main.child(self.workflow_view(page, window, cx));
             } else if let Some(inbox) = &self.inbox {
                 main = main.child(self.inbox_view(inbox, window, cx));
+            } else if let Some(id) = self.selected.filter(|id| self.popouts.contains(*id)) {
+                main = main.child(self.detached_chat(id, cx));
             } else if self.current().is_none() {
                 main = main
                     .child(self.header(window, cx))
@@ -2169,7 +2201,7 @@ impl Render for Workspace {
                             .pr(px(self.details_inset(window)))
                             .child(self.chat(window, cx)),
                     );
-                let terminal_open = self.console.is_some() && !self.terminal_in_panel();
+                let terminal_open = self.terminal_drawer_visible();
                 let terminal = self.panel_reveal("terminal-motion", terminal_open, window, cx);
                 if terminal_open && terminal < 1. && self.near_bottom() {
                     self.timeline.scroll_to_bottom();
@@ -2281,9 +2313,6 @@ impl Render for Workspace {
                     })),
             );
         }
-        if let Some(history) = self.thread_history_popup(window, cx) {
-            root = root.child(history);
-        }
         root = root.children(self.pressure_popup(window, cx));
         if (self.menu.is_none() || self.finding_thread()) && self.settings.is_none() {
             root = root
@@ -2305,6 +2334,7 @@ impl Render for Workspace {
         }
         root = root.children(self.backdrop.layer(false));
         root = root.children(self.remove_image_dialog(cx));
+        root = root.children(self.attachment_dialog(window, cx));
         if let Some(dialog) = self.workflow_dialog(cx) {
             root = root.child(dialog);
         }
@@ -2348,6 +2378,8 @@ impl Render for Workspace {
                 self.menu,
                 Some(
                     Menu::Thread(_)
+                        | Menu::Folder(_)
+                        | Menu::Group(GroupMenu::Heading)
                         | Menu::Header(_)
                         | Menu::Title(_)
                         | Menu::CopyThread(_)
@@ -2398,7 +2430,7 @@ impl Render for Workspace {
                         r.gap(px(8.))
                             .child(icon("circle-check").text_color(rgb(0x00b981)))
                     })
-                    .child(text.clone())
+                    .child(broadcast::label(text.clone(), cx))
                     .child(
                         self.tool("x", Act::Dismiss, cx)
                             .absolute()
@@ -2409,7 +2441,7 @@ impl Render for Workspace {
                             .rounded_full(),
                     ),
             );
-        } else if let Some(warning) = &self.project_warning {
+        } else if let Some(notice) = &self.project_sources.notice {
             root = root.child(
                 row()
                     .absolute()
@@ -2424,14 +2456,26 @@ impl Render for Workspace {
                     .border_1()
                     .border_color(self.over())
                     .shadow_xl()
-                    .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(0xd08700)))
+                    .child(if notice.success {
+                        icon("circle-check").mt(px(2.)).text_color(rgb(0x00b981))
+                    } else {
+                        icon("triangle-alert").mt(px(2.)).text_color(rgb(0xd08700))
+                    })
                     .child(
                         col()
                             .min_w_0()
                             .flex_1()
                             .gap(px(2.))
-                            .child(div().font_weight(weight()).child(warning.title.clone()))
-                            .child(div().text_color(self.dim()).child(warning.detail.clone())),
+                            .child(
+                                div()
+                                    .font_weight(weight())
+                                    .child(broadcast::label(notice.title.clone(), cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(self.dim())
+                                    .child(broadcast::label(notice.detail.clone(), cx)),
+                            ),
                     )
                     .child(
                         self.tool("x", Act::Dismiss, cx)
@@ -2456,7 +2500,7 @@ impl Render for Workspace {
             root = root.child(warning);
         } else if let Some(text) = &self.toast
             && top_notice.is_none()
-            && self.project_warning.is_none()
+            && self.project_sources.notice.is_none()
         {
             root = root.child(
                 row()
@@ -2471,13 +2515,24 @@ impl Render for Workspace {
                     .border_1()
                     .border_color(self.edge())
                     .shadow_lg()
-                    .child(div().flex_1().min_w_0().child(text.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(broadcast::label(text.clone(), cx)),
+                    )
                     .child(self.tool("x", Act::Dismiss, cx)),
             );
         }
         root = root
             .children(self.github_prompt_layer(window, cx))
             .children(self.send_notices(window, cx));
+        if let Some(alerts) = self.thread_alerts(window, cx) {
+            root = root.child(deferred(alerts).priority(9));
+        }
+        if let Some(switcher) = self.recent_thread_overlay(cx) {
+            root = root.child(deferred(switcher).priority(12));
+        }
         window_state::resize_edges(
             self.announce_thread(root.children(self.connection_notice(cx))),
             window,

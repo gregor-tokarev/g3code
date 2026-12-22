@@ -12,7 +12,7 @@ const MIN_COL_WIDTH: f32 = 48.;
 const MAX_COL_MIN: f32 = 128.;
 const WIDE_COL_MIN: f32 = 88.;
 
-pub(in crate::ui::panels) fn supported(path: &Path) -> bool {
+pub(in crate::ui) fn supported(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
@@ -327,7 +327,8 @@ impl Selection {
     }
 }
 
-pub(super) struct Preview {
+pub(in crate::ui) struct Preview {
+    focus: FocusHandle,
     records: Rc<Records>,
     widths: Vec<f32>,
     min_widths: Vec<f32>,
@@ -340,6 +341,10 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    pub(in crate::ui) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
+    }
+
     pub(super) fn position(&self) -> (PathBuf, usize) {
         let top = if self.scroll.is_scrolled_to_end() == Some(true)
             && self.scroll.logical_scroll_top().item_ix > 0
@@ -379,11 +384,17 @@ impl Preview {
         widths
     }
 
-    fn new(path: &Path, source: SharedString, window: &Window) -> Self {
+    pub(in crate::ui) fn new(
+        path: &Path,
+        source: SharedString,
+        focus: FocusHandle,
+        window: &Window,
+    ) -> Self {
         let records = Rc::new(Records::parse(path, source));
         let group = records.count().div_ceil(32_768).max(1);
         let (widths, min_widths) = records.widths(window);
         Self {
+            focus,
             widths,
             min_widths,
             scroll: ListState::new(
@@ -420,11 +431,24 @@ impl Workspace {
     ) -> bool {
         let state = &self.panel_state.files;
         let table = state.table.borrow();
-        let Some(t) = table.as_ref().filter(|_| {
-            state.preview && self.area_focus.navigation["file-table"].is_focused(window)
-        }) else {
+        let Some(t) = table.as_ref().filter(|_| state.preview) else {
             return false;
         };
+        t.shortcut(key, window, cx)
+    }
+}
+
+impl Preview {
+    pub(in crate::ui) fn shortcut(
+        &self,
+        key: &Keystroke,
+        window: &Window,
+        cx: &mut Context<Workspace>,
+    ) -> bool {
+        if !self.focus.is_focused(window) {
+            return false;
+        }
+        let t = self;
         let primary = if cfg!(target_os = "macos") {
             key.modifiers.platform
         } else {
@@ -478,6 +502,7 @@ struct Grid {
     dim: Rgba,
     stripe: Rgba,
     selection: Hsla,
+    mask: bool,
     focus: FocusHandle,
     selected: Rc<Cell<Selection>>,
 }
@@ -509,7 +534,17 @@ impl Grid {
             let field = self.records.starts[index] as usize + column;
             let real = field < self.records.starts[index + 1] as usize;
             let range = self.selected.get().range(field, text.len());
-            if real && !range.is_empty() {
+            if self.mask && broadcast::sensitive(&text).next().is_some() {
+                let ink = rgb(0x808080).into();
+                label = label.with_highlights([(
+                    0..text.len(),
+                    HighlightStyle {
+                        background_color: Some(ink),
+                        color: Some(ink),
+                        ..Default::default()
+                    },
+                )]);
+            } else if real && !range.is_empty() {
                 label = label.with_highlights([(
                     range,
                     HighlightStyle {
@@ -580,7 +615,9 @@ impl Grid {
             cells = if header {
                 cells.child(
                     cell.id(("table-heading", column))
-                        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(broadcast::label(text.clone(), cx)).build(window, cx)
+                        }),
                 )
             } else {
                 cells.child(cell)
@@ -629,8 +666,16 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let mut cache = self.panel_state.files.table.borrow_mut();
-        if cache.as_ref().is_none_or(|t| t.records.source != content) {
-            let next = Preview::new(path, content, window);
+        if cache
+            .as_ref()
+            .is_none_or(|t| t.path != path || t.records.source != content)
+        {
+            let next = Preview::new(
+                path,
+                content,
+                self.area_focus.navigation["file-table"].clone(),
+                window,
+            );
             if let Some(&row) = self.panel_state.files.table_positions.get(path) {
                 if row == usize::MAX {
                     next.scroll.scroll_to_end();
@@ -643,7 +688,16 @@ impl Workspace {
             }
             *cache = Some(next);
         }
-        let t = cache.as_mut().unwrap();
+        self.render_table(cache.as_mut().unwrap(), width, window, cx)
+    }
+
+    pub(in crate::ui) fn render_table(
+        &self,
+        t: &mut Preview,
+        width: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let gutter = t.records.gutter();
         let space = (width - gutter).max(0.);
         let widths = t.columns(space);
@@ -666,7 +720,7 @@ impl Workspace {
             }
         }
         let selected = t.selected.clone();
-        let focus = self.area_focus.navigation["file-table"].clone();
+        let focus = t.focus.clone();
         if !focus.is_focused(window) {
             selected.set(Selection::Empty);
         }
@@ -679,6 +733,7 @@ impl Workspace {
             dim: self.dim(),
             stripe: self.surface(),
             selection: Theme::global(cx).selection,
+            mask: broadcast::enabled(cx),
             selected: selected.clone(),
             focus: focus.clone(),
         };
@@ -769,13 +824,12 @@ impl Workspace {
                 col()
                     .relative()
                     .id("record-rows")
-                    .track_focus(&self.area_focus.navigation["file-table"])
+                    .track_focus(&t.focus)
                     .flex_1()
                     .min_h_0()
                     .child(rows)
                     .when(
-                        window.last_input_was_keyboard()
-                            && self.area_focus.navigation["file-table"].is_focused(window),
+                        window.last_input_was_keyboard() && t.focus.is_focused(window),
                         |s| {
                             s.child(
                                 div()

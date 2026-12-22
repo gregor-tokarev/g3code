@@ -157,6 +157,7 @@ impl Editor {
             project: self.project,
             title,
             prompt: api::Prompt {
+                readable_threads: Vec::new(),
                 agent_origin: false,
                 id: Id::new_v4(),
                 text,
@@ -239,7 +240,14 @@ impl Workspace {
     ) {
         self.edit_task_with(
             None,
-            Some((title, prompt_text, timing, time_hhmm, days, interval_minutes)),
+            Some((
+                title,
+                prompt_text,
+                timing,
+                time_hhmm,
+                days,
+                interval_minutes,
+            )),
             w,
             cx,
         );

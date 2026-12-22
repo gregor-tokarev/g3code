@@ -13,6 +13,10 @@ use tokio_tungstenite::{
 };
 
 mod endpoint;
+mod environments;
+mod viewer;
+use environments::Remote;
+pub use environments::{OpenedEnvironment, PendingGrant};
 mod ssh;
 pub use endpoint::{Endpoint, pairing_fields};
 pub(crate) mod ssh_hosts;
@@ -42,17 +46,21 @@ pub struct Client {
     pub recovery_dir: PathBuf,
 }
 impl Client {
+    // The low bits count requests. The high bits identify the window that
+    // issued them, including after a closed thread is opened again.
+    const REQUEST_BITS: u32 = 40;
+
+    pub(crate) fn window_number(serial: u64) -> u64 {
+        serial >> Self::REQUEST_BITS
+    }
+
+    pub fn environment_key(&self) -> String {
+        Endpoint::state_key(self.endpoint.as_ref())
+    }
+
     pub fn local_state_path(&self, name: &str) -> PathBuf {
-        use sha2::{Digest, Sha256};
         let dir = self.recovery_dir.parent().unwrap_or(&self.recovery_dir);
-        let key = self.endpoint.as_ref().map_or_else(
-            || "local".to_owned(),
-            |endpoint| {
-                let hash = Sha256::digest(serde_json::to_vec(endpoint).unwrap_or_default());
-                format!("{hash:x}")
-            },
-        );
-        dir.join(format!("{name}-{key}"))
+        dir.join(format!("{name}-{}", self.environment_key()))
     }
 
     /// Use the running host for local commands. Only start a standalone
@@ -61,7 +69,7 @@ impl Client {
     pub async fn running_host(base: &std::path::Path) -> Result<Option<Self>> {
         use std::io::ErrorKind;
         use tokio_util::codec::{Framed, LinesCodec};
-        let socket = match tokio::net::UnixStream::connect(base.join("desktop.sock")).await {
+        let socket = match g3_server::transport::local::connect(base).await {
             Ok(socket) => socket,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
                 return Ok(None);
@@ -132,7 +140,11 @@ impl Client {
         if let Some(url) = connect {
             let token =
                 std::env::var("G3_TOKEN").context("Set G3_TOKEN to the server's access token")?;
-            return Self::initialize(base_dir, Some((Endpoint::Direct(url), token)), false);
+            let mut remote = Remote::new(Endpoint::Direct(url), token);
+            if scheduling {
+                remote.profile = Some(base_dir.clone());
+            }
+            return Self::initialize(base_dir, Some(remote), false);
         }
         Self::initialize(base_dir, None, scheduling)
     }
@@ -147,43 +159,21 @@ impl Client {
         PendingDesktopClient { rx }
     }
 
-    /// Confirm that the endpoint speaks G3 before opening a new workspace.
-    /// Neither the process environment nor the saved route contains the token.
-    pub async fn open_environment(
-        base_dir: PathBuf,
-        endpoint: Endpoint,
-        token: String,
-    ) -> Result<(Self, String)> {
-        let mut client = Self::initialize(base_dir, Some((endpoint, token)), false)?;
-        let Event::Snapshot(state) =
-            tokio::time::timeout(Duration::from_secs(90), client.call(Request::Snapshot))
-                .await
-                .context("The environment did not respond in time.")??
-        else {
-            bail!("The host did not return a G3 workspace.");
-        };
-        Ok((client, state.machine))
-    }
-
-    fn initialize(
-        base_dir: PathBuf,
-        connect: Option<(Endpoint, String)>,
-        scheduling: bool,
-    ) -> Result<Self> {
+    fn initialize(base_dir: PathBuf, connect: Option<Remote>, scheduling: bool) -> Result<Self> {
         let (tx, requests) = async_channel::bounded::<Command>(1024);
         let (events, rx) = async_channel::bounded(1024);
         let remote = connect.is_some();
         let mut sharing = None;
         let mut embedded = None;
-        let endpoint = connect.as_ref().map(|(endpoint, _)| endpoint.clone());
+        let endpoint = connect.as_ref().map(|target| target.endpoint.clone());
         let recovery_dir = base_dir.join("recovery");
-        if let Some((target, token)) = connect {
+        if let Some(target) = connect {
             tokio::spawn(async move {
                 // Cancelling an in-flight Add environment closes the receiver.
                 // Drop the socket (and SSH child) even before authentication.
                 let result = tokio::select! {
                     _ = events.closed() => return,
-                    result = network(target, token, requests, events.clone()) => result,
+                    result = network(target, requests, events.clone()) => result,
                 };
                 if let Err(e) = result {
                     let _ = events
@@ -202,12 +192,20 @@ impl Client {
             }
             embedded = Some(server.clone());
             #[cfg(unix)]
-            let local = scheduling.then(|| (server.clone(), base_dir));
+            let local = scheduling
+                .then(|| {
+                    g3_server::transport::local::listen_with_sharing(
+                        server.clone(),
+                        &base_dir,
+                        sharing.as_ref(),
+                    )
+                    .ok()
+                })
+                .flatten();
             let mut connection = Connection::new(server);
             tokio::spawn(async move {
                 #[cfg(unix)]
-                let _local =
-                    local.and_then(|(s, dir)| g3_server::transport::local::listen(s, &dir).ok());
+                let _local = local;
                 loop {
                     let reply = tokio::select! {
                         req=requests.recv()=>{
@@ -235,15 +233,38 @@ impl Client {
             recovery_dir,
         })
     }
+    pub(crate) fn last_serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Share the authenticated connection. Each thread window reserves its
+    /// own range of serials so a late reply cannot reach a reopened window.
+    pub(crate) fn thread_window(&self) -> (Self, Sender<Reply>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let (events, rx) = async_channel::bounded(256);
+        (
+            Self {
+                local: self.local.clone(),
+                tx: self.tx.clone(),
+                rx,
+                serial: NEXT.fetch_add(1, Ordering::Relaxed) << Self::REQUEST_BITS,
+                remote: self.remote,
+                chooser: false,
+                sharing: None,
+                endpoint: self.endpoint.clone(),
+                recovery_dir: self.recovery_dir.clone(),
+            },
+            events,
+        )
+    }
     pub fn send(&mut self, request: Request) -> Result<u64> {
-        self.serial += 1;
+        let serial = self.serial + 1;
         self.tx
-            .try_send(Command {
-                serial: self.serial,
-                request,
-            })
+            .try_send(Command { serial, request })
             .map_err(|e| anyhow::anyhow!("Cannot contact the server. {e}"))?;
-        Ok(self.serial)
+        self.serial = serial;
+        Ok(serial)
     }
     // CLI calls are sequential. Only command replies can complete a call,
     // even when other windows emit notifications on the same socket.
@@ -264,22 +285,25 @@ impl Client {
     }
 }
 
-async fn network(
-    target: Endpoint,
-    token: String,
-    requests: Receiver<Command>,
-    events: Sender<Reply>,
-) -> Result<()> {
+async fn network(remote: Remote, requests: Receiver<Command>, events: Sender<Reply>) -> Result<()> {
+    let Remote {
+        endpoint: target,
+        token,
+        remember,
+        profile,
+    } = remote;
+    let mut viewer = viewer::Viewer::new(profile, &target);
     let Endpoint::Direct(url) = target else {
         return ssh::connect(target, requests, events).await;
     };
-    let mut req = url.into_client_request()?;
+    let mut req = url.as_str().into_client_request()?;
     let host = req.uri().host().unwrap_or_default();
     anyhow::ensure!(
         req.uri().scheme_str() == Some("wss")
             || matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
         "Use wss or a local SSH tunnel"
     );
+    let original = &token;
     let (token, connector) = if let Some(sealed) = token.strip_prefix("lan1.") {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         anyhow::ensure!(
@@ -308,33 +332,71 @@ async fn network(
     } else {
         (token.as_str(), None)
     };
-    req.headers_mut()
-        .insert("Authorization", format!("Bearer {token}").parse()?);
+    let mut auth =
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}"))?;
+    auth.set_sensitive(true);
+    req.headers_mut().insert("Authorization", auth);
+    if remember.is_some() {
+        req.headers_mut().insert("x-g3-remember", "1".parse()?);
+    }
     // The 8 MiB PTY log expands to up to 32 MiB as JSON byte values.
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_frame_size(Some(64 * 1024 * 1024));
-    let (socket, _) = tokio::time::timeout(
+    let (socket, response) = tokio::time::timeout(
         Duration::from_secs(15),
         connect_async_tls_with_config(req, Some(config), false, connector),
     )
     .await
     .context("Connection timed out")??;
-    exchange(socket, requests, events).await
+    if let Some(remember) = remember
+        && let Some(grant) = response
+            .headers()
+            .get("x-g3-session")
+            .and_then(|v| v.to_str().ok())
+        && let Some(key) = environments::grant_key(original, grant)
+    {
+        let _ = remember.send(PendingGrant::new(url, key));
+    }
+    let result = exchange(socket, &requests, &events, &mut viewer).await;
+    if let Err(error) = &result
+        && viewer.is_local_writer()
+    {
+        events
+            .send(Reply {
+                serial: None,
+                event: Event::Disconnected(format!("Connection closed: {error:#}")),
+            })
+            .await?;
+        // Read-only drafts belong to this device. A revoked or broken
+        // connection must not stop their local save queue.
+        viewer.offline(requests, events).await?;
+        return Ok(());
+    }
+    result
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
-    requests: Receiver<Command>,
-    events: Sender<Reply>,
+    requests: &Receiver<Command>,
+    events: &Sender<Reply>,
+    viewer: &mut viewer::Viewer,
 ) -> Result<()> {
     loop {
         tokio::select! {
             request=requests.recv()=>{
-                let Ok(command)=request else {return Ok(());};
+                let Ok(mut command)=request else {return Ok(());};
+                if let Some(reply)=viewer.handle(&mut command) {
+                    events.send(reply).await?;
+                    continue;
+                }
                 socket.send(Message::Text(serde_json::to_string(&command)?.into())).await?;
             }
             frame=socket.next()=>match frame.context("Server disconnected")??{
-                Message::Text(text)=>events.send(serde_json::from_str(&text)?).await?,
+                Message::Text(text)=>{
+                    let mut reply:Reply=serde_json::from_str(&text)?;
+                    viewer.apply(&mut reply.event)?;
+                    events.send(reply).await?;
+                }
                 Message::Close(Some(frame)) if !frame.reason.is_empty() => bail!("{}", frame.reason),
                 Message::Close(_)=>bail!("Server disconnected"),
                 _=>{}

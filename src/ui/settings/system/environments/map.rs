@@ -29,6 +29,29 @@ enum Node {
     Machine(Option<Endpoint>),
 }
 
+// One destination may have a desktop route and an incoming link. Only
+// machines with no matching environment ID need a separate peer card.
+struct Graph {
+    owner: Option<EntityId>,
+    links: Vec<api::EnvironmentLink>,
+    peers: Vec<api::EnvironmentLink>,
+}
+
+impl Graph {
+    fn source(&self, m: &Machine) -> bool {
+        self.owner.is_some() && self.owner == m.view
+    }
+    fn incoming(&self, m: &Machine) -> Option<&api::EnvironmentLink> {
+        self.links.iter().find(|l| Some(l.id) == m.environment)
+    }
+    fn matches(&self, m: &Machine, query: &str) -> bool {
+        m.name.to_lowercase().contains(query)
+            || self
+                .incoming(m)
+                .is_some_and(|link| link.name.to_lowercase().contains(query))
+    }
+}
+
 impl Map {
     fn leave_nodes(&mut self) {
         self.keyboard = None;
@@ -194,7 +217,7 @@ impl Workspace {
             if !map.ticked.is_empty() {
                 stops.push(controls.clear.clone());
             }
-            if self.links_on() {
+            if self.map_owner(cx).is_some() {
                 stops.push(controls.batch.clone());
             }
             stops.extend([controls.help.clone(), controls.nodes.clone()]);
@@ -205,6 +228,9 @@ impl Workspace {
         }
         if controls.retry.is_rendered(window) {
             stops.push(controls.retry.clone());
+        }
+        if !self.client.chooser {
+            self.load_setting_stops(&mut stops, cx);
         }
         if !self.client.chooser {
             stops.push(if wide {
@@ -237,11 +263,11 @@ impl Workspace {
         if !self.client.chooser && index == n - 1 {
             self.preferences.tabs.set_offset(Point::default());
         }
-        let link = self.links_on()
-            && map
-                .spots
+        let link = self.map_owner(cx).is_some_and(|owner| {
+            map.spots
                 .get(map.roving)
-                .is_some_and(|s| s.node == Node::Machine(self.client.endpoint.clone()));
+                .is_some_and(|s| s.node == Node::Machine(owner.client.endpoint.clone()))
+        });
         if controls.nodes.is_focused(window) && link && shift == map.handle_focused {
             self.preferences.environment.map.handle_focused = !shift;
             return true;
@@ -267,20 +293,23 @@ impl Workspace {
     }
 
     fn drop_environment_link(&mut self, nodes: Vec<Node>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.map_owner(cx) else {
+            return;
+        };
         if nodes.is_empty() {
             self.link_form(false, w, cx);
             return;
         }
         let destinations = nodes
             .into_iter()
-            .filter(|n| n != &Node::Machine(self.client.endpoint.clone()))
+            .filter(|n| n != &Node::Machine(owner.client.endpoint.clone()))
             .collect::<Vec<_>>();
         if destinations.len() > 1 {
             self.link_form(true, w, cx);
             return;
         }
         let address = match destinations.first() {
-            Some(Node::Peer(id, _)) => self
+            Some(Node::Peer(id, _)) => owner
                 .state
                 .links
                 .iter()
@@ -360,17 +389,23 @@ impl Workspace {
                             .position(|m| m.name.to_lowercase().contains(&q))
                             .map(|i| i + 1)
                             .or_else(|| {
-                                self.state
-                                    .links
+                                self.map_links(cx)
                                     .iter()
                                     .find(|p| p.name.to_lowercase().contains(&q))
                                     .and_then(|p| {
+                                        let machines = self.machines(cx);
+                                        let node = machines
+                                            .iter()
+                                            .find(|m| m.environment == Some(p.id))
+                                            .map_or(Node::Peer(p.id, false), |m| {
+                                                Node::Machine(m.endpoint.clone())
+                                            });
                                         self.preferences
                                             .environment
                                             .map
                                             .spots
                                             .iter()
-                                            .position(|s| s.node == Node::Peer(p.id, false))
+                                            .position(|s| s.node == node)
                                     })
                             });
                         if let Some(i) = matched {
@@ -528,7 +563,7 @@ impl Workspace {
                     .child("Clear"),
                 )
             })
-            .when(self.links_on(), |s| {
+            .when(self.map_owner(cx).is_some(), |s| {
                 s.child(
                     self.settings_button("batch-link", cx, |this, w, cx| {
                         this.link_form(true, w, cx)
@@ -598,9 +633,11 @@ impl Workspace {
             .children(
                 [
                     Some("Select a machine to manage it."),
-                    self.links_on()
+                    self.map_owner(cx)
+                        .is_some()
                         .then_some("Drag a plus onto a machine to link them."),
-                    self.links_on()
+                    self.map_owner(cx)
+                        .is_some()
                         .then_some("Shift-click or Shift-drag to select several"),
                     Some("A link reaches one machine and stops there."),
                 ]
@@ -714,13 +751,9 @@ impl Workspace {
         key.child(spacer()).child(buttons)
     }
 
-    fn map_details(&self, machines: &[Machine], cx: &Context<Self>) -> Div {
+    fn map_details(&self, machines: &[Machine], graph: &Graph, cx: &Context<Self>) -> Div {
         let selection = &self.preferences.environment.map.selected;
-        let links = if self.links_on() {
-            &self.state.links[..]
-        } else {
-            &[]
-        };
+        let links = &graph.links;
         if let Some(Node::Peer(id, edge)) = selection
             && let Some(link) = links.iter().find(|l| l.id == *id)
         {
@@ -763,11 +796,14 @@ impl Workspace {
                 .pb(px(20.))
                 .font_weight(weight())
                 .child(if links.is_empty() {
-                    format!("{count} machine{}", if count == 1 { "" } else { "s" })
+                    format!(
+                        "{count} machine{}, no links",
+                        if count == 1 { "" } else { "s" }
+                    )
                 } else {
                     format!(
                         "{} machines, {} link{}",
-                        count + links.len(),
+                        count + graph.peers.len(),
                         links.len(),
                         if links.len() == 1 { "" } else { "s" }
                     )
@@ -778,8 +814,21 @@ impl Workspace {
             info.push_str(" · ");
             info.push_str(&machine.version);
         }
-        let linked = machine.current && self.links_on();
-        let count = self.state.links.len();
+        let linked = graph.source(machine);
+        let incoming = graph.incoming(machine);
+        let access = machine.view.and_then(|id| {
+            let owner = if id == self.host_id {
+                self
+            } else {
+                self.other_hosts(cx)
+                    .into_iter()
+                    .find(|(key, _)| *key == id)?
+                    .1
+            };
+            let scopes = owner.state.client_scopes.as_ref()?;
+            Some((owner.state.environment_id, scopes.clone()))
+        });
+        let count = links.len();
         let summary = match count {
             0 => "Links to no one".into(),
             1 => "Links to 1 machine".into(),
@@ -800,9 +849,13 @@ impl Workspace {
                                 div()
                                     .truncate()
                                     .font_weight(weight())
-                                    .child(machine.name.clone()),
+                                    .child(broadcast::label(machine.name.clone(),cx)),
                             )
-                            .child(small().truncate().text_color(self.dim()).child(info)),
+                            .child(row().gap(px(6.)).text_size(px(12.)).text_color(self.dim())
+                                .when_some(access,|s,(id,scopes)|s
+                                    .child(if scopes.contains(&Scope::Operate){"Permissions"}else{"Read-only"})
+                                    .child(self.scope_summary(id,&scopes,cx)))
+                                .child(small().truncate().child(broadcast::label(info,cx)))),
                     )
                     .child(self.route_actions(machine, cx)),
             )
@@ -822,15 +875,25 @@ impl Workspace {
                                 .child(small().font_weight(weight()).child(summary))
                                 .child(self.link_button(cx)),
                         )
-                        .children(self.state.links.iter().map(|l| self.link_summary(l, cx)))
+                        .children(links.iter().map(|l| self.link_summary(l,&l.name,cx)))
                     })
                     .when(!linked, |s| {
-                        s.child(small().text_color(self.dim()).child(format!(
-                            "To link from {}, turn on Linked environments in its Labs settings.",
-                            machine.name
-                        )))
+                        let name=broadcast::label(machine.name.clone(),cx);
+                        let reason=if !machine.connected {
+                            format!("Connect to {name} to see its links.")
+                        } else if machine.endpoint.is_some(){
+                            format!("This app may not read the links {name} holds.")
+                        } else {
+                            format!("To link from {name}, turn on Linked environments in its Labs settings.")
+                        };
+                        s.child(small().text_color(self.dim()).child(reason))
                     })
-                    .when(!linked || count == 0, |s| {
+                    .when_some(incoming,|s,link|{
+                        let from=self.map_owner(cx).map(|o|o.desktop_host_name(cx)).unwrap_or_default();
+                        s.child(small().font_weight(weight()).child("Linked from 1 machine"))
+                            .child(self.link_summary(link,&from,cx))
+                    })
+                    .when(incoming.is_none() && (!linked || count == 0), |s| {
                         s.child(
                             small()
                                 .font_weight(weight())
@@ -951,7 +1014,7 @@ impl Workspace {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
-                                .child(m.name.clone()),
+                                .child(broadcast::label(m.name.clone(), cx)),
                         )
                         .child(
                             div()
@@ -963,14 +1026,16 @@ impl Workspace {
                                 .truncate()
                                 .child(if !m.connected {
                                     m.status().to_string()
-                                } else if m.current && self.links_on() {
-                                    match self.state.links.len() {
+                                } else if let Some(owner) =
+                                    self.map_owner(cx).filter(|o| Some(o.host_id) == m.view)
+                                {
+                                    match owner.state.links.len() {
                                         0 => "No links out".into(),
                                         1 => "1 link out".into(),
                                         n => format!("{n} links out"),
                                     }
                                 } else if m.endpoint.is_some() {
-                                    m.label()
+                                    "Links not readable from here".to_string()
                                 } else {
                                     "Linked environments is off".to_string()
                                 }),
@@ -997,6 +1062,7 @@ impl Workspace {
         width: f32,
         g: Geometry,
         machines: &[Machine],
+        graph: &Graph,
         query: &str,
         cx: &Context<Self>,
     ) -> Div {
@@ -1121,18 +1187,31 @@ impl Workspace {
                     .child(text),
             );
         }
-        if g.extra > 0. {
-            let index = machines.iter().position(|m| m.current).unwrap_or_default();
-            let origin = point(
-                machine_x + g.card * scale,
-                top + (56. + STEP * index as f32) * scale,
-            );
-            scene = scene.child(self.peer_graph(origin, center_y, g, scale, query, cx));
+        if let Some(index) = machines.iter().position(|m| graph.source(m)) {
+            let mid = top + (56. + STEP * index as f32) * scale;
+            if g.extra > 0. {
+                let origin = point(machine_x + g.card * scale, mid);
+                scene = scene.child(self.peer_graph(origin, center_y, g, query, &graph.peers, cx));
+            }
+            for (i, m) in machines.iter().enumerate() {
+                if let Some(link) = graph.incoming(m)
+                    && i != index
+                {
+                    scene = scene.child(self.route_link(
+                        point(machine_x, mid),
+                        top + (56. + STEP * i as f32) * scale,
+                        scale,
+                        link,
+                        m,
+                        cx,
+                    ));
+                }
+            }
         }
         for (i, m) in machines.iter().enumerate() {
             let mid = top + (56. + STEP * i as f32) * scale;
             let outside = match map.highlight() {
-                Some(Node::Peer(..)) => !m.current,
+                Some(Node::Peer(id, _)) => !graph.source(m) && m.environment != Some(*id),
                 Some(Node::Machine(endpoint)) => endpoint != &m.endpoint,
                 _ => false,
             };
@@ -1144,39 +1223,36 @@ impl Workspace {
             let wire = if outside { wire.opacity(0.25) } else { wire };
             let turn = (wire_start + pill_left) / 2.;
             let h = (scale * 1.5).max(1.);
-            let unmatched = outside || !m.name.to_lowercase().contains(query);
-            let route = match &m.endpoint {
-                None => "This device",
-                Some(Endpoint::Direct(_)) => "Remote link",
-                Some(Endpoint::Ssh { .. }) => "SSH",
-            };
+            let unmatched = outside || !graph.matches(m, query);
+            let route = m
+                .endpoint
+                .as_ref()
+                .map_or("This device", Endpoint::route_label);
+            let connected = m.connected;
             scene = scene
                 .child(
-                    div()
-                        .absolute()
-                        .top(px(center_y - h / 2.))
-                        .left(px(wire_start - 1.))
-                        .h(px(h))
-                        .w(px(turn - wire_start + 2.))
-                        .bg(wire),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(center_y.min(mid) - h / 2.))
-                        .left(px(turn))
-                        .w(px(h))
-                        .h(px((center_y - mid).abs() + h))
-                        .bg(wire),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(mid - h / 2.))
-                        .left(px(turn))
-                        .w(px(machine_x - turn + 1.))
-                        .h(px(h))
-                        .bg(wire),
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, _| {
+                            let at = |x, y| bounds.origin + point(px(x), px(y));
+                            let mut line = PathBuilder::stroke(px(h));
+                            if !connected {
+                                line = line.dash_array(&[px(4. * scale), px(4. * scale)]);
+                            }
+                            line.move_to(at(wire_start - 1., center_y));
+                            line.cubic_bezier_to(
+                                at(pill_left, mid),
+                                at(turn, center_y),
+                                at(turn, mid),
+                            );
+                            line.line_to(at(machine_x + 1., mid));
+                            if let Ok(line) = line.build() {
+                                w.paint_path(line, wire);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
                 .child(
                     row()
@@ -1208,7 +1284,7 @@ impl Workspace {
                         .w(px(g.card * scale))
                         .when(unmatched, |s| s.opacity(0.40)),
                 );
-            if m.current && self.links_on() {
+            if graph.source(m) {
                 scene = scene.child(
                     row()
                         .id("machine-link-plus")
@@ -1270,15 +1346,19 @@ impl Workspace {
             self.preferences.environment.map.leave_nodes();
         }
         let query = field.read(cx).value().trim().to_lowercase();
-        let found = machines
-            .iter()
-            .filter(|m| m.name.to_lowercase().contains(&query))
-            .count();
-        let peers = if self.links_on() {
-            &self.state.links[..]
-        } else {
-            &[]
+        let owner = self.map_owner(cx);
+        let links = self.map_links(cx);
+        let graph = Graph {
+            owner: owner.map(|o| o.host_id),
+            links: links.to_vec(),
+            peers: links
+                .iter()
+                .filter(|p| !machines.iter().any(|m| m.environment == Some(p.id)))
+                .cloned()
+                .collect(),
         };
+        let found = machines.iter().filter(|m| graph.matches(m, &query)).count();
+        let peers = &graph.peers;
         let found = found
             + peers
                 .iter()
@@ -1288,10 +1368,10 @@ impl Workspace {
         self.preferences
             .environment
             .map
-            .layout(width, geometry, machines, peers);
+            .layout(width, geometry, machines, &graph);
         self.group(vec![
             self.environment_toolbar(&field, found, window, cx),
-            self.environment_scene(width, geometry, machines, &query, cx),
+            self.environment_scene(width, geometry, machines, &graph, &query, cx),
             self.environment_legend(cx),
             col()
                 .flex_none()
@@ -1299,7 +1379,7 @@ impl Workspace {
                 .when(self.preferences.environment.offline(), |s| {
                     s.child(self.environment_retry(false, cx))
                 })
-                .child(self.map_details(machines, cx)),
+                .child(self.map_details(machines, &graph, cx)),
         ])
     }
 }

@@ -1,6 +1,23 @@
 use super::*;
 use kit::component::input::{Copy, Paste, SelectAll};
 
+// The side panel already has its own hide button in the tab bar.
+const TERMINAL_TOOLS: [(&str, &str, &str); 5] = [
+    (
+        "square-split-horizontal",
+        "terminal.split",
+        "Split Terminal Horizontally",
+    ),
+    (
+        "square-split-vertical",
+        "terminal.splitVertical",
+        "Split Terminal Vertically",
+    ),
+    ("plus", "terminal.new", "New Terminal"),
+    ("trash", "terminal.close", "Close Terminal"),
+    ("x", "terminal.toggle", "Hide Terminal"),
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Tool(Id, usize),
@@ -14,6 +31,7 @@ impl Target {
         match self {
             Target::Tool(_, i @ 0..=1) => Act::SplitTerminal(i == 1),
             Target::Tool(_, 2) => Act::NewTerminal,
+            Target::Tool(_, 4) => Act::Terminal,
             Target::Tool(id, _) | Target::Close(id) => Act::CloseTerminal(id),
             Target::Group(id) | Target::Label(id) => Act::PickTerminal(id),
         }
@@ -47,6 +65,10 @@ fn outline() -> Div {
 }
 
 impl Workspace {
+    fn terminal_tools(&self) -> &'static [(&'static str, &'static str, &'static str)] {
+        &TERMINAL_TOOLS[..TERMINAL_TOOLS.len() - usize::from(self.terminal_in_panel())]
+    }
+
     pub(in crate::ui) fn terminal_tab_focused(&self, window: &Window) -> bool {
         self.focused_tab(window).is_some()
     }
@@ -193,7 +215,13 @@ impl Workspace {
                 let split = groups.iter().any(|(_, members, _)| {
                     members.len() < MAX_SPLIT && members.iter().any(|(_, t)| *t == id)
                 });
-                let mut order: Vec<_> = ((if split { 0 } else { 2 })..4)
+                let mut order: Vec<_> = ((if !self.can_use_terminal() {
+                    4
+                } else if split {
+                    0
+                } else {
+                    2
+                })..self.terminal_tools().len())
                     .map(|i| Target::Tool(id, i))
                     .collect();
                 if groups.len() > 1 || groups.first().is_some_and(|g| g.1.len() > 1) {
@@ -205,7 +233,10 @@ impl Workspace {
                             .1;
                         order.push(Target::Group(active));
                         for (_, id) in members {
-                            order.extend([Target::Close(id), Target::Label(id)]);
+                            if self.can_use_terminal() {
+                                order.push(Target::Close(id));
+                            }
+                            order.push(Target::Label(id));
                         }
                     }
                 }
@@ -332,7 +363,8 @@ impl Workspace {
             for &(index, id) in members {
                 let selected = id == active;
                 let hover = self.edit_menu.is_none() && self.terminal_state.hovered_tab == Some(id);
-                let show_close = hover || outlined == Some(Target::Close(id));
+                let show_close =
+                    self.can_use_terminal() && (hover || outlined == Some(Target::Close(id)));
                 let color = if selected || hover {
                     self.fg()
                 } else {
@@ -454,15 +486,7 @@ impl Workspace {
             .h(px(21.))
             .flex_none();
         let edge = self.edge();
-        for (i, name) in [
-            "square-split-horizontal",
-            "square-split-vertical",
-            "plus",
-            "trash",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, &(name, command, label)) in self.terminal_tools().iter().enumerate() {
             if i > 0 {
                 buttons = buttons.child(
                     div()
@@ -471,22 +495,12 @@ impl Workspace {
                         .bg(edge),
                 );
             }
-            let enabled = split || i > 1;
-            let shortcut = shortcuts::label(self.binding(
-                [
-                    "terminal.split",
-                    "terminal.splitVertical",
-                    "terminal.new",
-                    "terminal.close",
-                ][i],
-            ));
-            let label = [
-                "Split Terminal Horizontally",
-                "Split Terminal Vertically",
-                "New Terminal",
-                "Close Terminal",
-            ][i];
-            let hint = if !enabled {
+            let read_only = !self.can_use_terminal() && i != 4;
+            let enabled = !read_only && (split || i > 1);
+            let shortcut = shortcuts::label(self.binding(command));
+            let hint = if read_only {
+                format!("{label} (read-only)")
+            } else if !enabled {
                 format!("{label} (max {MAX_SPLIT} per group)")
             } else if shortcut.is_empty() {
                 label.to_string()

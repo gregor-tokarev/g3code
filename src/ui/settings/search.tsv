@@ -5,6 +5,8 @@ Worktrees	Worktree location	worktree location folder directory path drive extern
 Maintenance	Artifacts and logs	disk storage delete old browser artifacts screenshots captures rotated logs cleanup retention
 Threads	Project defaults and overrides	model workspace environments projects inheritance checkout
 Projects	Project overview	Pin	Pinned projects come first in project pickers.	name icon emoji image checkout remove delete
+Projects	Add project	choose a project open folder clone repository
+Projects	Import projects and their threads	welcome page session history conversations codex claude pi
 Threads	Default model	new thread project provider reasoning effort
 Threads	Fallback model	fallback agent provider out of usage new threads
 Threads	Permissions	new thread default runtime mode supervised approvals auto accept edits full access
@@ -39,6 +41,11 @@ Threads	Snooze until limits reset	usage quota rate limit reset wake recover cont
 Threads	Resume after usage limits	usage quota rate limit reset recover continue
 General	Working section	hide fold running monitoring threads inbox sidebar shelf
 Labs	Boring sidebar (group by project)	beta folders project tree classic sidebar
+Labs	Two-line folder rows	beta boring sidebar multiline project folder thread card appearance
+Labs	Thread groups	beta add move organize related threads folder group names icons
+Labs	Group color background	beta thread group tint icon color
+Labs	Broadcast mode	hide detected sensitive emails IP addresses API keys prices on screen privacy streaming screen sharing
+Labs	Thread pop-out windows	open thread in own window detach separate pop out title right-click menu
 Chat	Tool calls in chat	hide tool calls commands edits searches work log activity quiet chat zen final answers only
 Chat	Screen reader announcements	accessibility a11y screen reader nvda jaws voiceover orca narrator announce messages activity steps
 Chat	Screen reader window title	accessibility a11y screen reader nvda jaws voiceover orca narrator window title tab title alt tab taskbar thread status order working approval
@@ -54,6 +61,7 @@ Threads	Auto-settle merged threads	pull request merge closed automatically sideb
 Threads	Keep threads with a PR	pull request inactivity auto-settle merge close sidebar
 Threads	Days of inactivity before auto-settle	thread timeout activity sidebar
 General	Thread notifications	notification sound alert completion input approval desktop
+General	Only when a thread needs you	notifications quiet successful finished turns approval questions failure sound
 General	In-app notifications	notification toast popup completion input approval failure
 General	Show usage consumed	usage limits bar progress fill drain remaining allowance percentage quota
 General	Language	locale translation english deutsch german español spanish français french português portuguese brasil brazilian chinese 中文 japanese 日本語 korean 한국어 russian русский swedish svenska sprache idioma langue 语言 言語 언어 язык
@@ -146,5 +154,6 @@ Sharing & access	Preview tunnel	localhost loopback port forwarding open on this 
 Sharing & access	This machine	connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint
 Environments	Linked environments	link peer another machine vps agents work there handoff pairing code
 Environments	Environments	add pair backend host code ssh config agent tunnel saved g3 connect
+Environments	Load balancing	automatically balance load shared projects machines preference cpu memory prefer normal less often manual only
 Environments	Pull request sharing	pull request routing trusted environments shared credentials permissions read actions source control GitHub Cursor Origin GitLab GitCafe TanStack Source Forgejo Bitbucket Azure DevOps
 Archive	Archived threads	restore reopen deleted history projects

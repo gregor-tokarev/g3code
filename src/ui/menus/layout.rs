@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn keycap(text: &'static str) -> Div {
+pub(super) fn keycap(text: impl Into<SharedString>) -> Div {
     row()
         .justify_center()
         .min_w(px(20.))
@@ -10,7 +10,28 @@ pub(super) fn keycap(text: &'static str) -> Div {
         .text_size(px(12.))
         .font_weight(weight())
         .bg(rgba(0x88888825))
-        .child(text)
+        .child(text.into())
+}
+
+pub(super) fn shortcut_caps(key: &str) -> Div {
+    row().flex_none().gap(px(4.)).children(
+        settings::shortcut_parts(key)
+            .into_iter()
+            .map(|part| keycap(part.to_owned())),
+    )
+}
+
+fn inline_hint(item: &Item) -> Option<&str> {
+    match item.action {
+        Act::Triage
+        | Act::CopyReference
+        | Act::PinProject(_)
+        | Act::HostOpen(_)
+        | Act::ProjectSettings(_)
+        | Act::Setting(..) => Some(item.hint.strip_prefix("Settings · ").unwrap_or(&item.hint)),
+        _ => None,
+    }
+    .filter(|value| !value.is_empty())
 }
 
 // Keep the distinguishing end of a long ref visible. The flexible head
@@ -49,6 +70,139 @@ pub(in crate::ui) fn branch_label(name: String) -> Div {
 }
 
 impl Workspace {
+    fn group_chooser(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let accent = self.scheme_color("accent", rgb(0x346bf1));
+        let (submit, action) = self.group_submit(cx);
+        let mut body = col()
+            .id("group-choices")
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
+            .px(px(24.))
+            .pb(px(24.));
+        for (i, item) in self.items(cx).into_iter().enumerate() {
+            let Act::Group(GroupAction::Apply(Some(group))) = &item.action else {
+                continue;
+            };
+            let mark = self.group_icon(group.icon.as_ref(), 16.);
+            body = body.child(
+                self.button_base(format!("group-choice-{i}"), item.action, cx)
+                    .h(px(36.))
+                    .justify_start()
+                    .gap(px(8.))
+                    .font_weight(FontWeight::NORMAL)
+                    .when(self.menu_navigated && self.cursor == i, |r| {
+                        r.bg(self.over())
+                    })
+                    .hover(|r| r.bg(self.over()))
+                    .child(mark)
+                    .child(div().min_w_0().truncate().child(item.title)),
+            );
+        }
+        let submit_button = match action {
+            Some(action) => self
+                .button_base("group-submit", action, cx)
+                .hover(|s| s.opacity(0.84)),
+            None => row()
+                .id("group-submit")
+                .justify_center()
+                .cursor_default()
+                .opacity(0.5),
+        };
+        col()
+            .id("group-chooser")
+            .relative()
+            .w(px(448.))
+            .max_w(relative(0.95))
+            .max_h(relative(0.9))
+            .rounded(px(16.))
+            .border_1()
+            .border_color(self.edge())
+            .bg(self.bg())
+            .overflow_hidden()
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .text_color(self.fg())
+            .shadow_xl()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                col()
+                    .p(px(24.))
+                    .pb(px(12.))
+                    .gap(px(16.))
+                    .flex_none()
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .font_weight(weight())
+                            .text_size(px(20.))
+                            .line_height(px(28.))
+                            .child(icon("list-tree").size(px(16.)))
+                            .child("Add to group"),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .h(px(32.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(
+                                if self.query.read(cx).focus_handle(cx).is_focused(window) {
+                                    accent
+                                } else {
+                                    self.edge()
+                                },
+                            )
+                            .bg(self.surface())
+                            .child(
+                                Input::new(&self.query)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .w_full(),
+                            ),
+                    ),
+            )
+            .child(body)
+            .child(
+                row()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(self.edge())
+                    .bg(rgba(0x8888880b))
+                    .gap(px(8.))
+                    .py(px(16.))
+                    .px(px(24.))
+                    .justify_end()
+                    .child(
+                        self.button_base("group-cancel", Act::Dismiss, cx)
+                            .h(px(32.))
+                            .px(px(11.))
+                            .border_1()
+                            .border_color(self.fg().opacity(0.14))
+                            .bg(self.surface())
+                            .hover(|s| s.bg(self.over()))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        submit_button
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .bg(accent)
+                            .text_color(rgb(0xffffff))
+                            .font_weight(weight())
+                            .child(submit),
+                    ),
+            )
+            .child(
+                self.tool("x", Act::Dismiss, cx)
+                    .absolute()
+                    .right(px(10.))
+                    .top(px(10.))
+                    .aria_label("Close"),
+            )
+    }
+
     pub(in crate::ui) fn menu_view(
         &self,
         menu: Menu,
@@ -64,6 +218,9 @@ impl Workspace {
         if menu == Menu::DeviceSetup {
             return self.device_setup_dialog(window, cx);
         }
+        if menu == Menu::Group(GroupMenu::Edit) {
+            return self.project_icon_dialog(window, cx);
+        }
         let mut overlay = col()
             .id("menu-overlay")
             .absolute()
@@ -74,6 +231,13 @@ impl Workspace {
         let w = unscale_px(size.width);
         let h = unscale_px(size.height);
         let backdrop = self.dialog_tint(false, 0x000000ca);
+        if menu == Menu::Group(GroupMenu::Choose) {
+            return overlay
+                .bg(backdrop)
+                .items_center()
+                .justify_center()
+                .child(self.group_chooser(window, cx));
+        }
         if let Some(branch) = self.default_ref_warning() {
             return overlay
                 .bg(backdrop)
@@ -81,6 +245,13 @@ impl Workspace {
                 .justify_center()
                 .items_center()
                 .child(self.default_ref_view(branch, window, cx));
+        }
+        if let Menu::Transfer(_) = menu {
+            return overlay
+                .bg(backdrop)
+                .items_center()
+                .justify_center()
+                .child(self.transfer_dialog(window, cx));
         }
         if let Menu::Move(id) = menu {
             return overlay
@@ -98,7 +269,9 @@ impl Workspace {
         }
         let (results_menu, items) = match menu {
             Menu::Contents => (menu, Vec::new()),
-            Menu::AddProject | Menu::PaletteThread(..) => self.submenu_results(menu, cx),
+            Menu::AddProject | Menu::ProjectHosts | Menu::PaletteThread(..) => {
+                self.submenu_results(menu, cx)
+            }
             _ => (menu, self.items(cx)),
         };
         let menu = if menu == Menu::NewThread
@@ -126,7 +299,12 @@ impl Workspace {
                     0.
                 });
             let width = if host {
-                px(216.).min(size.width - px(32.))
+                let longest = items
+                    .iter()
+                    .map(|item| item.title.chars().count())
+                    .max()
+                    .unwrap_or_default();
+                px((64. + longest as f32 * 7.).clamp(164., 320.)).min(size.width - px(32.))
             } else if items.len() > 2 {
                 px(336.).min(size.width - px(32.))
             } else {
@@ -235,12 +413,12 @@ impl Workspace {
                 items.len() as f32 * 28.
             };
             let height = (list_height
-                + if t.planned_worktree.is_some() {
+                + if self.draft_worktree_plan(t).is_some() {
                     102.
                 } else {
                     68.
                 })
-            .min(if t.planned_worktree.is_some() {
+            .min(if self.draft_worktree_plan(t).is_some() {
                 302.
             } else {
                 266.
@@ -360,7 +538,7 @@ impl Workspace {
                         ),
                 )
                 .child(refs)
-                .when_some(t.planned_worktree.as_ref(), |s, plan| {
+                .when_some(self.draft_worktree_plan(t), |s, plan| {
                     s.child(self.start_ref_toggle(plan.from_remote, cx))
                 });
             return overlay.child(panel);
@@ -520,6 +698,9 @@ impl Workspace {
         if matches!(
             menu,
             Menu::Thread(_)
+                | Menu::HostThread(..)
+                | Menu::Folder(_)
+                | Menu::Group(GroupMenu::Heading)
                 | Menu::Title(_)
                 | Menu::Header(_)
                 | Menu::CopyThread(_)
@@ -540,7 +721,9 @@ impl Workspace {
             );
         let project_form = matches!(
             menu,
-            Menu::AddProject | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
+            Menu::AddProject
+                | Menu::ProjectHosts
+                | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
         );
         let new_project = menu == Menu::Field(Field::Create);
         let command = matches!(menu, Menu::Palette | Menu::PaletteThread(..));
@@ -581,11 +764,9 @@ impl Workspace {
         let no_target = project_search && self.current().is_none();
         let narrow = w < 640.;
         let titlebar = if cfg!(target_os = "linux") { 60. } else { 16. };
-        let max_modal = if menu == Menu::Files {
-            (h * 0.76).min(544.) + 91.
-        } else {
-            420.
-        };
+        // The file list shares the command dialog's outer height and
+        // position, even when its own scroll area can grow taller.
+        let max_modal = 420.;
         let (y, bottom) = if narrow {
             let inset = (h * 0.04).max(16.);
             (inset.max(titlebar), inset)
@@ -631,11 +812,14 @@ impl Workspace {
                     } else {
                         self.sidebar_space(window)
                     };
-                    left = 8.;
+                    // Align with the project filter, then shift the menu
+                    // inside the window when the drawer is narrow.
+                    left = rail_width - 64.;
                     top = 94.;
-                    (rail_width - 16.)
-                        .clamp(220., 288.)
-                        .min((w - 16.).max(0.))
+                    if !self.sidebar_visible() || !self.other_hosts(cx).is_empty() {
+                        max_list = (h - top - 51.).max(0.);
+                    }
+                    288_f32.min((w - 8.).max(0.))
                 } else {
                     let bounds = self.branch_bounds.get();
                     if bounds.size.width > px(0.) {
@@ -890,12 +1074,15 @@ impl Workspace {
             return overlay
                 .child(result.when(!pop, |r| r.child(self.menu_footer(menu, true, narrow, cx))));
         }
-        let menu = if matches!(menu, Menu::AddProject | Menu::PaletteThread(..)) {
+        let menu = if matches!(
+            menu,
+            Menu::AddProject | Menu::ProjectHosts | Menu::PaletteThread(..)
+        ) {
             results_menu
         } else {
             menu
         };
-        let project_choices = new_project || menu == Menu::AddProject;
+        let project_choices = new_project || matches!(menu, Menu::AddProject | Menu::ProjectHosts);
         let command = matches!(menu, Menu::Palette | Menu::PaletteThread(..));
         let file_group = if menu == Menu::Files {
             self.project_name(self.current().and_then(|t| t.project))
@@ -906,7 +1093,6 @@ impl Workspace {
         let query_empty = query.is_empty();
         let palette_window = menu == Menu::Palette && !pop && !new_project && !items.is_empty();
         let mut palette_total_h = 16.0_f32;
-        let mut palette_has_wrapped = false;
         let mut palette_heights: Vec<f32> = Vec::new();
         if palette_window {
             palette_heights.reserve(items.len());
@@ -918,13 +1104,13 @@ impl Workspace {
                     "Suggestions"
                 } else if item.hint.starts_with("Settings ·") {
                     "Settings"
-                } else if matches!(item.action, Act::OpenMatch(_)) {
+                } else if matches!(item.action, Act::OpenMatch(_) | Act::HostMatch(..)) {
                     "In messages"
                 } else if item.icon == "palette-project" {
                     "Projects"
                 } else if item.icon == "palette-new" {
                     "Suggestions"
-                } else if matches!(item.action, Act::Open(_)) {
+                } else if matches!(item.action, Act::Open(_) | Act::HostThread(..)) {
                     if query_empty {
                         "Recent Threads"
                     } else {
@@ -946,31 +1132,14 @@ impl Workspace {
                     h += 28.0;
                 }
                 prev_group = group;
-                let project_target = self.palette_project_id(item).is_some();
-                let has_conversation = if project_target {
-                    false
-                } else {
-                    match &item.action {
-                        Act::Open(id) => Some(*id),
-                        Act::OpenMatch(hit) => Some(hit.thread),
-                        _ => None,
-                    }
-                    .is_some_and(|id| self.state.threads.iter().any(|thread| thread.id == id))
-                };
-                let metadata = has_conversation
-                    && matches!(item.action, Act::Open(_))
-                    && !item.hint.starts_with("Project: ")
-                    && !item.hint.starts_with("ID or link: ");
+                let owner = item.palette_owner(self, cx);
+                let project_target = owner.and_then(|o| o.palette_project_id(item)).is_some();
+                let has_conversation =
+                    !project_target && owner.is_some_and(|o| item.palette_thread(o).is_some());
+                let metadata = has_conversation && item.palette_metadata();
                 let description = project_target
                     || has_conversation
-                    || matches!(item.action, Act::CopyReference)
-                    || (item.icon.is_empty() && !item.hint.is_empty())
-                    || matches!(item.action, Act::PinProject(_))
-                    || item.title == "Project settings"
-                    || group == "Settings"
-                    || item.title == "Triage an issue";
-                let wraps = item.title == "Triage an issue";
-                palette_has_wrapped |= wraps;
+                    || (item.icon.is_empty() && !item.hint.is_empty());
                 h += if metadata {
                     50.0
                 } else if description {
@@ -982,8 +1151,7 @@ impl Workspace {
                 palette_heights.push(h);
             }
         }
-        let palette_layout =
-            (palette_window && !palette_has_wrapped).then_some((max_list, palette_total_h));
+        let palette_layout = palette_window.then_some((max_list, palette_total_h));
         let palette_overflow = palette_layout.map(|(max_h, total_h)| total_h > max_h + 1.0);
         let mut list = col()
             .id("menu-results")
@@ -1010,7 +1178,7 @@ impl Workspace {
         if items.is_empty() {
             list = if matches!(
                 menu,
-                Menu::Palette | Menu::PaletteThread(..) | Menu::AddProject
+                Menu::Palette | Menu::PaletteThread(..) | Menu::AddProject | Menu::ProjectHosts
             ) {
                 list.child(
                     row()
@@ -1020,6 +1188,10 @@ impl Workspace {
                         .text_color(self.dim())
                         .child(if query.starts_with('>') {
                             "No matching actions."
+                        } else if menu == Menu::Palette
+                            && let Some(status) = self.palette_search.status()
+                        {
+                            status
                         } else {
                             "No matching commands, projects, or threads."
                         }),
@@ -1052,6 +1224,7 @@ impl Workspace {
                 | Menu::Themes
                 | Menu::Appearance
                 | Menu::AddProject
+                | Menu::ProjectHosts
         );
         let active_cursor = if auto_highlight {
             if items
@@ -1067,7 +1240,7 @@ impl Workspace {
         } else {
             None
         };
-        let file_highlight = menu == Menu::Files && self.has_file_highlight_query(&query);
+        let file_query = (menu == Menu::Files).then(|| search::file_match_query(&query));
         let mut cursor_y = 8.0_f32;
         let mut last = "";
         for (i, item) in items.into_iter().enumerate() {
@@ -1086,13 +1259,18 @@ impl Workspace {
                             col()
                                 .min_w_0()
                                 .flex_1()
-                                .child(div().truncate().line_height(px(20.)).child(item.title))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .line_height(px(20.))
+                                        .child(broadcast::label(item.title, cx)),
+                                )
                                 .child(
                                     small()
                                         .truncate()
                                         .line_height(px(16.))
                                         .text_color(self.dim().opacity(0.85))
-                                        .child(item.hint),
+                                        .child(broadcast::label(item.hint, cx)),
                                 ),
                         ),
                 );
@@ -1106,10 +1284,12 @@ impl Workspace {
                     "Suggestions"
                 }
                 Menu::Palette if item.hint.starts_with("Settings ·") => "Settings",
-                Menu::Palette if matches!(item.action, Act::OpenMatch(_)) => "In messages",
+                Menu::Palette if matches!(item.action, Act::OpenMatch(_) | Act::HostMatch(..)) => {
+                    "In messages"
+                }
                 Menu::Palette if item.icon == "palette-project" => "Projects",
                 Menu::Palette if item.icon == "palette-new" => "Suggestions",
-                Menu::Palette if matches!(item.action, Act::Open(_)) => {
+                Menu::Palette if matches!(item.action, Act::Open(_) | Act::HostThread(..)) => {
                     if query_empty {
                         "Recent Threads"
                     } else {
@@ -1126,6 +1306,10 @@ impl Workspace {
                 Menu::Palette => "Actions",
                 Menu::Files => &file_group,
                 Menu::AddProject => "Sources",
+                Menu::ProjectHosts => "Environments",
+                Menu::Field(Field::Create) if matches!(item.action, Act::HostAdd(_)) => {
+                    "Environments"
+                }
                 Menu::Themes => "Change theme",
                 Menu::Appearance => "Change appearance",
                 Menu::PaletteThread(_, submenu) => submenu.label(),
@@ -1172,24 +1356,37 @@ impl Workspace {
                 );
             }
             last = group;
-            let project_target = self.palette_project_id(&item);
-            let conversation = if project_target.is_some() {
-                None
+            let host = item.palette_host();
+            let Some(owner) = item.palette_owner(self, cx) else {
+                continue;
+            };
+            let project_target = owner.palette_project_id(&item);
+            let conversation = if project_target.is_none() && command {
+                item.palette_thread(owner)
             } else {
-                match &item.action {
-                    Act::Open(id) if menu == Menu::Palette => Some(*id),
-                    Act::OpenMatch(hit) => Some(hit.thread),
-                    _ => None,
-                }
-                .and_then(|id| self.state.threads.iter().find(|thread| thread.id == id))
+                None
             };
             let copy_reference = matches!(item.action, Act::CopyReference);
             // The inline project, location and provider metadata occupies an
             // 18px line. Match hints and message snippets have a 16px line.
-            let metadata = conversation.is_some()
-                && matches!(item.action, Act::Open(_))
-                && !item.hint.starts_with("Project: ")
-                && !item.hint.starts_with("ID or link: ");
+            let metadata = conversation.is_some() && item.palette_metadata();
+            let environment = match item.action {
+                Act::HostAdd(id) => Some(id),
+                _ => None,
+            };
+            let publish = matches!(item.action, Act::TogglePublish);
+            let wrap_description = publish && item.hint.contains([' ', '-', '/']);
+            let inline = if matches!(menu, Menu::AddProject | Menu::ProjectHosts)
+                || new_project && !wrap_description
+            {
+                Some(item.hint.as_str())
+            } else if command {
+                inline_hint(&item)
+            } else {
+                None
+            };
+            let has_inline = inline.is_some();
+            let project_binding = self.palette_project_binding(&item);
             let plain_suggestion = command && item.icon.is_empty();
             let swatches = match item.action {
                 Act::Theme(name) => settings::THEMES.iter().position(|&theme| name == theme),
@@ -1197,24 +1394,11 @@ impl Workspace {
             };
             let description = project_target.is_some()
                 || conversation.is_some()
-                || copy_reference
                 || plain_suggestion && !item.hint.is_empty()
-                || (command && matches!(item.action, Act::PinProject(_)))
-                || item.title == "Project settings"
-                || matches!(
-                    menu,
-                    Menu::AddProject | Menu::Field(Field::Create) | Menu::Files
-                )
-                || group == "Settings"
-                || item.title == "Triage an issue";
+                || wrap_description;
             let project = project_choices;
             let setup = menu == Menu::AddProject
                 && matches!(item.action, Act::Settings("Source control & issues"));
-            let publish = matches!(item.action, Act::TogglePublish);
-            // Only wrap a proposed repository name at a word boundary.
-            // A single long identifier should stop before the checkbox.
-            let wrap_description = publish && item.hint.contains([' ', '-', '/'])
-                || command && item.title == "Triage an issue";
             let nested = matches!(
                 item.action,
                 Act::Menu(Menu::Appearance | Menu::Themes | Menu::PaletteThread(..))
@@ -1222,18 +1406,20 @@ impl Workspace {
                 && matches!(item.action, Act::Menu(Menu::AddProject)))
                 || item.hint == "›";
             let label = if let Some(thread) = conversation {
-                self.palette_conversation(thread, &item, &query)
+                owner.palette_conversation(thread, &item, &query, cx)
+            } else if let Some(needle) = &file_query {
+                self.file_result_label(&item.title, &item.hint, needle)
             } else {
-                let title: AnyElement = if menu == Menu::Files {
-                    self.file_label(item.title.clone(), &query).into_any_element()
-                } else if menu == Menu::Palette
+                let displayed = broadcast::label(item.title.clone(), cx);
+                let title: AnyElement = if menu == Menu::Palette
                     && project_target.is_none()
                     && item.icon == "square-pen"
                     && item.title.starts_with("New thread in ")
                 {
-                    StyledText::new(item.title.clone())
+                    let len = displayed.len();
+                    StyledText::new(displayed)
                         .with_highlights([(
-                            "New thread in ".len()..item.title.len(),
+                            "New thread in ".len()..len,
                             HighlightStyle {
                                 font_weight: Some(FontWeight::SEMIBOLD),
                                 ..Default::default()
@@ -1241,38 +1427,56 @@ impl Workspace {
                         )])
                         .into_any_element()
                 } else {
-                    item.title.clone().into_any_element()
+                    displayed.into_any_element()
                 };
-                let mut label = col()
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .when(wrap_description, |s| s.flex_1())
-                    .when(file_highlight, |s| s.text_color(self.dim()))
-                    .when(setup, |s| s.opacity(0.60))
-                    .child(div().truncate().child(title));
+                let mut label = if let Some(text) = inline {
+                    row()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .child(div().min_w_0().truncate().child(title))
+                        .child(
+                            small()
+                                .max_w(px(227.))
+                                .min_w_0()
+                                .truncate()
+                                .text_color(self.dim().opacity(0.72))
+                                .child(broadcast::label(text.to_owned(), cx)),
+                        )
+                } else {
+                    col()
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .when(wrap_description, |s| s.flex_1())
+                        .when(setup, |s| s.opacity(0.60))
+                        .child(div().truncate().child(title))
+                };
                 if description {
-                    let hint: AnyElement = if menu == Menu::Files {
-                        self.file_label(item.hint.clone(), &query).into_any_element()
-                    } else {
-                        item.hint.clone().into_any_element()
-                    };
                     label = label.child(
                         small()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .items_center()
+                            .min_w_0()
+                            .when(project_target.is_some() && owner.client.remote, |r| {
+                                r.child(icon(owner.machine_glyph()).size(px(12.)).flex_none())
+                            })
                             .when(wrap_description, |s| {
                                 s.whitespace_normal().line_height(px(16.))
                             })
                             .when(!wrap_description, |s| s.truncate())
-                            .text_color(
-                                if project
-                                    || menu == Menu::Palette
-                                    || (menu == Menu::Files && !file_highlight)
-                                {
-                                    self.dim().opacity(0.72)
-                                } else {
-                                    self.dim()
-                                },
-                            )
-                            .child(hint),
+                            .text_color(if project || menu == Menu::Palette {
+                                self.dim().opacity(0.72)
+                            } else {
+                                self.dim()
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .when(!wrap_description, |s| s.truncate())
+                                    .child(broadcast::label(item.hint.clone(), cx)),
+                            ),
                     );
                 }
                 label
@@ -1302,6 +1506,7 @@ impl Workspace {
             }
             .justify_start()
             .w_full()
+            .when(command, |s| s.font_weight(FontWeight::NORMAL))
             .gap(px(8.))
             .font_weight(FontWeight::NORMAL)
             .px(px(8.))
@@ -1309,9 +1514,12 @@ impl Workspace {
                 50.
             } else if description {
                 48.
+            } else if environment.is_some() {
+                36.
             } else {
                 32.
             }))
+            .when(disabled && !setup, |s| s.cursor_default().opacity(0.5))
             .when(wrap_description, |s| s.h_auto().min_h(px(48.)).py(px(6.)))
             .rounded(px(if pop { 4. } else { 8. }))
             .when(highlighted, |s| {
@@ -1335,7 +1543,7 @@ impl Workspace {
             if plain_suggestion {
                 choice = choice.pl(px(16.));
             } else if let Some(id) = project_target {
-                choice = choice.child(self.project_badge_at(Some(id), 16.).mb(px(16.)));
+                choice = choice.child(owner.project_badge_at(Some(id), 16.).mb(px(16.)));
             } else {
                 choice = choice.child(
                     row()
@@ -1361,39 +1569,58 @@ impl Workspace {
             }
             choice = choice
                 .child(label)
-                .when(!wrap_description, |s| s.child(spacer()));
+                .when(!wrap_description && menu != Menu::Files, |s| {
+                    s.child(spacer())
+                });
             if let Some(id) = project_target {
-                if highlighted || self.cursor == i || self.project_pinned(id) {
-                    choice = choice.child(self.project_pin_button(id, cx).id(("palette-pin", i)));
+                if owner.can_pin_project()
+                    && (highlighted || self.cursor == i || owner.project_pinned(id))
+                {
+                    choice = choice.child(
+                        self.picker_pin_button(host, owner, id, cx)
+                            .id(("palette-pin", i)),
+                    );
                 } else {
                     choice = choice.child(div().size(px(24.)).flex_none());
                 }
-                if item.icon == "palette-new"
-                    && let Some(index) = self
-                        .picker_projects
-                        .iter()
-                        .take(9)
-                        .position(|&p| p == Some(id))
-                    && !self.jump_binding(index + 1).is_empty()
-                {
-                    choice = choice.child(
-                        small()
-                            .flex_none()
-                            .text_color(self.dim())
-                            .font_weight(weight())
-                            .child(shortcuts::label(&self.jump_binding(index + 1))),
-                    );
+                if let Some(key) = project_binding {
+                    choice = choice.child(shortcut_caps(&key).text_color(self.dim()));
                 }
             }
             if let Some(thread) = conversation {
+                if owner.client.remote {
+                    choice = choice.child(
+                        icon(owner.machine_glyph())
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(self.dim()),
+                    );
+                }
                 choice = choice.child(
                     small()
                         .flex_none()
                         .min_w(px(48.))
                         .text_right()
                         .text_color(self.dim().opacity(0.72))
-                        .child(self.relative_time(thread.updated)),
+                        .child(self.relative_time(thread.activity_at())),
                 );
+            }
+            if let Some(id) = environment {
+                if new_project && id == self.host_id {
+                    choice = choice.child(icon("check").size(px(16.)).text_color(self.dim()));
+                }
+                let other = self.other_host(id, cx);
+                let owner = other.as_ref().map_or(self, |v| v.read(cx));
+                let pinned = owner.desktop_pinned(cx);
+                if owner.can_pin_machine(cx) && (highlighted || pinned) {
+                    choice = choice.child(self.palette_pin_button(
+                        format!("pin-project-host-{id:?}"),
+                        &item.title,
+                        pinned,
+                        cx,
+                        move |this, cx| this.toggle_project_host_pin(id, cx),
+                    ));
+                }
             }
             if setup {
                 let setup_button = row()
@@ -1426,31 +1653,40 @@ impl Workspace {
                 choice = choice.child(self.checkbox_mark(self.publishes(), false, narrow));
             }
             if !description
+                && menu != Menu::Files
+                && !has_inline
                 && !item.hint.is_empty()
                 && item.hint != "›"
                 && !(command && item.hint == "Unassigned")
             {
-                choice = choice.child(
-                    small()
-                        .font_weight(if item.hint == "Current" {
-                            FontWeight::NORMAL
-                        } else {
-                            weight()
-                        })
-                        .text_color(if item.hint == "Current" {
-                            self.dim().opacity(0.72)
-                        } else {
-                            self.dim()
-                        })
-                        .max_w(px(210.))
-                        .when(command, |s| s.flex_none())
-                        .truncate()
-                        .child(if command {
-                            item.hint.replace('+', "\u{200a}+\u{200a}")
-                        } else {
-                            item.hint
-                        }),
-                );
+                if command
+                    && (item.hint.contains('+')
+                        || matches!(item.hint.as_str(), "Esc" | "Enter" | "Tab")
+                        || item
+                            .hint
+                            .strip_prefix('F')
+                            .is_some_and(|s| s.parse::<u8>().is_ok()))
+                {
+                    choice = choice.child(shortcut_caps(&item.hint).text_color(self.dim()));
+                } else {
+                    choice = choice.child(
+                        small()
+                            .font_weight(if item.hint == "Current" {
+                                FontWeight::NORMAL
+                            } else {
+                                weight()
+                            })
+                            .text_color(if item.hint == "Current" {
+                                self.dim().opacity(0.72)
+                            } else {
+                                self.dim()
+                            })
+                            .max_w(px(210.))
+                            .when(command, |s| s.flex_none())
+                            .truncate()
+                            .child(item.hint),
+                    );
+                }
             }
             if let Some(theme) = swatches {
                 choice =
@@ -1461,11 +1697,8 @@ impl Workspace {
                     ));
             }
             if copy_reference && !self.binding("chat.copy").is_empty() {
-                choice = choice.child(
-                    small()
-                        .text_color(self.dim())
-                        .child(shortcuts::label(self.binding("chat.copy"))),
-                );
+                choice =
+                    choice.child(shortcut_caps(self.binding("chat.copy")).text_color(self.dim()));
             }
             if nested {
                 choice = choice.child(icon("chevron-right").size(px(14.)));
@@ -1488,6 +1721,7 @@ impl Workspace {
                 Menu::Palette
                     | Menu::PaletteThread(..)
                     | Menu::AddProject
+                    | Menu::ProjectHosts
                     | Menu::Field(Field::Create)
             ),
             palette_layout,
@@ -1545,6 +1779,7 @@ impl Workspace {
                     | Menu::PaletteThread(..)
                     | Menu::NewThread
                     | Menu::AddProject
+                    | Menu::ProjectHosts
                     | Menu::Field(Field::Create | Field::Project)
             )
         );
@@ -1610,7 +1845,11 @@ impl Workspace {
                 let light_picker = self.state.options.light
                     && matches!(
                         self.menu,
-                        Some(Menu::AddProject | Menu::Field(Field::Create | Field::Project))
+                        Some(
+                            Menu::AddProject
+                                | Menu::ProjectHosts
+                                | Menu::Field(Field::Create | Field::Project)
+                        )
                     );
                 let mut minimum = px(17.);
                 if command {
@@ -1682,9 +1921,10 @@ impl Workspace {
                     match menu {
                         Menu::Field(Field::Create) if self.cursor == 0 => "Create",
                         Menu::Field(Field::Create)
-                            if self.offer_github()
-                                && self.project_sources.github_available()
-                                && self.cursor == 1 =>
+                            if matches!(
+                                self.items(cx).get(self.cursor).map(|i| &i.action),
+                                Some(Act::TogglePublish)
+                            ) =>
                         {
                             "Toggle"
                         }
@@ -1720,6 +1960,7 @@ impl Workspace {
                     Menu::Palette
                         | Menu::PaletteThread(..)
                         | Menu::AddProject
+                        | Menu::ProjectHosts
                         | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
                 ) {
                     self.scheme_color("surface", rgba(0xe4e4e733))

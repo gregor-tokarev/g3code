@@ -110,29 +110,7 @@ pub(super) fn matching_paths<'a>(
         .collect()
 }
 
-pub(in crate::ui) fn mention(path: &Path) -> String {
-    let text = path.file_name().unwrap_or_default().to_string_lossy();
-    let text = text
-        .replace('\\', "\\\\")
-        .replace('[', "\\[")
-        .replace(']', "\\]");
-    let path = path.to_string_lossy();
-    const SPECIAL: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-        .add(b' ')
-        .add(b'(')
-        .add(b')')
-        .add(b'#')
-        .add(b'?')
-        .add(b'%')
-        .add(b'\\');
-    let encoded = percent_encoding::utf8_percent_encode(&path, SPECIAL).to_string();
-    let prefix = if encoded.contains(':') || !encoded.contains(['/', '.']) {
-        "./"
-    } else {
-        ""
-    };
-    format!("[{text}]({prefix}{encoded})")
-}
+pub(in crate::ui) use api::file_mention as mention;
 
 fn token(path: &Path, folder: bool, text: String) -> InlineToken {
     let kind = if folder { "folder" } else { "file" };
@@ -383,6 +361,37 @@ impl References {
 }
 
 impl Workspace {
+    /// Sharing and previewing a prompt should show the same labels as
+    /// the composer. Relative file markers are chips only if attached.
+    pub(in crate::ui) fn prompt_chip_labels(
+        &self,
+        thread: &Thread,
+        files: &[PathBuf],
+        text: &str,
+    ) -> String {
+        let mut label = api::prompt_label(text);
+        if label.contains("model:") {
+            let input =
+                self.mention_tokens(kit::component::input::InputContent::new(label.clone()));
+            for span in input.tokens().iter().rev() {
+                label.replace_range(span.range(), span.token().label());
+            }
+        }
+        if label.contains("](") {
+            for (_, path) in
+                attached_paths(&thread.cwd, files).filter(|(_, path)| path.is_relative())
+            {
+                if let Some(name) = path.file_name() {
+                    let marker = mention(path);
+                    if label.contains(&marker) {
+                        label = label.replace(&marker, &name.to_string_lossy());
+                    }
+                }
+            }
+        }
+        label
+    }
+
     pub(in crate::ui) fn drop_tree_references(
         &mut self,
         drag: &TreeDrag,
@@ -548,34 +557,29 @@ impl Workspace {
             }
             return true;
         }
-        if id.starts_with("unbound-thread:") {
+        if id.starts_with("unbound-thread:") || id.starts_with("machine:") {
             return true;
         }
-        if let Some(thread) = id.strip_prefix("thread:").and_then(|s| s.parse().ok()) {
+        if let Some(thread) = super::thread::token_reference(id) {
             self.open_thread_reference(thread, window, cx);
             return true;
         }
         let Some((path, folder)) = target(id) else {
             return false;
         };
-        let Some(thread) = self.current() else {
-            return true;
-        };
-        let full = thread.cwd.join(path);
-        let thread = thread.id;
-        if !self
-            .attachments
-            .get(&owner)
-            .is_some_and(|files| files.contains(&full))
-        {
-            return true;
+        // Opening an inline attachment should not leave the next keystroke
+        // poised to delete it, including when it opens in a separate panel.
+        let caret = self.attachment_transfers.preview_caret.take();
+        if let Some((_, _, input)) = self.reply_context(owner) {
+            let end = event.range().end;
+            let cursor = caret
+                .filter(|(id, _)| *id == owner && matches!(event.click(), ClickEvent::Mouse(_)))
+                .map(|(_, cursor)| cursor)
+                .filter(|&i| input.read(cx).value().is_char_boundary(i))
+                .unwrap_or(end);
+            input.update(cx, |state, cx| state.set_selected_range(cursor..cursor, cx));
         }
-        if folder {
-            self.browse_reference_folder(path.to_owned());
-        } else if self.guard_document(thread, window, cx) {
-            self.choose_file(path.to_owned(), false, cx);
-        }
-        cx.notify();
+        self.open_attachment_path(owner, path, folder, window, cx);
         true
     }
 }
@@ -588,6 +592,7 @@ pub(in crate::ui) fn compact(input: &TextareaState) -> SharedString {
     for span in input.tokens() {
         if target(span.token().id()).is_some()
             || span.token().id().starts_with("thread:")
+            || span.token().id().starts_with("machine:")
             || span.token().id().starts_with("unbound-thread:")
             || span.token().id().starts_with("model:")
             || span.token().id().starts_with("project:")
@@ -629,16 +634,23 @@ pub(in crate::ui) fn badge(token: &InlineToken, cx: &App) -> Option<Div> {
         target(token.id())?
     };
     let dark = Theme::global(cx).is_dark();
+    let staged = StagedFile::from_path(path).is_some();
     Some(
         row()
             .min_w_0()
             .h(px(18.))
             .gap(px(3.))
             .text_color(rgb(if dark { 0x0d9ab4 } else { 0x006579 }))
+            .when(staged, |s| {
+                s.text_color(Theme::global(cx).foreground)
+                    .child(icon("paperclip").size(px(14.)))
+            })
             .when(folder, |s| {
                 s.child(icon("folder").size(px(14.)).text_color(rgb(0x999999)))
             })
-            .when(!folder, |s| s.child(panels::file_icon(path, 14., dark)))
+            .when(!folder && !staged, |s| {
+                s.child(panels::file_icon(path, 14., dark))
+            })
             .child(div().min_w_0().truncate().child(token.label().clone())),
     )
 }
@@ -646,6 +658,8 @@ pub(in crate::ui) fn badge(token: &InlineToken, cx: &App) -> Option<Div> {
 pub(in crate::ui) fn chip(
     token: &InlineTokenContext,
     root: Option<&Path>,
+    workspace: &WeakEntity<Workspace>,
+    owner: Id,
     cx: &App,
 ) -> Option<Div> {
     if token.token().id().starts_with("model:") || token.token().id().starts_with("project:") {
@@ -680,10 +694,23 @@ pub(in crate::ui) fn chip(
         return Some(row().h(token.line_height()).child(badge));
     }
     let (path, folder) = target(token.token().id())?;
-    let hint = path.display().to_string();
+    let staged = StagedFile::from_path(path);
+    let hint = staged
+        .as_ref()
+        .map_or_else(|| path.display().to_string(), |f| f.name.clone());
     let file = root.filter(|_| !folder).map(|dir| dir.join(path));
     let badge = badge(token.token(), cx)?
         .id(("inline-reference", token.range().start))
+        .map(|s| {
+            let workspace = workspace.clone();
+            s.capture_any_mouse_down(move |_, _, cx| {
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.attachment_transfers.preview_caret = ws
+                        .reply_context(owner)
+                        .map(|(_, _, input)| (owner, input.read(cx).cursor()));
+                });
+            })
+        })
         .max_w(token.available_width())
         .cursor_pointer()
         .hover(|s| s.underline())
@@ -700,7 +727,9 @@ pub(in crate::ui) fn chip(
                         .border_2()
                         .border_color(rgb(0x346bf1)),
                 )
-                .when(Theme::global(cx).is_dark(), |s| s.text_color(rgb(0x0985b8)))
+                .when(Theme::global(cx).is_dark() && staged.is_none(), |s| {
+                    s.text_color(rgb(0x0985b8))
+                })
         });
     let tip = chat::deferred_hint(badge, move || {
         // Only stat the chosen path on hover. A long prompt can contain

@@ -215,7 +215,13 @@ impl Workspace {
                         .text_color(self.dim())
                         .child(label),
                 )
-                .child(div().flex_1().min_w_0().whitespace_normal().child(value))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(broadcast::label(value, cx)),
+                )
         };
         let section = || {
             col()
@@ -234,7 +240,11 @@ impl Workspace {
             .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
             .aria_label("Toggle account email visibility")
             .when(d.reveal, |s| {
-                s.child(div().truncate().child(m.email.to_owned()))
+                s.child(
+                    div()
+                        .truncate()
+                        .child(broadcast::label(m.email.to_owned(), cx)),
+                )
             })
             .when(!d.reveal, |s| {
                 s.child(

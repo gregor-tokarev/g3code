@@ -39,8 +39,13 @@ impl Terminals {
         launch: Option<Launch<'_>>,
         (events, output): Events,
     ) -> Result<Shell> {
-        let (pty, mut reader) =
-            pty::Pty::spawn(cwd, project, size, launch.as_ref().map(|run| run.command))?;
+        let (pty, mut reader) = pty::Pty::spawn(
+            thread,
+            cwd,
+            project,
+            size,
+            launch.as_ref().map(|run| run.command),
+        )?;
         let state = Arc::new(Mutex::new(State {
             active: launch.as_ref().map(|_| String::new()),
             ..Default::default()

@@ -80,7 +80,7 @@ pub(super) fn markdown_view(
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<TextViewState>, bool) {
-    let hit_testable = cfg!(target_os = "linux") || quote.is_some();
+    let hit_testable = cfg!(target_os = "linux") || quote.is_some() || broadcast::enabled(cx);
     let state = window.use_keyed_state(id, cx, |_, cx| {
         let view = cx.new(|cx| TextViewState::markdown(source, cx).hit_testable(hit_testable));
         let offsets = Offsets::default();
@@ -543,6 +543,7 @@ impl ListLayout {
 
 #[derive(Clone)]
 pub(in crate::ui) struct ChatSelection {
+    pub(super) code_blocks: broadcast::CodeBlocks,
     pub(super) workspace: WeakEntity<Workspace>,
     pub(super) inserted: Arc<[usize]>,
     pub(super) selected: bool,
@@ -1032,6 +1033,7 @@ impl Render for ChatTextView {
             selected = source.contains("```") || source.contains("~~~");
         }
         let chat = ChatSelection {
+            code_blocks: broadcast::CodeBlocks::new(cx),
             workspace: weak.clone(),
             inserted,
             selected,
@@ -1143,7 +1145,9 @@ impl Render for ChatTextView {
                     ))
                 })
                 .when_some(
-                    self.props.background.filter(|_| flash.is_some() && !selected),
+                    self.props
+                        .background
+                        .filter(|_| flash.is_some() && !selected),
                     |s, bg| {
                         s.child(find::mark_overlay(
                             &view,
@@ -1158,6 +1162,7 @@ impl Render for ChatTextView {
             &view,
             workspace,
         );
+        let body_view = broadcast::cover(body_view, &view, chat.code_blocks.clone(), window, cx);
         let body_view = chat.menu(body_view, &view, None, window, cx);
         let body_view = decoration
             .decorate(body_view)
@@ -1238,6 +1243,7 @@ impl RenderOnce for ChatText {
             let flash = quote.as_ref().and_then(|s| s.flash.clone());
             let inserted: Arc<[usize]> = std::mem::take(&mut find.inserted).into();
             let chat = ChatSelection {
+                code_blocks: broadcast::CodeBlocks::new(cx),
                 workspace: weak.clone(),
                 inserted: inserted.clone(),
                 selected: false,
@@ -1328,6 +1334,7 @@ impl RenderOnce for ChatText {
                     Some(find::selected_mark_color()),
                 ));
             }
+            let body = broadcast::cover(body, &view, chat.code_blocks.clone(), window, cx);
             let body = chat.menu(body, &view, None, window, cx);
             let mut body = decoration.decorate(body);
             if let Some(quote) = quote {
@@ -1567,7 +1574,7 @@ impl Workspace {
             .cursor_pointer()
             .text_color(self.dim())
             .hover(|s| s.text_color(self.fg()))
-            .child(excerpt(&reply.text, 64, true))
+            .child(excerpt(&broadcast::label(reply.text.clone(), cx), 64, true))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.jump_to_reply(thread, message, cx);
@@ -1672,7 +1679,7 @@ impl Workspace {
                     })
                     .bg(self.surface())
                     .when(self.state.options.light, |s| s.shadow_xs())
-                    .child(excerpt(&reply.text, 64, true))
+                    .child(excerpt(&broadcast::label(reply.text.clone(), cx), 64, true))
                     .on_hover(hover(true))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();

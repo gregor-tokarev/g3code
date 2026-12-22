@@ -1,9 +1,20 @@
 //! Stateless Streamable HTTP endpoint for external MCP clients.
+mod groups;
 use crate::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-fn tools(read_only: bool) -> Vec<Value> {
+fn enabled(server: &Server) -> bool {
+    server
+        .inner
+        .lock()
+        .unwrap()
+        .state
+        .options
+        .thread_groups_enabled()
+}
+
+fn tools(read_only: bool, groups_enabled: bool) -> Vec<Value> {
     let mut tools = vec![];
     let mut tool = |name: &str, description: &str, props: Value, required: &[&str]| {
         tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}));
@@ -38,6 +49,14 @@ fn tools(read_only: bool) -> Vec<Value> {
         &["threadId"],
     );
     if !read_only {
+        if groups_enabled {
+            tool(
+                "g3_thread_group",
+                "Group or ungroup one thread. Use the id, name and icon returned by g3_thread_list to join a group across projects or machines. For a new group choose a UUID and short name. Ungroup before moving a thread between groups.",
+                json!({"threadId":id,"action":{"enum":["group","ungroup"]},"group":groups::schema()}),
+                &["threadId", "action"],
+            );
+        }
         tool(
             "g3_thread_launch",
             "Create a supervised thread in a project or scratch folder, optionally sending a prompt.",
@@ -78,7 +97,7 @@ pub async fn handle(server: Server, msg: Value, read_only: bool) -> Value {
             json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"g3code","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools(read_only)}),
+        "tools/list" => json!({"tools":tools(read_only,enabled(&server))}),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -98,8 +117,14 @@ pub async fn handle(server: Server, msg: Value, read_only: bool) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
-fn meta(t: &Thread) -> Value {
-    json!({"threadId":t.id,"title":t.title,"projectId":t.project,"section":t.section,"status":if t.running{"running"}else{"idle"},"updatedAt":t.updated,"provider":t.selection.provider,"model":t.selection.model})
+fn meta(t: &Thread, options: &Options) -> Value {
+    let mut result = json!({"threadId":t.id,"title":t.title,"projectId":t.project,"section":t.section,"status":if t.running{"running"}else{"idle"},"updatedAt":t.updated,"provider":t.selection.provider,"model":t.selection.model});
+    if options.thread_groups_enabled()
+        && let Some(group) = &t.group
+    {
+        result["group"] = groups::metadata(group);
+    }
+    result
 }
 
 async fn snapshot(server: &Server) -> Result<Snapshot> {
@@ -134,7 +159,9 @@ async fn call(server: &Server, name: &str, mut args: Value, read_only: bool) -> 
         .and_then(|args| args.remove("environmentId"))
     {
         ensure!(
-            tools(read_only).iter().any(|t| t["name"] == name),
+            tools(read_only, enabled(server))
+                .iter()
+                .any(|t| t["name"] == name),
             "Unknown or unauthorized tool"
         );
         // Use the original wire names so older linked servers can respond.
@@ -158,7 +185,7 @@ pub(crate) async fn local(
         args.get("environmentId").is_none() && name != "g3_environment_links",
         "A machine link cannot forward to another machine"
     );
-    let tool = tools(read_only)
+    let tool = tools(read_only, enabled(server))
         .into_iter()
         .find(|t| t["name"] == name)
         .context("Unknown or unauthorized tool")?;
@@ -170,6 +197,7 @@ pub(crate) async fn local(
             Some("integer") => value.is_i64(),
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
+            Some("object") => value.is_object(),
             _ => prop["enum"]
                 .as_array()
                 .is_some_and(|values| values.contains(value)),
@@ -229,7 +257,7 @@ pub(crate) async fn local(
                 })
                 .skip(cursor)
                 .take(limit + 1)
-                .map(meta)
+                .map(|thread| meta(thread, &state.options))
                 .collect::<Vec<_>>();
             let more = threads.len() > limit;
             threads.truncate(limit);
@@ -251,6 +279,8 @@ pub(crate) async fn local(
             };
             server
                 .request(Request::New {
+                    title: None,
+                    group: None,
                     planned_worktree: None,
                     checkout_from: None,
                     id,
@@ -269,6 +299,7 @@ pub(crate) async fn local(
                     .request(Request::Send(
                         id,
                         Prompt {
+                            readable_threads: Vec::new(),
                             agent_origin: true,
                             id: Id::new_v4(),
                             text: text.to_owned(),
@@ -311,7 +342,7 @@ pub(crate) async fn local(
             let mut items=messages.iter().enumerate().rev().filter(|(i,m)|(*i as i64)>after && (*i as i64)<before && (args["view"]=="activity" || !matches!(m.role,Role::Activity)))
                 .take(limit).map(|(i,m)|json!({"position":i,"itemId":m.id,"role":m.role,"text":m.text.chars().take(20000).collect::<String>(),"timestamp":m.timestamp})).collect::<Vec<_>>();
             items.reverse();
-            Ok(json!({"thread":meta(thread),"items":items}))
+            Ok(json!({"thread":meta(thread, &state.options),"items":items}))
         }
         "g3_thread_wait" => {
             let timeout = std::time::Duration::from_millis(
@@ -323,10 +354,10 @@ pub(crate) async fn local(
                         let e = server.inner.lock().unwrap();
                         let t = e.thread(id)?;
                         if let Some(q) = e.runs.get(&id).and_then(|r| r.pending.as_ref()) {
-                            return Ok(json!({"thread":meta(t),"question":q}));
+                            return Ok(json!({"thread":meta(t, &e.state.options),"question":q}));
                         }
                         if !t.running {
-                            return Ok(json!({"thread":meta(t)}));
+                            return Ok(json!({"thread":meta(t, &e.state.options)}));
                         }
                     }
                     match events.recv().await {
@@ -346,6 +377,7 @@ pub(crate) async fn local(
                 .request(Request::Send(
                     id,
                     Prompt {
+                        readable_threads: Vec::new(),
                         agent_origin: true,
                         id: Id::new_v4(),
                         text,
@@ -366,7 +398,28 @@ pub(crate) async fn local(
             server.request(Request::Interrupt(id)).await?;
             Ok(json!({"threadId":id,"interrupted":true}))
         }
+        "g3_thread_group" => {
+            let group = groups::change(thread, &args)?;
+            server
+                .request(Request::SetThreadGroup {
+                    threads: vec![(id, thread.group.clone())],
+                    group: group.clone(),
+                })
+                .await?;
+            Ok(json!({"threadId":id,"group":group.as_ref().map(groups::metadata)}))
+        }
         "g3_thread_organize" => {
+            if args["action"] == "unpin" {
+                if thread.underlying_section() == Section::Pinned {
+                    server.request(Request::Edit(id, Edit::Unpin)).await?;
+                }
+                let section = if thread.section == Section::Pinned {
+                    Section::Active
+                } else {
+                    thread.section
+                };
+                return Ok(json!({"threadId":id,"section":section}));
+            }
             let (section, wake) = match args["action"].as_str() {
                 Some("pin") => (Section::Pinned, None),
                 Some("settle") => (Section::Settled, None),
@@ -382,7 +435,7 @@ pub(crate) async fn local(
                         .timestamp(),
                     ),
                 ),
-                Some("unpin" | "unsettle" | "unarchive" | "unsnooze") => (Section::Active, None),
+                Some("unsettle" | "unarchive" | "unsnooze") => (Section::Active, None),
                 _ => bail!("Unknown action"),
             };
             server

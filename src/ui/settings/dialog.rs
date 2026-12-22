@@ -28,10 +28,20 @@ const DEVICE_SETTINGS: &[(&str, &str, &str)] = &[
     ("language", "en", "Language"),
     ("time-format", "System default", "Time format"),
     ("notifications", "Off", "Thread notifications"),
+    (
+        "notifications-only-when-needed",
+        "false",
+        "Only when a thread needs you",
+    ),
     ("toasts", "false", "In-app notifications"),
     ("project-grouping", "true", "Project Grouping"),
     ("project-order", "Last user message", "Project order"),
     ("working", "true", "Working section"),
+    ("group", "false", "Boring sidebar (group by project)"),
+    ("boring-sidebar-multiline", "false", "Two-line folder rows"),
+    ("group-color-background", "false", "Group color background"),
+    ("broadcast-mode", "false", "Broadcast mode"),
+    ("thread-popout-windows", "false", "Thread pop-out windows"),
     ("auto-settle", "true", "Auto-settle inactive threads"),
     ("settle-days", SETTLE_DAYS, "Auto-settle inactive threads"),
     ("keep-pr", "false", "Keep threads with a PR"),
@@ -160,6 +170,7 @@ impl Workspace {
         opt.send_with_modifier = false;
         opt.hide_navigation = false;
         opt.hide_working = false;
+        opt.group_by_project = false;
         opt.sort_projects_by_name = false;
         opt.ignore_whitespace = true;
         opt.accessible_diff = false;
@@ -168,7 +179,9 @@ impl Workspace {
         self.preferences.inputs.clear();
         self.preferences.expanded.clear();
         self.preferences.snooze_rows = None;
-        self.normalize_project_filters();
+        self.save_sidebar_preferences();
+        broadcast::refresh(cx);
+        self.refresh_sidebar_grouping(cx);
         self.cancel_quit_hint();
         Theme::change(
             if light {
@@ -202,6 +215,7 @@ impl Workspace {
                 "activity" => opt.hide_activity,
                 "send" => opt.send_with_modifier,
                 "working" => opt.hide_working,
+                "group" => opt.group_by_project,
                 "project-order" => opt.sort_projects_by_name,
                 "space" => !opt.ignore_whitespace,
                 "diff-colors" => opt.accessible_diff,
@@ -247,6 +261,7 @@ impl Workspace {
                 "activity" => opt.hide_activity,
                 "send" => opt.send_with_modifier,
                 "working" => opt.hide_working,
+                "group" => opt.group_by_project,
                 "project-order" => opt.sort_projects_by_name,
                 "space" => !opt.ignore_whitespace,
                 "diff-colors" => opt.accessible_diff,
@@ -329,18 +344,23 @@ impl Workspace {
         let light = self.state.options.light;
         let browser;
         let quota_heading;
-        let (heading, description, action) = if let Dialog::ForgetLink(id) = dialog {
-            let name = self
-                .state
-                .links
+        let (heading, description, action) = if let Dialog::ForgetLink(source, id) = dialog {
+            let owner = self.map_owner(cx).filter(|o| o.host_id == source);
+            let name = owner
+                .map_or(&[][..], |o| o.state.links.as_slice())
                 .iter()
                 .find(|l| l.id == id)
                 .map_or("this machine", |link| link.name.as_str());
+            let name = broadcast::label(name.to_owned(), cx);
+            let from = broadcast::label(
+                owner.map_or("the source", Workspace::machine).to_owned(),
+                cx,
+            );
             quota_heading = format!("Forget {name}?");
             (
                 quota_heading.as_str(),
                 format!(
-                    "Agents here stop working there, and their session on {name} ends too if it answers."
+                    "Agents on {from} lose access to {name}. If {name} answers, their session ends too."
                 ),
                 "Confirm",
             )
@@ -515,8 +535,8 @@ impl Workspace {
                     .child(
                         self.settings_click("confirm", cx, move |this, w, cx| {
                             this.preferences.dialog = None;
-                            if let Dialog::ForgetLink(id) = dialog {
-                                this.request(Request::Link(api::LinkRequest::Forget(id)));
+                            if let Dialog::ForgetLink(source, id) = dialog {
+                                this.request_link(source, api::LinkRequest::Forget(id), cx);
                             } else if let Dialog::RemoveQuota(id) = dialog {
                                 this.request(Request::RemoveQuotaSource(id));
                             } else if let Dialog::RemoveWorktree(id) = dialog {
@@ -568,7 +588,7 @@ impl Workspace {
                                         | Dialog::RemoveWorktree(_)
                                         | Dialog::RemoveQuota(_)
                                         | Dialog::ProviderReset(_)
-                                        | Dialog::ForgetLink(_)
+                                        | Dialog::ForgetLink(..)
                                 )
                             {
                                 rgb(if light { 0xff2c35 } else { 0xff424a })

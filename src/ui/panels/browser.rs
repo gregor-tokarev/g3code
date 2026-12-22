@@ -256,6 +256,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if prompt_links::recognizes(url) {
+            self.act(Act::OpenLink(url.to_owned()), window, cx);
+            return;
+        }
         if self.open_pr_link(url, window, cx) {
             return;
         }

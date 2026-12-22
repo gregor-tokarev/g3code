@@ -1,4 +1,14 @@
 use super::*;
+use actions::HostConfirmation;
+
+impl Act {
+    pub(in crate::ui) fn on_host(self, host: Option<EntityId>) -> Self {
+        match host {
+            Some(host) => Self::OnHost(host, Box::new(self)),
+            None => self,
+        }
+    }
+}
 
 /// A thread ID is meaningful only to its own server. The foreground workspace
 /// provides presentation and navigation, while the owner supplies live data.
@@ -28,31 +38,6 @@ impl<'a> Card<'a> {
 
     pub fn selected(self) -> bool {
         self.host.is_none() && self.owner.selected == Some(self.thread.id)
-    }
-
-    // Match a repository on the active machine by its grouping key. A
-    // similarly named project, or a folder with no remote, stays separate.
-    pub fn group(self, active: &Workspace) -> (Option<EntityId>, Option<Id>) {
-        let Some(id) = self.thread.project else {
-            return (None, None);
-        };
-        if self.host.is_some()
-            && let Some(key) = self
-                .owner
-                .state
-                .projects
-                .iter()
-                .find(|p| p.id == id)
-                .and_then(|p| self.owner.project_group_key(p))
-            && let Some(project) = active
-                .state
-                .projects
-                .iter()
-                .find(|p| active.project_group_key(p) == Some(key))
-        {
-            return (None, Some(active.project_group_id(project.id)));
-        }
-        (self.host, Some(self.owner.project_group_id(id)))
     }
 }
 
@@ -93,16 +78,11 @@ impl Workspace {
                         thread,
                         host: Some(host),
                     })
-                    .filter(|card| {
-                        if self.project_filter.is_empty() {
-                            return true;
-                        }
-                        let (machine, project) = card.group(self);
-                        machine.is_none()
-                            && self.project_filter.contains(&project.unwrap_or_default())
-                    }),
+                    .filter(|card| self.in_owner_scope(card.owner, card.thread.project)),
             );
         }
+        let hidden = moved_copies(cards.iter().map(|c| (c.owner, c.thread)));
+        cards.retain(|c| !hidden.contains(&(c.owner.host_id, c.thread.id)));
         cards
     }
 
@@ -154,64 +134,214 @@ impl Workspace {
                 .is_empty()
     }
 
-    // Background rows are navigation targets. Commands that mutate a thread,
-    // including drag and bulk selection, are bound only after opening its host.
+    // Keep the parked workspace's existing notices, but surface errors from
+    // this sidebar action here, including later failures on the owner's client.
+    pub(in crate::ui) fn update_sidebar_owner(
+        &mut self,
+        view: &Entity<Self>,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let notice = view.update(cx, |owner, cx| {
+            let previous = owner.toast.take();
+            let before = owner.client.last_serial();
+            action(owner, cx);
+            let after = owner.client.last_serial();
+            owner.sidebar_requests.extend(before + 1..=after);
+            cx.notify();
+            std::mem::replace(&mut owner.toast, previous)
+        });
+        if let Some(message) = notice {
+            self.toast = Some(message);
+        }
+    }
+
+    // Dialogs belong to this window. Only the machine that owns the row
+    // may apply a change, even after a disconnect or a delayed click.
+    pub(in crate::ui) fn background_thread_action(
+        &mut self,
+        host: EntityId,
+        action: Act,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.other_host(host, cx) else {
+            self.toast = Some("This machine is no longer connected.".into());
+            return;
+        };
+        let owner = view.read(cx);
+        let thread = |id| {
+            owner
+                .state
+                .threads
+                .iter()
+                .find(|t| t.id == id && t.section != Section::Archived)
+        };
+        match action {
+            Act::PopOut(id) => {
+                self.update_sidebar_owner(&view, cx, |owner, cx| owner.pop_out(id, w, cx));
+            }
+            Act::BringBack(id) => view.update(cx, |owner, cx| owner.popouts.bring_back(id, cx)),
+            Act::Menu(Menu::ConfirmDelete(id)) => {
+                self.show_menu(Menu::ConfirmHost(host, id, HostConfirmation::Delete), w, cx)
+            }
+            Act::Menu(Menu::ConfirmOrganize(id, section)) => {
+                let intent = if section == Section::Archived {
+                    HostConfirmation::Archive
+                } else {
+                    HostConfirmation::Unpin
+                };
+                self.show_menu(Menu::ConfirmHost(host, id, intent), w, cx);
+            }
+            Act::Menu(Menu::Field(Field::Wake(id))) => {
+                self.show_menu(Menu::Field(Field::Wake(id)), w, cx);
+                self.custom_snooze.host = Some(host);
+            }
+            Act::Menu(Menu::Field(Field::Promote(_, id))) => {
+                self.show_menu(Menu::Field(Field::Promote(Some(host), id)), w, cx)
+            }
+            Act::Menu(Menu::Move(id)) => {
+                self.show_menu(Menu::Move(id), w, cx);
+                self.move_thread.host = Some(host);
+            }
+            Act::Menu(Menu::Transfer(id)) => {
+                self.switch_host(host, Some(Act::HostThread(host, id)), w, cx);
+                w.defer(cx, move |w, cx| {
+                    view.update(cx, |owner, cx| {
+                        if owner.is_foreground(cx) && owner.selected == Some(id) && owner.links_on()
+                        {
+                            owner.act(Act::Menu(Menu::Transfer(id)), w, cx);
+                        }
+                    })
+                });
+            }
+            Act::ProjectSettings(project) => {
+                self.switch_host(host, Some(Act::ProjectSettings(project)), w, cx)
+            }
+            Act::Rename(id, false) => {
+                let Some(t) = thread(id).filter(|t| !t.unsent) else {
+                    return;
+                };
+                let title = t.title.clone();
+                self.renaming = Some((id, false));
+                self.rename_host = Some(host);
+                self.rename_input.update(cx, |input, cx| {
+                    input.set_value(title, w, cx);
+                    input.focus(w, cx);
+                    input.select_all(w, cx);
+                });
+            }
+            Act::Group(op) => self.group_member_action(Some(host), op, w, cx),
+            Act::SetUnread(id, unread) => {
+                self.update_sidebar_owner(&view, cx, |owner, _| owner.set_unread(id, unread))
+            }
+            Act::DiscardDraft(id) => {
+                if thread(id).is_some_and(|t| t.unsent)
+                    && owner.consoles.iter().any(|c| c.thread == id)
+                {
+                    self.show_menu(Menu::ConfirmHost(host, id, HostConfirmation::Delete), w, cx);
+                } else {
+                    self.update_sidebar_owner(&view, cx, |owner, cx| {
+                        owner.discard_draft(id, w, cx)
+                    });
+                }
+            }
+            Act::Settle(id, settle) => {
+                let section = if settle {
+                    Section::Settled
+                } else {
+                    Section::Active
+                };
+                self.background_thread_action(
+                    host,
+                    Act::Request(Request::Edit(id, Edit::Organize(section, None))),
+                    w,
+                    cx,
+                );
+            }
+            Act::Request(Request::Edit(id, edit)) => {
+                let Some(t) = thread(id) else {
+                    self.toast = Some("This thread is no longer available.".into());
+                    return;
+                };
+                if matches!(
+                    edit,
+                    Edit::Delete
+                        | Edit::Organize(
+                            Section::Archived | Section::Settled | Section::Snoozed,
+                            _
+                        )
+                ) && owner
+                    .docs
+                    .get(&id)
+                    .is_some_and(|d| d.dirty(cx) || d.reviewing(cx))
+                {
+                    self.toast =
+                        Some("Save or discard the open file on that machine first.".into());
+                    return;
+                }
+                if t.running
+                    && matches!(
+                        edit,
+                        Edit::Organize(Section::Archived, _) | Edit::Promote(_)
+                    )
+                {
+                    self.toast = Some("Wait for the thread to finish first.".into());
+                    return;
+                }
+                if matches!(edit, Edit::Organize(Section::Snoozed, _))
+                    && owner.questions.get(&id).is_some_and(chat::inline_approval)
+                {
+                    self.toast = Some("Respond to the pending approval before snoozing.".into());
+                    return;
+                }
+                self.update_sidebar_owner(&view, cx, |owner, _| match edit {
+                    Edit::Organize(..) | Edit::Unpin => owner.submit_organization(id, edit, false),
+                    Edit::Delete | Edit::RegenerateTitle | Edit::Rename(_) | Edit::Promote(_) => {
+                        owner.request(Request::Edit(id, edit))
+                    }
+                    _ => {}
+                });
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     pub(super) fn host_card_target(
         &self,
         element: Stateful<Div>,
         host: EntityId,
         t: &Thread,
         machine: &str,
+        selected_bg: Rgba,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let id = t.id;
         let label = format!("{} · {machine}", t.title);
-        let key = format!("host-{}-{id}", host.as_u64());
-        let element = element
-            .aria_label(label.clone())
+        element
+            .when(self.thread_selection.contains((Some(host), id)), |s| {
+                s.bg(selected_bg)
+            })
+            .aria_label(label)
             .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.act(Act::Menu(Menu::HostThread(host, id)), w, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if this.extend_thread_selection((Some(host), id), event.modifiers(), cx) {
+                    this.focus_sidebar_thread(Some(host), id, window, cx);
+                    this.thread_hint.clear();
+                    cx.notify();
+                    return;
+                }
+                this.thread_selection.clear();
                 this.act(Act::HostThread(host, id), window, cx);
-            }));
-        self.placed_hint(element, key.into(), label, Anchor::LeftCenter, cx)
-    }
-
-    pub(super) fn compact_host_card(
-        &self,
-        card: Card<'_>,
-        host: EntityId,
-        time: String,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let t = card.thread;
-        let machine = card.owner.desktop_host_name(cx);
-        let snoozed = t.section == Section::Snoozed;
-        let element = row()
-            .id(format!("host-settled-{}-{}", host.as_u64(), t.id))
-            .w_full()
-            .flex_none()
-            .h(px(36.))
-            .px(px(10.))
-            .rounded(px(6.))
-            .gap(px(10.))
-            .cursor_pointer()
-            .text_color(self.dim())
-            .hover(|s| s.bg(self.sidebar_hover()).text_color(self.fg()))
-            .child(card.owner.badge_variant(t.project, 16., true).opacity(0.4))
-            .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
-            .child(
-                row()
-                    .gap(px(4.))
-                    .flex_none()
-                    .text_size(px(12.))
-                    .when(snoozed, |r| r.child(icon("alarm-clock").size(px(12.))))
-                    .child(if snoozed {
-                        snooze_remaining(t.wake)
-                    } else {
-                        time
-                    }),
-            );
-        self.host_card_target(element, host, t, &machine, cx)
+            }))
     }
 }

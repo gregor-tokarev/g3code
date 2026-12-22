@@ -131,7 +131,7 @@ pub(super) enum Field {
     Compare,
     CommitDiff,
     ProjectName(Id),
-    Promote(Id),
+    Promote(Option<EntityId>, Id),
     Wake(Id),
     Import,
     Worktree,
@@ -154,9 +154,21 @@ pub(super) enum ThreadSubmenu {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+pub(super) enum HostConfirmation {
+    Unpin,
+    Archive,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Menu {
+    HostThread(EntityId, Id),
+    ConfirmHost(EntityId, Id, HostConfirmation),
+    Group(GroupMenu),
+    Folder(sidebar::Folder),
     Attachments,
     AddProject,
+    ProjectHosts,
     Pull(Id, Id),
     FilterProjects,
     Themes,
@@ -173,9 +185,13 @@ pub(super) enum Menu {
     Title(Id),
     Header(Id),
     CopyThread(Id),
+    Organize(Id),
+    ThreadGroups(Id),
+    SelectionGroups,
     Snooze(Id),
     AutoSettle(Id),
     Move(Id),
+    Transfer(Id),
     ConfirmOrganize(Id, Section),
     ConfirmTerminal(Id),
     Models,
@@ -197,17 +213,28 @@ pub(super) enum Menu {
     ConfirmReload(Id),
     ConfirmScript(usize),
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum AfterSend {
+    Models(Box<multiple_models::Choices>),
+    Backup(String),
     // Stashing and scheduling store a draft without sending it now.
     Store,
     Stay,
     New,
-    Next(Id),
+    RepeatWorkspace {
+        plan: Option<WorktreePlan>,
+        checkout: Option<Id>,
+    },
+    Next(Option<EntityId>, Id),
 }
 
 #[derive(Clone)]
 pub(super) enum Act {
+    OnHost(EntityId, Box<Act>),
+    PopOut(Id),
+    BringBack(Id),
+    Unavailable,
+    Group(GroupAction),
     Sidebar,
     Home,
     Settle(Id, bool),
@@ -224,12 +251,18 @@ pub(super) enum Act {
     CheckUpdates,
     UpdateAction,
     InstallUpdate,
-    MarkUnread(Id),
+    SetUnread(Id, bool),
+    NavigateTurn(bool),
+    RecentThread { backwards: bool, hold: bool },
+    AdjustEffort(Option<Id>, Selection),
     ApplySelection(sidebar::selection::Operation),
     Rename(Id, bool),
     Triage,
+    CopyTriage,
     MenuBack,
-    Filter(Option<Id>),
+    Filter(Option<menus::ScopeProject>),
+    ShowAllEnvironments,
+    HostProjectSettings(EntityId, Id),
     Record(shortcuts::BindingId),
     Unassign(shortcuts::BindingId),
     ResetKey(shortcuts::BindingId),
@@ -257,11 +290,13 @@ pub(super) enum Act {
     New(Option<Id>),
     NewOnCheckout(Id, Id),
     ChangeHost(EntityId, Option<Id>),
+    BalanceDraft(bool),
     HostProject(EntityId, Option<Id>),
     Retarget(EntityId, Option<Id>),
     HostAdd(EntityId),
     HostClone(EntityId),
     HostThread(EntityId, Id),
+    HostMatch(EntityId, Box<MessageMatch>),
     HostOpen(EntityId),
     NewDefault,
     Fork(Id, Option<Id>),
@@ -270,6 +305,8 @@ pub(super) enum Act {
     Open(Id),
     OpenMatch(Box<MessageMatch>),
     Request(Request),
+    RecoverFolder(Id),
+    LeaveMissing(Id),
     Work(WorkspaceAction),
     Panel(Panel),
     HidePanel,
@@ -296,15 +333,18 @@ pub(super) enum Act {
     BrowseFolder,
     Copy(String),
     CopyPromptLink(String),
+    OpenLink(String),
     CopyReference,
     Expand(Id),
     Minimize,
     Maximize,
     Quit,
     DiscardAndQuit { restart: bool },
+    SaveAnswersAndQuit { restart: bool },
     Reload(Id),
     Review(Id),
     Fold(String),
+    ToggleBoringSidebar,
     Submit,
     OpenFolder,
     TextSize(i8),
@@ -329,6 +369,62 @@ impl Workspace {
 
     pub(super) fn act(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {
         use Act as A;
+        if self.handle_popout_action(&action, window, cx) {
+            return;
+        }
+        let mut action = action;
+        if self.route_project_action(&mut action, window, cx) {
+            return;
+        }
+        if !self.can_use_terminal()
+            && matches!(
+                action,
+                A::NewTerminal | A::SplitTerminal(_) | A::CloseTerminal(_) | A::Script(_)
+            )
+        {
+            self.temporary_notice("This connection cannot control terminals.".into(), cx);
+            return;
+        }
+        if !self.can_operate_threads()
+            && matches!(
+                action,
+                A::Send(_)
+                    | A::Steer
+                    | A::SendNext
+                    | A::Stop
+                    | A::Stash
+                    | A::Request(Request::Answer(..))
+            )
+        {
+            self.temporary_notice("This connection cannot change threads.".into(), cx);
+            return;
+        }
+        if let Some(Menu::Transfer(id)) = self.menu {
+            if self.transfer.sending() && !matches!(action, A::Quit) {
+                return;
+            }
+            if matches!(action, A::Submit) {
+                self.submit_transfer(id, window, cx);
+                return;
+            }
+        }
+        if self.current().is_some_and(Thread::conversation_locked)
+            && matches!(
+                action,
+                A::Send(_)
+                    | A::SendNext
+                    | A::Steer
+                    | A::Stash
+                    | A::Insert(_)
+                    | A::Reply(..)
+                    | A::AppendComment(_)
+                    | A::Terminal
+                    | A::NewTerminal
+            )
+        {
+            self.temporary_notice("This copy of the thread is read-only.".into(), cx);
+            return;
+        }
         if let Some(Menu::Move(id)) = self.menu {
             if self.move_thread.pending.is_some() && !matches!(action, A::Quit) {
                 return;
@@ -347,7 +443,13 @@ impl Workspace {
                 | A::New(_)
                 | A::NewOnCheckout(..)
                 | A::NewDefault
-                | A::Menu(Menu::Palette | Menu::AddProject | Menu::Move(_))
+                | A::Menu(
+                    Menu::Palette
+                        | Menu::AddProject
+                        | Menu::ProjectHosts
+                        | Menu::Move(_)
+                        | Menu::Transfer(_)
+                )
                 | A::Settings(_)
                 | A::ProjectSettings(_)
                 | A::Inbox(_)
@@ -370,10 +472,10 @@ impl Workspace {
             return;
         }
         if self.menu == Some(Menu::FilterProjects)
-            && let A::Filter(Some(id)) = action
+            && let A::Filter(Some(project)) = action
             && window.modifiers().shift
         {
-            self.toggle_project_scope(id, window, cx);
+            self.toggle_project_scope(project.key, window, cx);
             return;
         }
         if matches!(action, A::Browse(true)) && self.menu == Some(Menu::Field(Field::Project)) {
@@ -401,6 +503,15 @@ impl Workspace {
             self.find = Default::default();
         }
         let previous = self.menu.take();
+        if matches!(previous, Some(Menu::Field(Field::Ask(..)))) {
+            self.query.update(cx, |q, cx| {
+                q.set_value("", window, cx);
+                q.set_masked(false, window, cx);
+            });
+        }
+        if previous == Some(Menu::Group(GroupMenu::Edit)) {
+            self.finish_group_editor();
+        }
         if opens_settings && self.settings.is_none() {
             let provider_link = matches!(action, A::Settings("Providers"))
                 && previous.is_none()
@@ -417,9 +528,20 @@ impl Workspace {
                     && origin != &self.focus
             });
         }
-        let pick = (previous == Some(Menu::Palette)
-            && matches!(action, A::Open(_) | A::OpenMatch(_)))
-        .then(|| (self.selected, self.query.read(cx).value()));
+        let pick = (previous == Some(Menu::Palette))
+            .then(|| {
+                let (host, id) = match &action {
+                    A::Open(id) => (None, *id),
+                    A::OpenMatch(hit) => (None, hit.thread),
+                    A::HostThread(host, id) => (Some(*host), *id),
+                    A::HostMatch(host, hit) => (Some(*host), hit.thread),
+                    _ => return None,
+                };
+                let value = self.query.read(cx).value();
+                (!value.trim().is_empty() && (host.is_some() || self.selected != Some(id)))
+                    .then_some((host, id, value))
+            })
+            .flatten();
         let detail_git = previous.is_some() && self.take_detail_git_dialog();
         if previous.is_none() && matches!(action, A::Menu(_)) && self.current().is_none() {
             self.area_focus.home_return = window.focused(cx);
@@ -429,13 +551,18 @@ impl Workspace {
         }
         let side = self.model_picker.side.take().filter(|_| previous.is_some());
         if let (Some(menu), Act::Menu(next)) = (previous, &action) {
-            if matches!(menu, Menu::Projects | Menu::FilterProjects) && *next == Menu::AddProject {
+            if matches!(menu, Menu::Projects | Menu::FilterProjects)
+                && matches!(next, Menu::AddProject | Menu::ProjectHosts)
+            {
                 self.back_menu.clear();
                 self.project_sources.source_filter.clear();
             } else {
                 // A submenu can search the full palette, including another submenu.
                 // Save the query with its level so Back can unwind that route.
-                let filter = if matches!(menu, Menu::Palette | Menu::PaletteThread(..)) {
+                let filter = if matches!(
+                    menu,
+                    Menu::Palette | Menu::PaletteThread(..) | Menu::ProjectHosts
+                ) {
                     self.query.read(cx).value().to_string()
                 } else {
                     if menu == Menu::AddProject
@@ -483,9 +610,7 @@ impl Workspace {
                     | A::Work(WorkspaceAction::Read(_))
                     | A::Menu(Menu::Files | Menu::Contents | Menu::Palette)
             ) || (matches!(action, A::Dismiss)
-                && (self.inbox.is_some()
-                    || self.workflows.is_some()
-                    || self.settings.is_some())))
+                && (self.inbox.is_some() || self.workflows.is_some() || self.settings.is_some())))
             && let Some(origin) = self
                 .area_focus
                 .palette_return
@@ -493,6 +618,19 @@ impl Workspace {
                 .filter(|h| h.is_rendered(window))
         {
             origin.focus(window, cx);
+        } else if matches!(previous, Some(Menu::Thread(_) | Menu::HostThread(..)))
+            && matches!(action, A::Dismiss | A::Copy(_))
+            && self.thread_search.active(cx)
+            && (self.sidebar || self.sidebar_drawer)
+        {
+            self.thread_search
+                .input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if let Some(Menu::HostThread(host, id) | Menu::ConfirmHost(host, id, _)) = previous
+            && matches!(action, A::Dismiss | A::Copy(_))
+            && window.last_input_was_keyboard()
+        {
+            self.focus_sidebar_thread(Some(host), id, window, cx);
         } else if (matches!(previous, Some(Menu::Thread(_)))
             && matches!(
                 action,
@@ -509,9 +647,9 @@ impl Workspace {
                 Some(Menu::ConfirmSelection(_) | Menu::Field(Field::Wake(_)))
             ) && matches!(action, A::Dismiss)
                 && window.last_input_was_keyboard())
-            && let Some(id) = self.thread_selection.menu_row
+            && let Some((host, id)) = self.thread_selection.menu_row
         {
-            self.focus_thread_title(id, false, window, cx);
+            self.focus_sidebar_thread(host, id, window, cx);
         } else if let Some(Menu::ConfirmDelete(id) | Menu::ConfirmOrganize(id, _)) = previous
             && matches!(action, A::Dismiss)
             && self.sidebar
@@ -571,7 +709,7 @@ impl Workspace {
             self.focus_composer(window, cx);
         }
         self.toast = None;
-        self.project_warning = None;
+        self.project_sources.notice = None;
         self.recording = None;
         set_composer_menu_source(match &action {
             A::Menu(menu) | A::SideControl(_, menu) => composer_menu_command(*menu),
@@ -624,20 +762,19 @@ impl Workspace {
                     self.temporary_notice(format!("Appearance: {mode}"), cx);
                 }
             }
-            A::Triage => {
-                self.create_draft(None, None, Some(InitialDraft { pull:None,text: "Help me investigate a G3 Code problem. Ask me what happened and how to reproduce it. Draft an issue for review before posting anything.\n\n".into(), source: None }));
+            A::Triage => self.start_triage(window, cx),
+            A::CopyTriage => {
+                cx.write_to_clipboard(ClipboardItem::new_string("g3code triage".into()));
+                self.temporary_notice("Command copied".into(), cx);
             }
             A::ApplySelection(operation) => self.apply_thread_selection(operation, window, cx),
-            A::MarkUnread(id) => {
-                let key = format!("unread.{id}");
-                if !self.pref_on(&key, false) {
-                    self.state
-                        .options
-                        .preferences
-                        .insert(key, "true".to_owned());
-                    self.save_settings();
-                }
+            A::Group(action) => self.group_action(action, window, cx),
+            A::SetUnread(id, unread) => self.set_unread(id, unread),
+            A::NavigateTurn(next) => self.navigate_turn(next, window, cx),
+            A::RecentThread { backwards, hold } => {
+                self.open_recent_threads(backwards, hold, window, cx)
             }
+            A::AdjustEffort(owner, choice) => self.apply_selection(owner, choice),
             A::Record(id) => {
                 self.recording = Some(id);
                 self.preferences.keys.refocused = Some(id);
@@ -674,9 +811,14 @@ impl Workspace {
                 self.diff_scroll
                     .scroll_to_top_of_item(line % panels::PAGE_LINES + 1);
             }
+            A::Unavailable => {}
+            A::OnHost(host, action) => self.background_thread_action(host, *action, window, cx),
+            A::PopOut(id) => self.pop_out(id, window, cx),
+            A::BringBack(id) => self.popouts.bring_back(id, cx),
             A::Rename(id, header) => {
                 if let Some(t) = self.state.threads.iter().find(|t| t.id == id && !t.unsent) {
                     let label = t.title.clone();
+                    self.rename_host = None;
                     self.renaming = Some((id, header));
                     self.rename_input.update(cx, |input, cx| {
                         input.set_value(label, window, cx);
@@ -724,19 +866,20 @@ impl Workspace {
                     self.workspace(WorkspaceAction::Read(path));
                 }
             }
+            A::ShowAllEnvironments => self.show_all_environments(cx),
             A::Filter(filter) => {
-                self.project_filter = filter.into_iter().collect();
+                self.project_filter = filter.map(|p| p.key).into_iter().collect();
                 self.save_project_filter();
                 if self.sidebar_drawer {
                     self.focus.focus(window, cx);
                 }
             }
             A::Workflows => {
-                self.forward.clear();
+                self.navigation.clear_forward();
                 self.open_workflows(window, cx);
             }
             A::Inbox(pulls) => {
-                self.forward.clear();
+                self.navigation.clear_forward();
                 self.settings = None;
                 self.leave_workflows();
                 self.open_inbox(pulls, window, cx);
@@ -770,7 +913,13 @@ impl Workspace {
             }
             A::UndoThread => self.undo_thread_action(window, cx),
             A::DiscardDraft(id) => self.discard_draft(id, window, cx),
-            A::PinProject(id) => self.toggle_project_pin(id),
+            A::PinProject(id) => {
+                let host = match previous {
+                    Some(Menu::Folder(folder)) => folder.host,
+                    _ => None,
+                };
+                self.toggle_picker_pin(host, id, cx)
+            }
             A::FocusArea(forward) => self.focus_area(forward, window, cx),
             A::Settle(id, true) => {
                 let leave = !matches!(previous, Some(Menu::Title(_) | Menu::Header(_)));
@@ -778,18 +927,8 @@ impl Workspace {
                     self.organize_thread(id, Section::Settled, None, leave);
                 }
             }
-            A::Request(Request::Edit(id, Edit::Organize(Section::Snoozed, wake)))
-                if matches!(previous, Some(Menu::Thread(t) | Menu::Field(Field::Wake(t))) if t == id)
-                    && self.thread_selection.has_targets(id) =>
-            {
-                self.apply_thread_selection(
-                    sidebar::selection::Operation::Snooze(wake),
-                    window,
-                    cx,
-                );
-            }
-            A::Request(Request::Edit(id, Edit::Unpin)) => {
-                self.submit_organization(id, Edit::Unpin, false)
+            A::Request(Request::Edit(id, edit @ (Edit::Unpin | Edit::Place { .. }))) => {
+                self.submit_organization(id, edit, false)
             }
             A::Request(Request::Edit(id, Edit::Organize(section, wake))) => {
                 let from_header = matches!(previous, Some(Menu::Title(_) | Menu::Header(_)));
@@ -809,7 +948,17 @@ impl Workspace {
                     self.area_focus.settings_row = Some((thread, cx.focus_handle()));
                 }
             }
+            A::HostProjectSettings(host, id) => {
+                self.switch_host(host, Some(A::ProjectSettings(Some(id))), window, cx)
+            }
             A::ProjectSettings(id) => {
+                if let Some(Menu::Folder(sidebar::Folder {
+                    host: Some(host), ..
+                })) = previous
+                {
+                    self.switch_host(host, Some(A::ProjectSettings(id)), window, cx);
+                    return;
+                }
                 self.open_project_settings(id, window, cx);
                 if let Some(Menu::Thread(thread)) = previous {
                     self.area_focus.settings_row = Some((thread, cx.focus_handle()));
@@ -828,7 +977,7 @@ impl Workspace {
                     self.refresh_cli_command(cx);
                 }
                 if page == "Usage" {
-                    self.open_usage();
+                    self.open_usage(cx);
                 }
                 self.settings = Some(page);
                 self.focus.focus(window, cx);
@@ -846,7 +995,11 @@ impl Workspace {
                 self.welcome = false;
                 // Reopening setup from a saved chat must not replace that
                 // chat's model or permissions with the new-thread defaults.
-                if !self.state.options.onboarded || self.current().is_none_or(|t| t.unsent) {
+                if self.current().is_none_or(|t| {
+                    self.clean_draft(t, cx)
+                        && !self.model_history.has_model_seed(t)
+                        && self.model_history.draft_permission(t.id).is_none()
+                }) {
                     self.selection = self.state.options.selection.clone();
                 }
                 if !self.state.options.onboarded && self.state.threads.is_empty() {
@@ -861,6 +1014,10 @@ impl Workspace {
             A::Menu(menu @ Menu::Field(Field::Model | Field::Attach | Field::AttachFolder)) => {
                 self.composer_menu(menu, side, window, cx)
             }
+            A::Menu(Menu::DraftWorkspace) if self.has_multiple_models() => {
+                self.toast = Some("Each model starts in its own worktree.".into());
+                set_composer_menu_source(None);
+            }
             A::Menu(Menu::Branches | Menu::DraftWorkspace)
                 if self.current().is_none_or(|t| t.project.is_none())
                     || self.status.branch.is_empty() =>
@@ -873,8 +1030,9 @@ impl Workspace {
                     && self.current().is_some_and(|t| t.project == project) => {}
             A::New(project) => {
                 self.settings = None;
-                self.new_thread(project, window, cx);
+                self.start_project_draft(self.host_id, project, window, cx);
             }
+            A::BalanceDraft(automatic) => self.set_draft_routing(automatic, window, cx),
             A::HostOpen(id) => self.switch_host(id, None, window, cx),
             A::HostProject(id, p)
                 if previous == Some(Menu::Projects) && self.current().is_some_and(|t| t.unsent) =>
@@ -883,10 +1041,11 @@ impl Workspace {
             }
             A::ChangeHost(id, _)
             | A::Retarget(id, _)
-            | A::HostProject(id, _)
             | A::HostThread(id, _)
-            | A::HostAdd(id)
+            | A::HostMatch(id, _)
             | A::HostClone(id) => self.switch_host(id, Some(action), window, cx),
+            A::HostAdd(_) => unreachable!("handled before leaving the host chooser"),
+            A::HostProject(id, project) => self.start_project_draft(id, project, window, cx),
             A::NewOnCheckout(project, source) => self.new_thread_in(Some(project), Some(source)),
             A::SideControl(id, menu) => {
                 if self.panel == Some(Panel::Side(id)) && self.side_selection(id).is_some() {
@@ -903,17 +1062,27 @@ impl Workspace {
                 let mods = window.modifiers();
                 let projects = self.scope_project_ids();
                 if mods.shift && !mods.control && !mods.platform {
-                    self.new_thread(
+                    self.start_project_draft(
+                        self.host_id,
                         self.current()
                             .map(|t| t.project)
                             .unwrap_or_else(|| projects.first().copied().filter(|p| !p.is_nil())),
                         window,
                         cx,
                     );
-                } else if let [id] = self.project_filter.as_slice()
-                    && projects.contains(id)
+                } else if let [key] = self.project_filter.as_slice()
+                    && let Some(target) = self
+                        .visible_scope_projects(cx)
+                        .into_iter()
+                        .find(|p| p.key == *key)
                 {
-                    self.new_thread((!id.is_nil()).then_some(*id), window, cx);
+                    let project = (!target.id.is_nil()).then_some(target.id);
+                    self.start_project_draft(
+                        target.host.unwrap_or(self.host_id),
+                        project,
+                        window,
+                        cx,
+                    );
                 } else if !self.other_hosts(cx).is_empty() {
                     self.show_menu(Menu::NewThread, window, cx);
                 } else if projects.is_empty() {
@@ -955,47 +1124,21 @@ impl Workspace {
             }
             A::Back | A::Forward => {
                 let back = matches!(action, A::Back);
+                if self.navigate_reader(back, window, cx) {
+                    return;
+                }
                 if self.inbox.is_some() || self.workflows.is_some() {
                     if back {
                         self.act(Act::InboxBack, window, cx);
                         return;
                     }
-                    if self.forward.is_empty() {
+                    if !self.navigation.has_forward() {
                         return;
                     }
                     self.leave_workflows();
                     self.inbox = None;
                 }
-                let history = if back {
-                    &mut self.back
-                } else {
-                    &mut self.forward
-                };
-                while let Some(target) = history.pop() {
-                    let reachable = match target {
-                        Some(id) => self.state.threads.iter().any(|t| t.id == id),
-                        None => self.state.projects.is_empty(),
-                    };
-                    if !reachable || target == self.selected {
-                        continue;
-                    }
-                    if back {
-                        self.forward.push(self.selected);
-                    } else {
-                        self.back.push(self.selected);
-                    }
-                    if let Some(id) = target {
-                        self.select(id, false, window, cx);
-                        if self.selected == Some(id)
-                            && let Some(saved) = self.model_history.draft_permission(id)
-                        {
-                            self.selection.permission = saved.permission.clone();
-                        }
-                    } else {
-                        self.open_home(false, window, cx);
-                    }
-                    break;
-                }
+                self.navigate_history(back, window, cx);
             }
             A::Request(req @ (Request::Task(_, TaskAction::Create(..)) | Request::Stash(..))) => {
                 if let Request::Task(id, TaskAction::Create(_, prompt))
@@ -1033,11 +1176,18 @@ impl Workspace {
                 }
             }
             A::Request(
-                req @ Request::Edit(
-                    id,
-                    Edit::Rewind(key) | Edit::RewindWithFiles { key, .. },
-                ),
+                req @ Request::Edit(id, Edit::Rewind(key) | Edit::RewindWithFiles { key, .. }),
             ) => self.rewind_thread(id, key, req, cx),
+            A::Request(req @ Request::Edit(id, Edit::PlanWorktree(None))) => {
+                if let Some(plan) = self
+                    .current()
+                    .filter(|t| t.id == id)
+                    .and_then(|t| t.planned_worktree.clone())
+                {
+                    self.parked_worktrees.insert(id, plan);
+                }
+                self.request(req);
+            }
             A::Request(req @ Request::Edit(id, Edit::PlanWorktree(Some(_))))
                 if self.current().is_some_and(|t| {
                     t.id == id
@@ -1052,7 +1202,14 @@ impl Workspace {
                     self.request(req);
                 }
             }
+            A::RecoverFolder(id) => self.choose_replacement_folder(id, window, cx),
+            A::LeaveMissing(id) => self.leave_missing_workspace(id, window, cx),
             A::Request(req) => self.request(req),
+            A::Work(WorkspaceAction::Worktree(request))
+                if self.has_multiple_models() && previous == Some(Menu::Field(Field::Worktree)) =>
+            {
+                self.send_message(AfterSend::Stay, false, Some(request), window, cx);
+            }
             A::Work(
                 job @ (WorkspaceAction::Switch(_)
                 | WorkspaceAction::SwitchRemote(_)
@@ -1117,22 +1274,37 @@ impl Workspace {
                 }
             }
             A::Send(background) => self.send_message(
-                if background {
+                if background && let Some(t) = self.current().filter(|t| t.unsent) {
+                    // Capture the starting ref before worktree setup replaces the draft.
+                    let checkout = (t.has_checkout_selection()
+                        && t.planned_worktree.is_none()
+                        && self
+                            .state
+                            .projects
+                            .iter()
+                            .any(|p| Some(p.id) == t.project && p.path != t.cwd))
+                    .then_some(t.id);
+                    AfterSend::RepeatWorkspace {
+                        plan: t.planned_worktree.clone(),
+                        checkout,
+                    }
+                } else if background {
                     AfterSend::New
                 } else {
                     AfterSend::Stay
                 },
                 false,
+                None,
                 window,
                 cx,
             ),
             A::SendNext => {
                 let next = self
-                    .neighboring_thread(true)
-                    .map_or(AfterSend::Stay, AfterSend::Next);
-                self.send_message(next, false, window, cx);
+                    .next_sidebar_thread(cx)
+                    .map_or(AfterSend::New, |(host, id)| AfterSend::Next(host, id));
+                self.send_message(next, false, None, window, cx);
             }
-            A::Steer => self.send_message(AfterSend::Stay, true, window, cx),
+            A::Steer => self.send_message(AfterSend::Stay, true, None, window, cx),
             A::Stop => {
                 if let Some(id) = self.selected {
                     self.request(Request::Interrupt(id));
@@ -1145,23 +1317,27 @@ impl Workspace {
                 }
             }
             A::Detach(id, path) => self.detach_file(id, path, window, cx),
-            A::Browse(project) if self.client.remote => self.composer_menu(
-                Menu::Field(if project {
-                    Field::Project
-                } else {
-                    Field::Attach
-                }),
-                side,
-                window,
-                cx,
-            ),
+            A::Browse(project) if self.client.remote && (project || !self.can_upload_files()) => {
+                self.composer_menu(
+                    Menu::Field(if project {
+                        Field::Project
+                    } else {
+                        Field::Attach
+                    }),
+                    side,
+                    window,
+                    cx,
+                )
+            }
             A::BrowseFolder if self.client.remote => {
                 self.composer_menu(Menu::Field(Field::AttachFolder), side, window, cx)
             }
             A::Browse(_) | A::BrowseFolder => {
                 let project = matches!(action, A::Browse(true));
                 let folder = matches!(action, A::BrowseFolder);
-                let selected = side.or(self.selected).map(|id| self.queue_owner(id));
+                let selected = side
+                    .or(self.selected)
+                    .map(|id| self.answer_for(id).unwrap_or_else(|| self.queue_owner(id)));
                 #[cfg(target_os = "linux")]
                 let native = {
                     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1172,6 +1348,7 @@ impl Workspace {
                     };
                     let start = self
                         .current()
+                        .filter(|_| !self.client.remote)
                         .map(|t| t.cwd.clone())
                         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                         .unwrap_or_default();
@@ -1194,14 +1371,14 @@ impl Workspace {
                     if let Some(task) = native
                         && let Ok(picked) = task.await
                     {
-                        let _ = weak.update_in(cx, |this, _, cx| {
+                        let _ = weak.update_in(cx, |this, window, cx| {
                             if let Some(paths) = picked {
-                                for path in paths {
-                                    if project {
+                                if project {
+                                    for path in paths {
                                         this.request(Request::AddProject(path));
-                                    } else if let Some(id) = selected {
-                                        this.add_file(id, path, cx);
                                     }
+                                } else if let Some(id) = selected {
+                                    this.attach_desktop_files(id, paths, window, cx);
                                 }
                             }
                             cx.notify();
@@ -1222,18 +1399,19 @@ impl Workspace {
                     let _ = weak.update_in(cx, |this, window, cx| {
                         match result {
                             Ok(Ok(Some(paths))) => {
-                                for path in paths {
-                                    if project {
+                                if project {
+                                    for path in paths {
                                         this.request(Request::AddProject(path));
-                                    } else if let Some(id) = selected {
-                                        this.add_file(id, path, cx);
                                     }
+                                } else if let Some(id) = selected {
+                                    this.attach_desktop_files(id, paths, window, cx);
                                 }
                             }
                             Ok(Ok(None)) => {}
                             _ if project
                                 || (side.is_none()
-                                    && selected == this.selected.map(|id| this.queue_owner(id)))
+                                    && selected
+                                        == this.selected.map(|id| this.queue_owner(id)))
                                 || side.is_some_and(|id| this.panel == Some(Panel::Side(id))) =>
                             {
                                 let field = if project {
@@ -1254,6 +1432,7 @@ impl Workspace {
                 })
                 .detach();
             }
+            A::OpenLink(url) => self.open_shared_link(&url, window, cx),
             A::CopyPromptLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url)),
             A::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1288,8 +1467,24 @@ impl Workspace {
                     window.remove_window();
                 }
             }
+            A::SaveAnswersAndQuit { restart } => {
+                if self.save_answer_edits(window, cx) {
+                    // File edits need their own explicit discard confirmation.
+                    if self.unfinished_diff(cx)
+                        || self.docs.values().any(|d| d.dirty(cx) || d.reviewing(cx))
+                    {
+                        self.show_menu(Menu::ConfirmQuit { restart }, window, cx);
+                    } else if self.desktop_ready_to_close(window, cx) {
+                        let ready = self.flush_and_close(cx);
+                        self.finish_quit(ready, restart, window, cx);
+                    }
+                }
+            }
             A::DiscardAndQuit { restart } => {
-                if self.desktop_ready_to_close(window, cx) {
+                // Disconnected hosts offer local recovery instead of discard.
+                if (!self.disconnected || self.save_answer_edits(window, cx))
+                    && self.desktop_ready_to_close(window, cx)
+                {
                     let ready = self.flush_and_close(cx);
                     self.finish_quit(ready, restart, window, cx);
                 }
@@ -1314,6 +1509,14 @@ impl Workspace {
                 self.settings = None;
                 self.panel = Some(Panel::Document);
             }
+            A::ToggleBoringSidebar => {
+                let value = if self.state.options.group_by_project {
+                    "false"
+                } else {
+                    "true"
+                };
+                self.apply_setting("group", value, window, cx);
+            }
             A::Fold(name)
                 if matches!(name.as_str(), "Pinned" | "Working" | "Snoozed" | "Settled") =>
             {
@@ -1323,7 +1526,7 @@ impl Workspace {
                     .options
                     .preferences
                     .insert(key, (!expanded).to_string());
-                self.save_settings();
+                self.save_sidebar_preferences();
             }
             A::Fold(name) => {
                 if !self.folded.remove(&name) {
@@ -1346,11 +1549,20 @@ impl Workspace {
             A::OpenFolder => self.open_in_preferred_editor(window, cx),
             A::Submit => {}
         }
-        if let Some((before, query)) = pick
-            && let Some(id) = self.selected
-            && Some(id) != before
-        {
-            self.thread_search.usage.record(id, Some(&query));
+        if let Some((host, id, query)) = pick {
+            match host {
+                Some(host) if settings::Desktop::foreground(cx).entity_id() == host => {
+                    settings::Desktop::foreground(cx).update(cx, |owner, _| {
+                        if owner.selected == Some(id) {
+                            owner.thread_search.usage.record(id, Some(&query));
+                        }
+                    });
+                }
+                None if self.selected == Some(id) => {
+                    self.thread_search.usage.record(id, Some(&query))
+                }
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -1361,6 +1573,13 @@ impl Workspace {
                 self.side_choices.insert(id, selection);
             }
         } else if !self.choose_queued(&selection) {
+            if let Some(id) = self.selected {
+                if !multiple_models::same_model(&self.selection, &selection) {
+                    self.multiple_models.remove(&id);
+                } else if let Some(models) = self.multiple_models.get_mut(&id) {
+                    models.update(&selection);
+                }
+            }
             if self.selection.permission != selection.permission
                 && let Some(id) = self.selected
             {
@@ -1387,16 +1606,31 @@ impl Workspace {
     }
 
     pub(super) fn save_settings(&mut self) {
+        if self
+            .state
+            .client_scopes
+            .as_ref()
+            .is_some_and(|s| !s.contains(&g3_server::transport::pairing::Scope::Settings))
+        {
+            return;
+        }
         self.request(Request::Settings(self.server_settings()));
     }
     pub(super) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_scroll_collapsed.set(None);
-        if self.selected.is_some()
+        if self.selected.is_some_and(|id| !self.popouts.contains(id))
+            && !self.current().is_some_and(Thread::conversation_locked)
             && self.settings.is_none()
             && self.inbox.is_none()
             && self.workflows.is_none()
         {
-            self.queue_input().update(cx, |s, cx| s.focus(window, cx));
+            let input = self
+                .selected
+                .and_then(|id| self.answer_for(id))
+                .and_then(|q| self.answer_drafts.get(&q))
+                .map(|draft| &draft.input)
+                .unwrap_or_else(|| self.queue_input());
+            input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.focus.focus(window, cx);
         }
@@ -1454,18 +1688,16 @@ impl Workspace {
             return;
         };
         if rollback {
-            if self
-                .state
-                .threads
-                .iter()
-                .any(|other| other.cwd == thread.cwd && other.running)
-            {
+            if !self.state.isolated_for_restore(&thread) {
                 self.toast = Some(
-                    "Finish other operations in this workspace before restoring files.".into(),
+                    "Restoring files requires an isolated worktree. Rewind messages only to keep other conversations’ changes.".into(),
                 );
                 return;
             }
-            if thread.rollback_turns(&self.messages, key).is_none() {
+            if !thread
+                .rollback_turns(&self.messages, key)
+                .is_some_and(|turns| thread.rollback_matches_branch(&turns, &self.status.branch))
+            {
                 self.toast = Some(
                     "No complete file snapshot is available for this prompt and all later turns. Rewind messages only instead."
                         .into(),
@@ -1483,8 +1715,7 @@ impl Workspace {
         let has_local_draft = !existing_body.is_empty() || has_reply || !existing_files.is_empty();
         let has_server_draft = !thread.draft.is_empty() || !thread.draft_files.is_empty();
         let rewound_has_text = {
-            let body =
-                ReplyTo::split(&target.text).map_or(target.text.as_str(), |(_, body)| body);
+            let body = ReplyTo::split(&target.text).map_or(target.text.as_str(), |(_, body)| body);
             !body.is_empty()
         };
         if has_local_draft || has_server_draft || self.drafts.contains_key(&id) {
@@ -1545,28 +1776,40 @@ impl Workspace {
     }
     fn send_message(
         &mut self,
-        background: AfterSend,
+        mut background: AfterSend,
         steer: bool,
+        manual: Option<WorktreeRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_operate_threads() {
+            self.temporary_notice("This connection cannot change threads.".into(), cx);
+            return;
+        }
         let Some(id) = self.selected else {
             return;
         };
-        if self.has_pending_host_switch(cx) {
+        if self.popouts.contains(id)
+            || self.has_pending_host_switch(cx)
+            || self.waiting_for_attachments(self.queue_owner(id), cx)
+        {
             return;
         }
         if self.queue.editing(id).is_some() {
             self.save_queue_edit(id, false, window, cx);
             return;
         }
+        if self.status.missing && !self.status.restore_worktree {
+            return;
+        }
         if self.waiting_for_rewind(id, cx) {
             return;
         }
         let text = self.composer.read(cx).value().to_string();
-        if !self
-            .current()
-            .is_some_and(|thread| self.has_composer_model(thread, &self.selection))
+        if !self.has_multiple_models()
+            && !self
+                .current()
+                .is_some_and(|thread| self.has_composer_model(thread, &self.selection))
         {
             self.preferences.provider = Some(self.selection.provider.clone());
             self.act(Act::Settings("Providers"), window, cx);
@@ -1651,6 +1894,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if !self.routing_ready(id, cx) {
+            return;
+        }
         let files = match self.prepare_image_attachments(files) {
             Ok(files) => files,
             Err(error) => {
@@ -1675,6 +1921,7 @@ impl Workspace {
         }
         let steer = steer && command.is_none_or(ProviderCommand::during_turn);
         let can_steer = files.is_empty()
+            && self.readable_threads(id, cx).is_empty()
             && !self.replies.contains_key(&id)
             && api::side_links(&text).next().is_none()
             && api::reviews(&text).next().is_none()
@@ -1684,13 +1931,22 @@ impl Workspace {
                     && self.driver_for(&thread.selection.provider) == "Codex"
                     && thread.selection == self.selection
             });
-        let request = if steer && can_steer {
+        let request = if let Some(submitted) = self.multiple_models.get(&id).cloned() {
+            let Some(request) =
+                self.prepare_model_batch(&submitted, &text, &files, manual, window, cx)
+            else {
+                return;
+            };
+            background = AfterSend::Models(Box::new(submitted));
+            request
+        } else if steer && can_steer {
             let Some(turn) = self.current().and_then(|thread| thread.active_turn) else {
                 return;
             };
             Request::Steer(id, turn, text.clone())
         } else {
             let prompt = api::Prompt {
+                readable_threads: self.readable_threads(id, cx),
                 agent_origin: false,
                 id: Id::new_v4(),
                 text: text.clone(),
@@ -1699,7 +1955,7 @@ impl Workspace {
             };
             if command.is_none()
                 && steer
-                && let Some(q) = self.questions.get(&id).filter(|q| q.is_approval())
+                && let Some(q) = self.questions.get(&id).filter(|q| q.can_redirect())
             {
                 Request::Redirect(id, q.id, prompt)
             } else if self.current().is_some_and(|t| t.planned_worktree.is_some()) {
@@ -1744,6 +2000,9 @@ impl Workspace {
                 }
                 self.submissions
                     .insert(serial, (id, text, files, background));
+                if self.has_multiple_models() {
+                    self.toast = Some("Preparing a worktree for each model…".into());
+                }
                 self.clear_submitted(id, window, cx);
             }
             Err(error) => self.toast = Some(error.to_string()),
@@ -1868,6 +2127,7 @@ impl Workspace {
             || self.renaming.is_some()
             || self.completion.is_some()
             || self.removing_image.is_some()
+            || self.attachment_transfers.previewing()
             || self.review_preview.is_some()
             || self.skill_preview.is_some()
             || self.model_preview.is_some()
@@ -1882,7 +2142,7 @@ impl Workspace {
             || self.push_review.is_some()
             || self.stash_drawer.held.is_some()
             || self.stash_drawer.open.is_some()
-            || self.thread_undo.claimed
+            || self.thread_undo.claimed()
             || self.recall != 0
             || self.resources.popup_open()
             || self.terminal_state.popup_open()
@@ -1897,8 +2157,7 @@ impl Workspace {
         {
             return false;
         }
-        if self.state.options.shortcut_rules.is_empty()
-            && self.state.options.keybindings.is_empty()
+        if self.state.options.shortcut_rules.is_empty() && self.state.options.keybindings.is_empty()
         {
             return true;
         }
@@ -2003,6 +2262,18 @@ impl Workspace {
     pub(super) fn key(&mut self, e: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         self.github_prompt.activity();
+        if self.attachment_transfers.previewing() {
+            if self.attachment_shortcut(k, window, cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+            return;
+        }
+        if self.recent_thread_key(k, window, cx) {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if self.pull_popup_key(k, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
@@ -2059,7 +2330,7 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if self.terminal_popup_key(k, window, cx) {
+        if self.terminal_find_key(k, window, cx) || self.terminal_popup_key(k, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -2104,7 +2375,8 @@ impl Workspace {
             mods.control
         };
         let key = k.key.as_str();
-        if self.timeline_key(k, window, cx)
+        if self.answer_key(k, window, cx)
+            || self.timeline_key(k, window, cx)
             || self.queue_key(k, window, cx)
             || self.stash_key(k, window, cx)
         {
@@ -2113,8 +2385,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.thread_undo.claimed && shortcuts::chord(k) != self.binding("thread.undo") {
-            self.thread_undo.claimed = false;
+        if self.thread_undo.claimed() && shortcuts::chord(k) != self.binding("thread.undo") {
+            self.thread_undo.release_claim();
         }
         if (self.client.chooser || self.settings == Some("Environments"))
             && self.ssh_suggestion_shortcut(k, window, cx)
@@ -2162,6 +2434,13 @@ impl Workspace {
             return;
         }
         if self.sheet_dialog_key(k, window, cx) {
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return;
+        }
+        if let Some(Menu::Transfer(id)) = self.menu {
+            self.transfer_key(id, k, window, cx);
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
@@ -2265,10 +2544,14 @@ impl Workspace {
                 Menu::Appearance
                     | Menu::Themes
                     | Menu::AddProject
+                    | Menu::ProjectHosts
                     | Menu::NewThread
                     | Menu::PaletteThread(..)
                     | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
-            ) || self.back_menu.iter().any(|(parent, _)| *parent == Menu::Palette)
+            ) || self
+                .back_menu
+                .iter()
+                .any(|(parent, _)| *parent == Menu::Palette)
         }) && self.bound_command(&shortcuts::chord(k), window, cx) == Some("palette.open")
         {
             self.act(Act::Dismiss, window, cx);
@@ -2300,6 +2583,13 @@ impl Workspace {
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
+            return;
+        }
+        if self.menu == Some(Menu::Group(GroupMenu::Edit)) && !(primary && key == "q") {
+            if self.group_editor_key(k, window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             return;
         }
         if matches!(self.menu, Some(Menu::Field(Field::Wake(_)))) && !(primary && key == "q") {
@@ -2347,8 +2637,13 @@ impl Workspace {
             && !(primary && key == "q")
         {
             if matches!(key, "escape" | "enter") {
+                let host = self.rename_host;
                 self.finish_rename(key == "enter", cx);
-                self.focus_thread_title(id, header, window, cx);
+                if header {
+                    self.focus_thread_title(id, true, window, cx);
+                } else {
+                    self.focus_sidebar_thread(host, id, window, cx);
+                }
                 cx.stop_propagation();
                 window.prevent_default();
             }
@@ -2407,6 +2702,7 @@ impl Workspace {
         }
         if key == "tab"
             && !primary
+            && !mods.control
             && !mods.alt
             && self.menu.is_none()
             && self.settings.is_none()
@@ -2467,17 +2763,8 @@ impl Workspace {
         }
         let shortcut = if self.menu.is_none() && self.settings.is_none() && !self.welcome {
             self.shortcut(k, window, cx).filter(|action| {
-                if terminal {
-                    if matches!(action, Act::OpenFolder | Act::UiScale(_)) {
-                        return false;
-                    }
-                    if matches!(action, Act::Open(_))
-                        && self
-                            .bound_command(&shortcuts::chord(k), window, cx)
-                            .is_some_and(|cmd| cmd.starts_with("thread.jump."))
-                    {
-                        return false;
-                    }
+                if terminal && matches!(action, Act::OpenFolder | Act::UiScale(_)) {
+                    return false;
                 }
                 if matches!(action, Act::Stash) {
                     return self.composer.read(cx).focus_handle(cx).is_focused(window)
@@ -2486,7 +2773,7 @@ impl Workspace {
                         || self.focus.is_focused(window);
                 }
                 !matches!(action, Act::UndoThread)
-                    || self.thread_undo.claimed
+                    || self.thread_undo.claimed()
                     || self.focus.is_focused(window)
             })
         } else {
@@ -2531,7 +2818,7 @@ impl Workspace {
             && self
                 .selected
                 .and_then(|id| self.questions.get(&id))
-                .is_some_and(Question::is_approval);
+                .is_some_and(Question::can_redirect);
         if composing && !primary && !mods.shift && !mods.alt {
             if (self.selected.is_some_and(|id| self.completing(id))
                 && self.completion_key(key, window, cx))
@@ -2641,7 +2928,7 @@ impl Workspace {
                                         | Field::ProjectName(_)
                                         | Field::Compare
                                         | Field::CommitDiff
-                                        | Field::Promote(_)
+                                        | Field::Promote(..)
                                         | Field::Model
                                         | Field::LinkPull(_)
                                 ) | Menu::Scripts
@@ -2686,6 +2973,10 @@ impl Workspace {
             && self.area_focus.project_filter.is_focused(window)
         {
             Some(Act::Menu(Menu::FilterProjects))
+        } else if matches!(key, "enter" | "space")
+            && self.area_focus.navigation["square-pen"].is_focused(window)
+        {
+            Some(Act::NewDefault)
         } else if matches!(key, "enter" | "space") && self.area_focus.rest_model.is_focused(window)
         {
             Some(Act::Menu(Menu::Models))
@@ -2800,6 +3091,7 @@ impl Workspace {
             && self.renaming.is_none()
             && self.focus.is_focused(window)
             && !self.terminal_focused(window)
+            && !self.current().is_some_and(Thread::conversation_locked)
             && self
                 .selected
                 .is_some_and(|id| self.composer_scroll_collapsed.get() == Some(id))
@@ -2833,7 +3125,9 @@ impl Workspace {
         if self.disabled_result(&action) {
             return;
         }
-        if matches!(action, Act::Submit) && !matches!(self.menu, Some(Menu::Move(_))) {
+        if matches!(action, Act::Submit)
+            && !matches!(self.menu, Some(Menu::Move(_) | Menu::Transfer(_)))
+        {
             self.submit_field(window, cx);
         } else {
             self.act(action, window, cx);

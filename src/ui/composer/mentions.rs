@@ -71,61 +71,94 @@ impl Workspace {
         Vec::new()
     }
 
-    pub(super) fn mention_choices(&self, current: &Thread, needle: &str) -> Vec<Row> {
+    pub(super) fn mention_choices(&self, current: &Thread, needle: &str, cx: &App) -> Vec<Row> {
         let mut rows = Vec::new();
-        // Prioritize workspace files and folders ahead of secondary mention
-        // categories so queries like @rea or @src never get hijacked by fuzzy
-        // thread or substring project matches.
-        for (path, folder) in reference::matching_paths(&self.mention_paths, needle)
-            .into_iter()
-            .take(60)
-        {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .nfc()
-                .collect();
-            let parent = path
-                .parent()
-                .map(|p| p.to_string_lossy().nfc().collect())
-                .unwrap_or_default();
-            rows.push((name, parent, Choice::Path(path.clone(), *folder)));
-        }
+        // A bare @ opens the file list. A search puts matching thread,
+        // machine, provider and project choices above the file results.
         let query = thread_search::fold(needle);
         if !query.is_empty() {
             let filter = menus::PaletteQuery::thread_filter(&query);
-            let mut matches = vec![];
-            let mut misses = vec![];
-            for thread in &self.state.threads {
-                if thread.id == current.id
-                    || thread.unsent
-                    || thread.section == Section::Archived
-                    || thread.side_chat && thread.parent != Some(current.id)
-                {
-                    continue;
-                }
-                let title = thread_search::fold(&thread.title);
-                if let Some(score) = filter.score(&title, &[], false) {
-                    matches.push((score, thread));
-                } else if filter.matches_thread_id(thread.id) {
-                    matches.push((600, thread));
-                } else {
-                    misses.push((title, thread));
+            let hosts = self.reference_hosts(cx).collect::<Vec<_>>();
+            let hidden = sidebar::moved_copies(hosts.iter().flat_map(|&owner| {
+                owner
+                    .state
+                    .threads
+                    .iter()
+                    .filter(|t| !t.unsent && !t.side_chat && t.section != Section::Archived)
+                    .map(move |t| (owner, t))
+            }));
+            let mut matches = Vec::new();
+            let mut misses = Vec::new();
+            for owner in hosts {
+                for t in &owner.state.threads {
+                    if t.unsent
+                        || t.section == Section::Archived
+                        || hidden.contains(&(owner.host_id, t.id))
+                        || owner.host_id == self.host_id && t.id == current.id
+                        || t.side_chat
+                            && (owner.host_id != self.host_id || t.parent != Some(current.id))
+                    {
+                        continue;
+                    }
+                    let title = thread_search::fold(&t.title);
+                    let fields = owner
+                        .thread_branch(t)
+                        .map(thread_search::fold)
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    if let Some(score) = filter.score(&title, &fields, false) {
+                        matches.push((score, owner, t));
+                    } else if filter.matches_thread_id(t.id) {
+                        matches.push((600, owner, t));
+                    } else {
+                        misses.push((owner, t, title, fields));
+                    }
                 }
             }
             if matches.is_empty() {
-                matches.extend(misses.into_iter().filter_map(|(title, t)| {
-                    filter.score(&title, &[], true).map(|score| (score, t))
+                matches.extend(misses.into_iter().filter_map(|(owner, t, title, fields)| {
+                    filter
+                        .score(&title, &fields, true)
+                        .map(|score| (score, owner, t))
                 }));
             }
             let time = now();
-            matches.sort_by_cached_key(|(score, t)| {
-                Reverse(self.thread_search.usage.title_key(t, *score, time, None))
+            matches.sort_by_cached_key(|(score, owner, t)| {
+                Reverse(owner.thread_search.usage.title_key(t, *score, time, None))
             });
-            for (_, t) in matches.into_iter().take(5) {
-                let desc = if t.side_chat { "Side chat" } else { "Thread" };
-                rows.push((t.title.clone(), desc.into(), Choice::Thread(t.id)));
+            for (_, owner, t) in matches.into_iter().take(5) {
+                let environment =
+                    (owner.host_id != self.host_id).then_some(owner.state.environment_id);
+                let desc = if environment.is_some() {
+                    format!("Thread on {}", owner.desktop_host_name(cx))
+                } else if t.side_chat {
+                    "Side chat".to_owned()
+                } else {
+                    "Thread".to_owned()
+                };
+                rows.push((
+                    t.title.clone(),
+                    desc,
+                    Choice::Thread(ThreadReference {
+                        environment,
+                        thread: t.id,
+                    }),
+                ));
+            }
+            if self.links_on() {
+                for link in self
+                    .state
+                    .links
+                    .iter()
+                    .filter(|link| thread_search::fold(&link.name).contains(&query))
+                    .take(5)
+                {
+                    rows.push((
+                        link.name.clone(),
+                        "Machine".into(),
+                        Choice::Machine(link.id),
+                    ));
+                }
             }
             rows.extend(self.model_mentions(needle));
             for p in self
@@ -146,6 +179,22 @@ impl Workspace {
                     Choice::Project(p.path.clone()),
                 ));
             }
+        }
+        for (path, folder) in reference::matching_paths(&self.mention_paths, needle)
+            .into_iter()
+            .take(60)
+        {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .nfc()
+                .collect();
+            let parent = path
+                .parent()
+                .map(|p| p.to_string_lossy().nfc().collect())
+                .unwrap_or_default();
+            rows.push((name, parent, Choice::Path(path.clone(), *folder)));
         }
         rows
     }

@@ -92,7 +92,12 @@ impl Workspace {
             .line_height(px(20.))
             .text_color(self.fg());
         let mut any = false;
-        for group in pool::collect(&self.state.quota_sources, time) {
+        let sources = self
+            .report_hosts(cx)
+            .into_iter()
+            .flat_map(|host| host.state.quota_sources.iter())
+            .collect::<Vec<_>>();
+        for group in pool::collect(&sources, time) {
             let name = provider(group.driver);
             if u.hidden.contains(name) {
                 continue;
@@ -208,16 +213,14 @@ impl Workspace {
             list = list.child(section);
         }
         // A partial refresh must not make an old reading look current.
-        for source in self
-            .state
-            .quota_sources
+        for source in sources
             .iter()
             .filter(|s| s.enabled && !s.status.is_empty() && !s.readings.is_empty())
         {
             list = list.child(small().text_color(self.dim()).child(source.status.clone()));
         }
         // HTTP v1 feeds carry arbitrary labels and no provider or plan identity.
-        for source in self.state.quota_sources.iter().filter(|s| {
+        for source in sources.iter().filter(|s| {
             s.enabled && (!s.hub || !s.readings.iter().any(|r| r.hub_account.is_some()))
         }) {
             any = true;
@@ -245,7 +248,7 @@ impl Workspace {
                 if source.hub {
                     line = line.child(chip(&reading.account));
                 } else {
-                    line = line.child(reading.account.clone());
+                    line = line.child(broadcast::label(reading.account.clone(), cx));
                 }
                 let used = reading.used.clamp(0., 100.);
                 group = group.child(

@@ -3,15 +3,9 @@ use g3_server::search_filter::Filters;
 use neo_frizbee::{Config, Matcher, Scoring, SortStrategy};
 use std::cmp::Reverse;
 
-fn term_config(term: &str) -> Config {
-    let chars = term.chars().count();
-    let max_typos = if chars <= 3 {
-        0
-    } else {
-        (chars / 4).clamp(1, 6) as u16
-    };
+fn term_config(max_typos: usize) -> Config {
     Config {
-        max_typos: Some(max_typos),
+        max_typos: Some(max_typos as u16),
         sort: SortStrategy::Unsorted,
         scoring: Scoring {
             capitalization_bonus: 0,
@@ -24,9 +18,37 @@ fn term_config(term: &str) -> Config {
 
 impl ProjectSearch {
     pub(super) fn filter_files(&mut self, raw: &str, status: &GitStatus) {
-        let query = relative_query(raw).to_lowercase();
+        // File globs keep their case. Treat the brackets of route names such
+        // as [id].tsx as ordinary text, without breaking *.{ts,tsx}.
+        let query = relative_query(raw).replace('[', "");
+        self.match_files(&query, status);
+        if self.visible.is_empty() && query.contains('{') {
+            self.match_files(&query.replace('{', ""), status);
+        }
+    }
+
+    fn match_files(&mut self, raw: &str, status: &GitStatus) {
+        let query = raw
+            .split_whitespace()
+            .map(|word| {
+                if word.contains(['*', '?'])
+                    || word
+                        .split_once('{')
+                        .is_some_and(|(_, rest)| rest.contains(','))
+                {
+                    word.to_owned()
+                } else {
+                    word.to_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let (text, filters) = Filters::files(&query);
-        let terms = text.split_whitespace().collect::<Vec<_>>();
+        // fff leaves a one-byte query in host order but still highlights it.
+        let terms = text
+            .split_whitespace()
+            .filter(|term| term.len() >= 2)
+            .collect::<Vec<_>>();
         let Some(&first) = terms.first() else {
             self.visible = self
                 .files
@@ -38,7 +60,8 @@ impl ProjectSearch {
                 .collect();
             return;
         };
-        let first_options = term_config(first);
+        let typos = (first.len() / 4).clamp(2, 6);
+        let first_options = term_config(typos);
         let paths = self
             .files
             .iter()
@@ -61,7 +84,7 @@ impl ProjectSearch {
                 .iter()
                 .map(|(m, _)| paths[m.index as usize].as_ref())
                 .collect::<Vec<_>>();
-            let options = term_config(term);
+            let options = term_config(typos.min(term.len()));
             hits = Matcher::new(term, &options)
                 .match_list(&candidates)
                 .into_iter()
@@ -96,8 +119,32 @@ impl ProjectSearch {
                 } else {
                     (score / 6).min(30)
                 };
-            } else if !path_query {
-                fallback.push((i, file));
+            } else {
+                if matches!(
+                    file,
+                    "mod.rs"
+                        | "lib.rs"
+                        | "main.rs"
+                        | "index.js"
+                        | "index.jsx"
+                        | "index.ts"
+                        | "index.tsx"
+                        | "index.mjs"
+                        | "index.cjs"
+                        | "index.vue"
+                        | "__init__.py"
+                        | "__main__.py"
+                        | "main.go"
+                        | "main.c"
+                        | "index.php"
+                        | "main.rb"
+                        | "index.rb"
+                ) {
+                    bonuses[i] = score * 5 / 100;
+                }
+                if !path_query {
+                    fallback.push((i, file));
+                }
             }
             if path_query {
                 let suffix = first
@@ -136,7 +183,7 @@ impl ProjectSearch {
                 } else {
                     0
                 };
-                // self.files is already in newest-first order for equal scores.
+                // Preserve the host's ranking for equal fuzzy scores.
                 (Reverse(score + bonus + git_bonus), id)
             })
             .collect::<Vec<_>>();

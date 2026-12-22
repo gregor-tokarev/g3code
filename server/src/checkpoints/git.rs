@@ -8,16 +8,16 @@ type Paths = BTreeSet<PathBuf>;
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Checkout {
     head: String,
+    #[serde(default)]
+    pub(super) branch: Option<String>,
     captured: i64,
     dirty: Paths,
 }
 
 fn command(root: &Path) -> Command {
     let mut git = Command::new("git");
+    crate::workspace::clear_checkout_env(&mut git);
     git.current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .env_remove("G3_TOKEN")
         .env_remove("G3_READ_TOKEN")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -69,6 +69,7 @@ fn paths(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
 impl Checkout {
     pub(super) async fn capture(root: &Path) -> Option<Self> {
         let captured = crate::protocol::now();
+        let branch = crate::workspace::linked_checkout(root).map(|(_, branch)| branch);
         let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
             .await?
             .trim()
@@ -107,6 +108,7 @@ impl Checkout {
         let dirty = paths(&tracked?).chain(paths(&other?)).collect();
         Some(Self {
             head,
+            branch,
             captured,
             dirty,
         })

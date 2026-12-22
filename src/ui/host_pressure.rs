@@ -42,6 +42,7 @@ fn rounded_free(n: u64) -> String {
 
 pub(super) struct ResourceState {
     requested: Option<Instant>,
+    received: Option<Instant>,
     pending: Option<u64>,
     pub sample: Option<HostResources>,
     hidden: [Option<Hide>; 4],
@@ -65,6 +66,7 @@ impl ResourceState {
         Self {
             hidden,
             requested: None,
+            received: None,
             pending: None,
             sample: None,
             open: false,
@@ -73,6 +75,25 @@ impl ResourceState {
             close: cx.focus_handle().tab_stop(true),
             actions: std::array::from_fn(|_| cx.focus_handle()),
         }
+    }
+
+    /// Receipt time is local. Clocks on other machines can be skewed.
+    pub(in crate::ui) fn free_capacity(&self) -> Option<f64> {
+        if self.received?.elapsed() > Duration::from_secs(15) {
+            return None;
+        }
+        let sample = self.sample.as_ref()?;
+        let cpu = sample.cpu_percent?;
+        let memory = sample.memory.as_ref()?;
+        if cpu >= 95
+            || sample.cpu_count == 0
+            || memory.total == 0
+            || memory.available > memory.total
+        {
+            return None;
+        }
+        let free = memory.available as f64 / memory.total as f64;
+        (free > 0.05).then(|| sample.cpu_count as f64 * (1.0 - f64::from(cpu) / 100.0) * free)
     }
 
     pub(in crate::ui) fn shown(&self) -> Vec<usize> {
@@ -107,6 +128,10 @@ impl ResourceState {
 
 impl Workspace {
     pub(super) fn poll_resources(&mut self, window: &Window) {
+        self.poll_host_load(window, false);
+    }
+
+    pub(super) fn poll_host_load(&mut self, window: &Window, balancing: bool) {
         use g3_server::transport::pairing::Scope;
         if self.disconnected
             || self
@@ -117,6 +142,8 @@ impl Workspace {
         {
             self.preferences.monitor = Default::default();
             self.resources.sample = None;
+            self.resources.received = None;
+            self.resources.requested = None;
             self.resources.pending = None;
             return;
         }
@@ -135,7 +162,7 @@ impl Workspace {
             } else {
                 Duration::from_secs(5)
             }
-        } else if details_load && active {
+        } else if balancing || (details_load && active) {
             Duration::from_secs(10)
         } else if active {
             Duration::from_secs(30)
@@ -188,6 +215,7 @@ impl Workspace {
             .and_then(|s| s.cleanup)
             .map(|c| (c.finished, c.removed, c.incomplete));
         let has_processes = sample.as_ref().is_some_and(|s| s.processes.is_some());
+        self.resources.received = sample.as_ref().map(|_| Instant::now());
         self.resources.sample = sample;
         let shown_changed = self.resources.shown() != prev_shown;
         let maintenance_changed = self.settings == Some("Maintenance")

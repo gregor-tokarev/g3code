@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use tokio_tungstenite::tungstenite::http::Uri;
 
-/// A saved destination only names the route. Authentication is per connection.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A destination identifies the route, independently of its credentials.
+#[derive(Clone, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Endpoint {
     Direct(String),
     Ssh {
@@ -13,6 +13,65 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    /// A display hint only. This classification never authorizes plaintext
+    /// transport, DNS lookups or automatic reconnections.
+    pub fn route_label(&self) -> &'static str {
+        use std::net::IpAddr;
+        let Self::Direct(address) = self else {
+            return "SSH";
+        };
+        let Ok(uri) = address.parse::<Uri>() else {
+            return "Remote link";
+        };
+        let Some(host) = uri.host() else {
+            return "Remote link";
+        };
+        let name = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let ip = name.parse::<IpAddr>().ok();
+        if name == "localhost" || ip.is_some_and(|ip| ip.is_loopback()) {
+            return "This device";
+        }
+        if name.ends_with(".ts.net")
+            || matches!(ip,Some(IpAddr::V6(ip)) if ip.segments()[..3] == [0xfd7a,0x115c,0xa1e0])
+        {
+            return "Tailscale";
+        }
+        if matches!(ip, Some(IpAddr::V4(ip)) if matches!(ip.octets(),[100,64..=127,_,_])) {
+            return "VPN";
+        }
+        let private = match ip.map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V4(v)) => {
+                v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_loopback()
+            }
+            Some(IpAddr::V6(v)) => {
+                v.is_unique_local() || v.is_unicast_link_local() || v.is_unspecified()
+            }
+            None => {
+                !name.contains('.')
+                    || name == "home.arpa"
+                    || [".local", ".localhost", ".lan", ".home.arpa"]
+                        .iter()
+                        .any(|tld| name.ends_with(tld))
+            }
+        };
+        if private { "LAN" } else { "Public" }
+    }
+
+    /// Use the same device-local key for saved and connected environments.
+    pub fn state_key(endpoint: Option<&Self>) -> String {
+        use sha2::{Digest, Sha256};
+        match endpoint {
+            None => "local".to_owned(),
+            Some(endpoint) => {
+                let hash = Sha256::digest(serde_json::to_vec(endpoint).unwrap_or_default());
+                format!("{hash:x}")
+            }
+        }
+    }
+
     pub fn direct(input: &str) -> Result<Self> {
         let input = input.trim();
         ensure!(!input.is_empty(), "Enter a backend host.");

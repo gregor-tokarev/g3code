@@ -422,7 +422,7 @@ impl Workspace {
             .control(&format!("settings-{page}").into(), cx)
     }
 
-    fn scroll_section_tab(&self, page: &str, window: &Window) {
+    pub(super) fn scroll_section_tab(&self, page: &str, window: &Window) {
         let active_page = match page {
             "Open source licenses" => "About",
             "Diagnostics" => "Maintenance",
@@ -471,6 +471,8 @@ impl Workspace {
                 | "Resume after usage limits"
                 | "Snooze until limits reset"
                 | "Add project starts in"
+                | "Add project"
+                | "Import projects and their threads"
                 | "Clone into host folders"
         ) {
             self.preferences.scope = None;
@@ -568,6 +570,10 @@ impl Workspace {
         // Start near the destination so a row deep inside a long page is laid out.
         // The row itself centers once its actual height and viewport are known.
         let target = match label {
+            "Load balancing" => {
+                self.preferences.expanded.insert("load-balancing");
+                2
+            }
             "Unpin confirmation"
             | "Archive confirmation"
             | "Delete confirmation"
@@ -671,7 +677,22 @@ impl Workspace {
                             .flatten()
                             .map_or_else(
                                 || value.clone(),
-                                |id| format!("{}{value}", self.project_badge_text(id, value)),
+                                |key| {
+                                    self.preferences
+                                        .project_menu
+                                        .projects
+                                        .get(&key)
+                                        .filter(|p| p.host.is_none())
+                                        .map_or_else(
+                                            || value.clone(),
+                                            |p| {
+                                                format!(
+                                                    "{}{value}",
+                                                    self.project_badge_text(p.id, value)
+                                                )
+                                            },
+                                        )
+                                },
                             ),
                         "thread-details" => match thread_details::ITEMS.get(i) {
                             Some((_, label, _)) => label.to_string(),
@@ -821,21 +842,11 @@ impl Workspace {
         if self.welcome
             && self.settings.is_none()
             && self.preferences.dialog.is_none()
-            && self.preferences.codex_login.is_none()
-            && self.preferences.discovery.importing.is_none()
-            && self.preferences.discovery.from_settings
             && !primary
             && !stroke.modifiers.alt
             && key == "escape"
+            && self.escape_welcome(window, cx)
         {
-            if self.preferences.install.is_some() || !self.preferences.discovery.installs.is_empty()
-            {
-                self.preferences.install = None;
-                self.preferences.discovery.installs.clear();
-            } else {
-                self.cancel_welcome_to_settings(window, cx);
-            }
-            cx.notify();
             return true;
         }
         if self.preferences.dialog == Some(Dialog::Provider) && !primary {
@@ -1126,9 +1137,7 @@ impl Workspace {
                 {
                     self.preferences.picker = None;
                     self.restore_scope_focus(window, cx);
-                    if !shift
-                        && let Some(scope) = self.preferences.row_scope.get()
-                    {
+                    if !shift && let Some(scope) = self.preferences.row_scope.get() {
                         self.cycle_preference_controls(scope, false, window, cx);
                     }
                     cx.notify();
@@ -1235,7 +1244,9 @@ impl Workspace {
                 && let Some(days) = self.preferences.inputs.get("settle-days")
                 && days.read(cx).focus_handle(cx).is_focused(window)
             {
-                let stored = self.thread_preference("settle-days", SETTLE_DAYS).to_owned();
+                let stored = self
+                    .thread_preference("settle-days", SETTLE_DAYS)
+                    .to_owned();
                 let draft = days.read(cx).value();
                 if key != "escape" {
                     let fallback = stored.trim().parse::<i32>().unwrap_or(7);
@@ -1335,7 +1346,7 @@ impl Workspace {
                     .control(&"find-settings".into(), cx)
                     .focus(window, cx);
             } else if key == "escape" {
-                self.dismiss_settings(window, cx);
+                self.close_scoped_settings(window, cx);
                 return true;
             } else if focused && !search.trim().is_empty() && matches!(key, "up" | "down" | "enter")
             {
@@ -1698,14 +1709,18 @@ impl Workspace {
                         .border_b_1()
                         .border_color(divider)
                         .child(
-                            self.settings_control("close-compact-search", cx, |this, window, cx| {
-                                this.clear_search(window, cx);
-                                this.preferences.compact_search = false;
-                                this.preferences
-                                    .discovery
-                                    .control(&"find-settings".into(), cx)
-                                    .focus(window, cx);
-                            })
+                            self.settings_control(
+                                "close-compact-search",
+                                cx,
+                                |this, window, cx| {
+                                    this.clear_search(window, cx);
+                                    this.preferences.compact_search = false;
+                                    this.preferences
+                                        .discovery
+                                        .control(&"find-settings".into(), cx)
+                                        .focus(window, cx);
+                                },
+                            )
                             .map(|s| self.nav_hover(s, "close-compact-search".into(), cx))
                             .px(px(6.))
                             .h(px(28.))
@@ -1814,7 +1829,9 @@ impl Workspace {
         let panel_width = (width - 2. * margin).min(1280. * cap);
         let panel_height = (height - margin - top).min(960. * cap);
         if page == "Usage" {
-            return self.usage_overlay(panel_width, panel_height, top - margin, window, cx);
+            let top = top.max(52.);
+            let height = (height - margin - top).min(960. * cap);
+            return self.usage_overlay(panel_width, height, top - margin, window, cx);
         }
         let split = if narrow { 56. } else { 240. };
         let inset = if width < 640. { 26. } else { 30. };
@@ -1906,7 +1923,7 @@ impl Workspace {
             })
             .child(
                 self.settings_control("close-settings", cx, |this, w, cx| {
-                    this.dismiss_settings(w, cx)
+                    this.close_scoped_settings(w, cx)
                 })
                 .size(px(if phone { 32. } else { 28. }))
                 .hover(move |s| s.bg(hover))
@@ -1950,7 +1967,7 @@ impl Workspace {
                 self.dialog_tint(false, 0x000000db)
             })
             .occlude()
-            .on_click(cx.listener(|this, _, win, cx| this.dismiss_settings(win, cx)))
+            .on_click(cx.listener(|this, _, win, cx| this.close_scoped_settings(win, cx)))
             .when(self.preferences.phone, |s| {
                 s.child(
                     row()
@@ -2220,11 +2237,14 @@ impl Workspace {
         self.preferences.pairing.clear_draft();
         self.preferences.scope = None;
         self.preferences.this_machine = false;
+        self.preferences.scope_origin = None;
         self.preferences.provider_setup_targeted = false;
         self.preferences.gateway = Default::default();
         self.preferences.quota = None;
         self.preferences.dialog = None;
+        self.preferences.usage.clear_history();
         self.preferences.usage.prices = None;
+        self.preferences.usage.model = None;
         self.preferences.thread_traits = None;
         self.preferences.picker = None;
         self.preferences.compact_search = false;

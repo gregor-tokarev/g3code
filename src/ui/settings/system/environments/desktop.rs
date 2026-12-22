@@ -1,6 +1,12 @@
 //! One native window hosts all environment sessions. Each session owns its
 //! transport, pending request IDs, drafts and editors for its entire lifetime.
 use super::*;
+use crate::ui::model_history::DraftRoute;
+
+enum RoutePreparation {
+    Playbooks(PathBuf, PathBuf),
+    LinkedPrompt(InitialDraft),
+}
 
 pub(in crate::ui) struct Desktop {
     #[cfg(not(target_os = "macos"))]
@@ -8,11 +14,13 @@ pub(in crate::ui) struct Desktop {
 }
 
 struct ChromeCarry {
+    navigation: crate::ui::navigation::History,
     sidebar: bool,
     sidebar_width: f32,
     window_title: String,
     row_scroll: Point<Pixels>,
-    project_keys: Vec<Option<(String, String)>>,
+    project_filter: Vec<Id>,
+    search: thread_search::SearchCarry,
 }
 
 impl Render for Desktop {
@@ -46,6 +54,43 @@ impl Desktop {
         cx.global::<Routes>().foreground.clone()
     }
 
+    pub(in crate::ui) fn thread_window(
+        handle: AnyWindowHandle,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        cx.global::<Routes>()
+            .open
+            .iter()
+            .find_map(|r| r.workspace.read(cx).popouts.workspace(handle))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cycle_thread_window(
+        main: AnyWindowHandle,
+        current: AnyWindowHandle,
+        reverse: bool,
+        cx: &mut App,
+    ) {
+        // Use creation order across environments. A focus change must not
+        // reorder the list, and transient menus aren't chat windows.
+        let mut windows = vec![(0, main)];
+        for route in &cx.global::<Routes>().open {
+            windows.extend(route.workspace.read(cx).popouts.handles());
+        }
+        if windows.len() < 2 {
+            return;
+        }
+        windows.sort_unstable_by_key(|(order, _)| *order);
+        let Some(i) = windows.iter().position(|(_, handle)| *handle == current) else {
+            return;
+        };
+        let offset = if reverse { windows.len() - 1 } else { 1 };
+        let next = windows[(i + offset) % windows.len()].1;
+        cx.defer(move |cx| {
+            let _ = next.update(cx, |_, window, _| window.activate_window());
+        });
+    }
+
     pub(in crate::ui) fn open_link(id: Id, window: &mut Window, cx: &mut App) {
         let view = Self::foreground(cx);
         let target = cx
@@ -70,15 +115,56 @@ impl Desktop {
             } else if !this.loaded && !this.client.chooser {
                 this.startup_path = Some(composer::thread::url(id).into());
             } else {
-                this.open_thread_reference(id, window, cx);
+                this.open_thread_reference(
+                    ThreadReference {
+                        thread: id,
+                        environment: None,
+                    },
+                    window,
+                    cx,
+                );
             }
         });
     }
 
     pub(in crate::ui) fn notify_foreground(cx: &mut App) {
-        if let Some(fg) = cx.try_global::<Routes>().map(|r| r.foreground.clone()) {
-            fg.update(cx, |_, cx| cx.notify());
+        // A click can request a redraw while the foreground workspace is
+        // already being edited. Don't borrow it a second time.
+        if let Some(routes) = cx.try_global::<Routes>() {
+            cx.notify(routes.foreground.entity_id());
         }
+    }
+
+    pub(in crate::ui) fn sidebar_membership_changed(connections_changed: bool, cx: &mut App) {
+        // A snapshot can arrive while constructing a workspace or while a
+        // peer is updating. Read all owners only after that update completes.
+        cx.defer(move |cx| {
+            let Some(routes) = cx.try_global::<Routes>() else {
+                return;
+            };
+            let active = routes.foreground.clone();
+            active.update(cx, |this, cx| {
+                if !this.loaded || this.client.chooser {
+                    return;
+                }
+                this.update_connected_projects(cx);
+                if connections_changed {
+                    this.refresh_thread_search(cx);
+                    if this
+                        .completion
+                        .as_ref()
+                        .is_some_and(|menu| menu.prefix == '@')
+                    {
+                        this.suggest(false, cx);
+                    }
+                    if matches!(this.menu, Some(Menu::Palette | Menu::PaletteThread(..))) {
+                        let query = this.query.read(cx).value();
+                        this.palette_search.changed(&query, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 
     pub(in crate::ui) fn new(
@@ -94,9 +180,12 @@ impl Desktop {
             .to_owned();
         cx.set_global(DeviceTheme::load(&root));
         cx.set_global(ThreadDefaults::load(&root));
+        cx.set_global(sidebar::device::DeviceSidebar::load(&root));
+        broadcast::init(cx);
+        cx.set_global(sidebar::undo::UndoHistory::default());
         let chooser = client.chooser;
         let endpoint = client.endpoint.clone();
-        let first = cx.new(|cx| Workspace::new(client, true, path, window, cx));
+        let first = cx.new(|cx| Workspace::new(client, true, path, None, window, cx));
         let mut routes = Routes::load(&root, first.clone());
         if !chooser {
             routes.open.push(OpenRoute {
@@ -107,12 +196,11 @@ impl Desktop {
         let saved: Vec<_> = routes
             .saved
             .iter()
-            .filter(|r| {
-                matches!(r.endpoint, Endpoint::Ssh { .. }) && Some(&r.endpoint) != endpoint.as_ref()
-            })
+            .filter(|r| r.automatic() && Some(&r.endpoint) != endpoint.as_ref())
             .map(|r| r.endpoint.clone())
             .collect();
         cx.set_global(routes);
+        App::on_app_quit(cx, |cx| cx.global::<Routes>().release_temporary_access(cx)).detach();
         cx.observe_global::<Routes>(|_, cx| cx.notify()).detach();
         let handle = window.window_handle();
         app_menu::bind_window(handle, cx);
@@ -123,8 +211,33 @@ impl Desktop {
                 .update(cx, |view, cx| view.can_close(w, cx))
         });
         cx.intercept_keystrokes(move |event, w, cx| {
-            if w.window_handle() == handle {
-                let foreground = cx.global::<Routes>().foreground.clone();
+            let target = if w.window_handle() == handle {
+                Some(Self::foreground(cx))
+            } else {
+                Self::thread_window(w.window_handle(), cx)
+            };
+            if let Some(foreground) = target {
+                #[cfg(target_os = "macos")]
+                if event.keystroke.modifiers.platform
+                    && matches!(event.keystroke.key.as_str(), "`" | "~")
+                {
+                    let chord = shortcuts::chord(&event.keystroke);
+                    let view = foreground.read(cx);
+                    if matches!(chord.as_str(), "Mod+`" | "Mod+Shift+`")
+                        && view.recording.is_none()
+                        && view.bound_command(&chord, w, cx).is_none()
+                    {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        Self::cycle_thread_window(
+                            handle,
+                            w.window_handle(),
+                            chord == "Mod+Shift+`",
+                            cx,
+                        );
+                        return;
+                    }
+                }
                 if foreground.read(cx).can_skip_key_intercept(event, w, cx) {
                     return;
                 }
@@ -135,8 +248,8 @@ impl Desktop {
             }
         })
         .detach();
-        // Saved SSH destinations are independent of the Settings view. A direct
-        // pairing code is single-use and is never stored or replayed here.
+        // Restore SSH and explicitly remembered desktops independently of
+        // Settings. The one-use invitation is never stored or replayed here.
         if !saved.is_empty() {
             cx.spawn_in(window, async move |desktop, cx| {
                 cx.background_executor()
@@ -158,22 +271,39 @@ impl Desktop {
 
     fn restore(target: Endpoint, window: &mut Window, cx: &mut Context<Self>) {
         let routes = cx.global_mut::<Routes>();
-        if routes.connecting.contains(&target) {
+        let Some(saved) = routes
+            .saved
+            .iter()
+            .find(|r| r.endpoint == target && r.automatic())
+        else {
+            return;
+        };
+        let receipt = saved.receipt;
+        if routes.connecting.contains(&target)
+            || routes
+                .open
+                .iter()
+                .any(|r| r.endpoint.as_ref() == Some(&target))
+        {
             return;
         }
         routes.connecting.push(target.clone());
         let base = routes.path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let task = tokio::spawn(Client::open_environment(
+        let task = tokio::spawn(Client::restore_environment(
             base,
             target.clone(),
-            String::new(),
+            receipt,
+            None,
         ));
         cx.spawn_in(window, async move |desktop, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = desktop.update_in(cx, |_, w, cx| {
                 let routes = cx.global_mut::<Routes>();
                 routes.connecting.retain(|e| e != &target);
-                if !routes.saved.iter().any(|r| r.endpoint == target)
+                if !routes
+                    .saved
+                    .iter()
+                    .any(|r| r.endpoint == target && r.automatic() && r.receipt == receipt)
                     || routes
                         .open
                         .iter()
@@ -182,7 +312,7 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok((client, _)) => {
+                    Ok(client) => {
                         Self::attach(client, w, cx);
                     }
                     Err(err) => cx
@@ -198,7 +328,7 @@ impl Desktop {
 
     pub(super) fn attach(client: Client, w: &mut Window, cx: &mut App) -> Entity<Workspace> {
         let endpoint = client.endpoint.clone();
-        let workspace = cx.new(|cx| Workspace::new(client, false, None, w, cx));
+        let workspace = cx.new(|cx| Workspace::new(client, false, None, None, w, cx));
         let routes = cx.global_mut::<Routes>();
         routes.open.retain(|r| r.endpoint != endpoint);
         routes.failed.retain(|(e, _)| Some(e) != endpoint.as_ref());
@@ -212,11 +342,11 @@ impl Desktop {
 
 impl Workspace {
     pub(in crate::ui) fn is_foreground(&self, cx: &App) -> bool {
-        cx.global::<Routes>().foreground.entity_id() == self.host_id
+        self.popout.is_some() || cx.global::<Routes>().foreground.entity_id() == self.host_id
     }
 
     pub(in crate::ui) fn refresh_foreground(&self, cx: &mut App) {
-        cx.notify(cx.global::<Routes>().foreground.entity_id());
+        Desktop::notify_foreground(cx);
     }
 
     pub(in crate::ui) fn desktop_host_name(&self, cx: &App) -> String {
@@ -224,29 +354,46 @@ impl Workspace {
             .saved
             .iter()
             .find(|r| Some(&r.endpoint) == self.client.endpoint.as_ref())
+            .filter(|r| {
+                !self.loaded
+                    || r.custom_name.unwrap_or_else(|| {
+                        r.name != self.state.machine && r.name != r.endpoint.label()
+                    })
+            })
             .map(|r| r.name.clone())
             .unwrap_or_else(|| self.machine().to_owned())
     }
 
-    fn writable_host(&self) -> bool {
-        self.loaded
-            && !self.disconnected
-            && !self.client.chooser
-            && self
-                .state
-                .client_scopes
-                .as_ref()
-                .is_none_or(|s| s.contains(&Scope::Operate))
+    pub(in crate::ui) fn connected_host(&self) -> bool {
+        self.loaded && !self.disconnected && !self.client.chooser
+    }
+
+    pub(in crate::ui) fn has_scope(&self, scope: Scope) -> bool {
+        self.state
+            .client_scopes
+            .as_ref()
+            .is_none_or(|s| s.contains(&scope))
+    }
+
+    pub(in crate::ui) fn can_operate_threads(&self) -> bool {
+        self.has_scope(Scope::Operate)
+    }
+
+    pub(in crate::ui) fn writable_host(&self) -> bool {
+        self.connected_host() && self.can_operate_threads()
     }
 
     pub(in crate::ui) fn other_hosts<'a>(&self, cx: &'a App) -> Vec<(EntityId, &'a Self)> {
+        if self.popout.is_some() {
+            return Vec::new();
+        }
         cx.global::<Routes>()
             .open
             .iter()
             .filter(|r| r.workspace.entity_id() != self.host_id)
             .filter_map(|r| {
                 let other = r.workspace.read(cx);
-                other.writable_host().then_some((other.host_id, other))
+                other.connected_host().then_some((other.host_id, other))
             })
             .collect()
     }
@@ -258,7 +405,7 @@ impl Workspace {
             .find(|r| {
                 r.workspace.entity_id() == id
                     && id != self.host_id
-                    && r.workspace.read(cx).writable_host()
+                    && r.workspace.read(cx).connected_host()
             })
             .map(|r| r.workspace.clone())
     }
@@ -294,16 +441,18 @@ impl Workspace {
             }
             let mut name = view.desktop_host_name(cx);
             let action = if current {
-                Act::Dismiss
+                Act::BalanceDraft(false)
             } else if thread.project.is_none() {
                 Act::ChangeHost(id, None)
             } else if let Some(p) = view.state.projects.iter().find(|p| {
                 key.is_some() && view.project_group_key(p) == key && !view.project_archived(p.id)
             }) {
                 Act::ChangeHost(id, Some(view.project_group_id(p.id)))
-            } else {
+            } else if view.can_open_projects() {
                 name = format!("Add project to {name}…");
                 Act::HostClone(id)
+            } else {
+                continue;
             };
             hosts.push(DraftHost {
                 name,
@@ -314,12 +463,39 @@ impl Workspace {
                 },
                 current,
                 action,
-                pinned: view.pref_on("environment.pinned", false),
+                pinned: view.desktop_pinned(cx),
             });
         }
         hosts.sort_by_key(|h| !h.pinned);
-        if hosts.len() < 2 || !hosts.iter().any(|h| h.current) {
+        // Keep the manual override reachable if the last peer goes away
+        // while a draft is waiting for a load-balancing decision.
+        let auto =
+            self.device_sidebar.load_balancing() && self.model_history.route(thread.id).is_some();
+        if (hosts.len() < 2 && !auto) || !hosts.iter().any(|h| h.current) {
             hosts.clear();
+        } else if auto
+            || self.device_sidebar.load_balancing()
+                && thread.project.is_some()
+                && thread.group.is_none()
+                && hosts
+                    .iter()
+                    .any(|h| matches!(h.action, Act::ChangeHost(_, Some(_))))
+        {
+            if auto {
+                for host in &mut hosts {
+                    host.current = false;
+                }
+            }
+            hosts.insert(
+                0,
+                DraftHost {
+                    name: "Auto balance".into(),
+                    glyph: "scale",
+                    current: auto,
+                    action: Act::BalanceDraft(true),
+                    pinned: false,
+                },
+            );
         }
         hosts
     }
@@ -332,13 +508,130 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.switch_draft_route(id, action, None, window, cx);
+    }
+
+    pub(super) fn switch_draft_route(
+        &mut self,
+        id: EntityId,
+        action: Option<Act>,
+        routing: Option<DraftRoute>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(action, Some(Act::ChangeHost(..) | Act::Retarget(..)))
+            && let Some(original) = self
+                .current()
+                .and_then(|t| self.triage_playbook(t, cx))
+                .cloned()
+        {
+            self.prepare_triage_on(Some(id), window, cx, move |ws, playbook, w, cx| {
+                if ws.current().and_then(|t| ws.triage_playbook(t, cx)) != Some(&original) {
+                    ws.toast = Some("The playbook changed. Choose a machine again.".into());
+                    return;
+                }
+                // Re-read the draft after preparation so edits made while
+                // waiting stay in the description.
+                ws.switch_prepared_route(
+                    id,
+                    action,
+                    routing,
+                    Some(RoutePreparation::Playbooks(original, playbook)),
+                    w,
+                    cx,
+                );
+            });
+            return;
+        }
+        self.switch_prepared_route(id, action, routing, None, window, cx);
+    }
+
+    pub(in crate::ui) fn switch_to_link_draft(
+        &mut self,
+        id: EntityId,
+        project: Option<Id>,
+        draft: InitialDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_prepared_route(
+            id,
+            Some(Act::HostProject(id, project)),
+            None,
+            Some(RoutePreparation::LinkedPrompt(draft)),
+            window,
+            cx,
+        );
+    }
+
+    fn switch_prepared_route(
+        &mut self,
+        id: EntityId,
+        action: Option<Act>,
+        routing: Option<DraftRoute>,
+        preparation: Option<RoutePreparation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (playbooks, linked_prompt) = match preparation {
+            Some(RoutePreparation::Playbooks(original, playbook)) => {
+                (Some((original, playbook)), None)
+            }
+            Some(RoutePreparation::LinkedPrompt(draft)) => (None, Some(draft)),
+            None => (None, None),
+        };
         let raw_text = self.composer.read(cx).value().to_string();
         let has_text = !raw_text.trim().is_empty();
         let draft_move = matches!(action, Some(Act::ChangeHost(..) | Act::Retarget(..)));
+        if draft_move && self.has_multiple_models() {
+            self.toast = Some(
+                "Choose one model before moving this draft, then select models on the destination."
+                    .into(),
+            );
+            return;
+        }
+        if draft_move
+            && self
+                .selected
+                .is_some_and(|id| self.waiting_for_attachments(id, cx))
+        {
+            return;
+        }
         let copy = draft_move && has_text;
-        let attachments = self
+        let files = self
             .selected
-            .is_some_and(|id| self.attachments.get(&id).is_some_and(|v| !v.is_empty()));
+            .and_then(|id| self.attachments.get(&id))
+            .map_or(&[][..], Vec::as_slice);
+        let left_behind = draft_move
+            && files.iter().any(|path| {
+                playbooks
+                    .as_ref()
+                    .is_none_or(|(original, _)| original != path)
+            });
+        // File markers are serialized as absolute paths. Keep just their
+        // visible names when crossing hosts. Never interpret a local thread
+        // or context marker as a binding on the destination.
+        let (text, changed) = if copy && let Some(thread) = self.current() {
+            let labels = |part: &str| self.prompt_chip_labels(thread, files, part);
+            if let Some((from, to)) = &playbooks {
+                let marker = composer::reference::mention(from);
+                let parts = raw_text.split(&marker).map(labels).collect::<Vec<_>>();
+                let changed = parts.join(&marker) != raw_text;
+                (parts.join(&composer::reference::mention(to)), changed)
+            } else {
+                let text = labels(&raw_text);
+                let changed = text != raw_text;
+                (text, changed)
+            }
+        } else {
+            (String::new(), false)
+        };
+        let attachments = left_behind
+            || changed
+            || draft_move
+                && self
+                    .selected
+                    .is_some_and(|thread| self.replies.contains_key(&thread));
         let pending_request = match &action {
             Some(
                 Act::ChangeHost(_, project)
@@ -376,8 +669,12 @@ impl Workspace {
             return;
         };
         let other = view.read(cx);
-        if other.disconnected
-            || (!other.writable_host() && action.is_some())
+        if !other.connected_host()
+            || (!other.can_operate_threads()
+                && !matches!(
+                    action,
+                    None | Some(Act::HostThread(..) | Act::HostMatch(..) | Act::HostProject(..))
+                ))
             || other.pending.is_some_and(|p| Some(p) != superseded_pending)
         {
             self.toast = Some("The selected environment is not ready.".into());
@@ -392,8 +689,17 @@ impl Workspace {
             self.toast = Some("The selected project is no longer available.".into());
             return;
         }
-        if let Some(Act::HostThread(_, t)) = &action
-            && !other.state.threads.iter().any(|v| v.id == *t)
+        let target = match &action {
+            Some(Act::HostThread(_, id)) => Some(*id),
+            Some(Act::HostMatch(_, hit)) => Some(hit.thread),
+            _ => None,
+        };
+        if let Some(t) = target
+            && !other
+                .state
+                .threads
+                .iter()
+                .any(|v| v.id == t && v.section != Section::Archived)
         {
             self.toast = Some("The selected thread is no longer available.".into());
             return;
@@ -418,16 +724,28 @@ impl Workspace {
             self.edited_draft(cx);
             self.save_draft();
         }
-        let mut initial = copy.then(|| {
-            let source = self
-                .current()
-                .filter(|t| t.unsent && !attachments)
-                .map(|t| (self.host_id, t.id));
-            InitialDraft {
-                pull: None,
-                text: raw_text,
-                source,
-            }
+        let mut initial = linked_prompt.or_else(|| {
+            copy.then(|| {
+                let source = self
+                    .current()
+                    .filter(|t| t.unsent && !attachments)
+                    .map(|t| {
+                        (
+                            self.host_id,
+                            t.id,
+                            DraftContents {
+                                text: raw_text,
+                                playbook: playbooks.as_ref().map(|(from, _)| from.clone()),
+                            },
+                        )
+                    });
+                InitialDraft {
+                    text,
+                    playbook: playbooks.map(|(_, to)| to),
+                    source,
+                    ..Default::default()
+                }
+            })
         });
         let candidate = if matches!(action, Some(Act::HostClone(_))) {
             self.current()
@@ -450,7 +768,30 @@ impl Workspace {
             matches!(action, Some(Act::HostClone(_))) && self.current().is_some_and(|t| t.unsent);
 
         match action {
-            Some(Act::HostThread(_, thread)) => {
+            Some(Act::Group(GroupAction::New(_, project, group))) => {
+                self.focus.focus(window, cx);
+                self.cancel_pending_host_switch(cx);
+                let created = view.update(cx, |other, _| other.create_group_draft(project, group));
+                if let Some(thread) = created {
+                    cx.global_mut::<Routes>().pending_switch = Some(PendingHostSwitch {
+                        source: self.host_id,
+                        target: view.entity_id(),
+                        thread,
+                        request: PendingSwitchRequest::Open,
+                        attachments_notice: false,
+                    });
+                    cx.notify();
+                } else {
+                    self.toast = Some("Cannot create a group draft on this machine.".into());
+                    self.focus_composer(window, cx);
+                }
+            }
+            Some(open @ (Act::HostThread(..) | Act::HostMatch(..))) => {
+                let Some(thread) = target else { return };
+                if matches!(open, Act::HostThread(..)) && view.read(cx).popouts.contains(thread) {
+                    view.update(cx, |other, cx| other.popouts.reveal(thread, cx));
+                    return;
+                }
                 let opened = view.update(cx, |other, cx| {
                     other.settings = None;
                     other.select(thread, true, window, cx);
@@ -458,6 +799,11 @@ impl Workspace {
                 });
                 if opened {
                     self.activate_other(&view, window, cx);
+                    if let Act::HostMatch(_, hit) = open {
+                        view.update(cx, |other, cx| {
+                            other.open_message_match(thread, hit.message, hit.query, window, cx)
+                        });
+                    }
                 }
             }
             Some(
@@ -467,14 +813,18 @@ impl Workspace {
             ) => {
                 if let Some(draft_id) = view.read(cx).reusable_draft(project, cx) {
                     let opened = view.update(cx, |other, cx| {
-                        other.open_reusable_draft(
+                        let opened = other.open_reusable_draft(
                             project,
                             draft_id,
                             initial.take(),
                             attachments,
                             window,
                             cx,
-                        )
+                        );
+                        if opened {
+                            other.model_history.set_route(draft_id, routing);
+                        }
+                        opened
                     });
                     if opened {
                         self.activate_other(&view, window, cx);
@@ -487,7 +837,9 @@ impl Workspace {
                 self.focus.focus(window, cx);
                 self.cancel_pending_host_switch(cx);
                 let created = view.update(cx, |other, _| {
-                    other.create_draft(project, None, initial.take())
+                    let draft = other.create_draft(project, None, initial.take())?;
+                    other.model_history.set_route(draft, routing);
+                    Some(draft)
                 });
                 if let Some(new_id) = created {
                     cx.global_mut::<Routes>().pending_switch = Some(PendingHostSwitch {
@@ -504,7 +856,17 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            Some(Act::HostAdd(_) | Act::HostClone(_)) => {
+            Some(Act::ProjectSettings(project)) => {
+                self.activate_other(&view, window, cx);
+                window.defer(cx, move |window, cx| {
+                    view.update(cx, |other, cx| {
+                        if other.loaded && other.is_foreground(cx) {
+                            other.act(Act::ProjectSettings(project), window, cx);
+                        }
+                    });
+                });
+            }
+            Some(Act::HostClone(_)) => {
                 self.activate_other(&view, window, cx);
                 // Destination menus may consult the source session while rendering.
                 // Release the source entity's update borrow before opening them.
@@ -513,7 +875,9 @@ impl Workspace {
                         if !other.loaded || !other.is_foreground(cx) {
                             return;
                         }
-                        if let Some(url) = candidate.filter(|_| add_from_draft) {
+                        if let Some(url) =
+                            candidate.filter(|_| add_from_draft && other.can_create_projects())
+                        {
                             let url = if url.contains("://") {
                                 url
                             } else {
@@ -521,7 +885,7 @@ impl Workspace {
                             };
                             other.clone_destination(url, false, window, cx);
                         } else {
-                            other.act(Act::Menu(Menu::AddProject), window, cx);
+                            other.show_menu(Menu::AddProject, window, cx);
                         }
                         cx.notify();
                     })
@@ -530,10 +894,14 @@ impl Workspace {
             _ => {
                 let needs_draft = {
                     let other = view.read(cx);
-                    other.selected.is_none() && other.writable_host()
+                    other.selected.is_none()
+                        && other.connected_host()
+                        && (other.can_operate_threads()
+                            || other.home_project().is_some()
+                            || other.state.scratch_workspace_root.is_some())
                 };
                 if needs_draft {
-                    let project = view.read(cx).writable_home_project();
+                    let project = view.read(cx).draft_home_project();
                     if let Some(draft_id) = view.read(cx).reusable_draft(project, cx) {
                         let opened = view.update(cx, |other, cx| {
                             other.open_reusable_draft(project, draft_id, None, false, window, cx)
@@ -595,6 +963,7 @@ impl Workspace {
                     .take_if(|(id, _)| *id == pending.thread)
                     .is_some();
                 other.pending.take_if(|id| *id == pending.thread);
+                other.model_history.set_route(pending.thread, None);
                 if cleared {
                     other.refresh_foreground(cx);
                 }
@@ -625,7 +994,7 @@ impl Workspace {
         self.settings = None;
         if pending.attachments_notice {
             self.temporary_notice(
-                "Files remain attached on the original machine.".into(),
+                "The original draft keeps its local context. Only text was copied.".into(),
                 cx,
             );
         }
@@ -644,8 +1013,7 @@ impl Workspace {
             .pending_switch
             .as_ref()
             .is_some_and(|pending| {
-                pending.target == self.host_id
-                    && thread.is_none_or(|id| pending.thread == id)
+                pending.target == self.host_id && thread.is_none_or(|id| pending.thread == id)
             });
         if !matched {
             return;
@@ -670,8 +1038,8 @@ impl Workspace {
         }
     }
 
-    // Only retire a plain-text draft after its destination has acknowledged
-    // the exact text. ReplaceUnsent checks the original revision on the server.
+    // Retire a draft only after the destination acknowledges the exact
+    // text and any regenerated playbook. Check the source revision, too.
     pub(in crate::ui) fn finish_host_transfer(
         &self,
         moved: DraftTransfer,
@@ -682,25 +1050,29 @@ impl Workspace {
             return;
         };
         source.update(cx, |old, cx| {
-            old.retire_transferred_draft(moved.original, moved.expected, w, cx);
+            old.retire_transferred_draft(moved.original, moved.previous, w, cx);
         });
     }
 
     pub(in crate::ui) fn retire_transferred_draft(
         &mut self,
         id: Id,
-        expected: String,
+        expected: DraftContents,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if (self.is_foreground(cx) && self.selected == Some(id))
             || self.submissions.values().any(|send| send.0 == id)
             || self.rewinding.values().any(|thread| *thread == id)
+            || self
+                .attachments
+                .get(&id)
+                .is_some_and(|files| files != expected.playbook.as_slice())
         {
             return;
         }
         if let Some(local) = self.drafts.get(&id) {
-            if local.text != expected {
+            if local.text != expected.text {
                 return;
             }
             if local.saving.is_some() {
@@ -712,30 +1084,30 @@ impl Workspace {
             }
             self.drafts.remove(&id);
         }
-        let Some((revision, draft_matches)) = self
+        let Some(revision) = self
             .state
             .threads
             .iter()
-            .find(|t| t.id == id && t.unsent && !t.running && t.draft_files.is_empty())
-            .map(|t| (t.revision, t.draft == expected))
+            .find(|t| t.id == id && t.unsent && !t.running && expected.matches(t))
+            .map(|t| t.revision)
         else {
             return;
         };
-        if self.selected == Some(id) && self.composer.read(cx).value() == expected.as_str() {
+        let edit = Edit::ReplaceUnsent {
+            revision,
+            text: String::new(),
+            files: Vec::new(),
+        };
+        let Ok(serial) = self.client.send(Request::Edit(id, edit)) else {
+            return;
+        };
+        self.retiring_drafts.insert(serial, id);
+        self.attachments.remove(&id);
+        if self.selected == Some(id) && self.composer.read(cx).value() == expected.text.as_str() {
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.sync_composer_text_state(cx);
             self.selected_draft_preview = None;
-        }
-        if draft_matches {
-            let edit = Edit::ReplaceUnsent {
-                revision,
-                text: String::new(),
-                files: Vec::new(),
-            };
-            if let Ok(serial) = self.client.send(Request::Edit(id, edit)) {
-                self.retiring_drafts.insert(serial, id);
-            }
         }
         self.refresh_foreground(cx);
     }
@@ -745,11 +1117,16 @@ impl Workspace {
             .values()
             .any(|t| t.source == host && t.original == thread)
             || self.after_new.as_ref().is_some_and(|(_, initial)| {
-                initial.source == Some((host, thread))
+                initial
+                    .source
+                    .as_ref()
+                    .is_some_and(|(h, t, _)| (*h, *t) == (host, thread))
             })
     }
 
     fn leave_foreground(&mut self, window: &mut Window) -> ChromeCarry {
+        self.disconnect_delay = None;
+        self.disconnect_available = false;
         if let Some(pane) = self.sidebar_pane.as_ref() {
             pane.mark_unmounted();
         }
@@ -758,32 +1135,19 @@ impl Workspace {
         }
         self.backdrop.clear_all(window);
         self.menu = None;
+        self.project_return = None;
         self.flyout = None;
         self.hint = None;
         self.thread_hint.clear();
         self.sidebar_drawer = false;
-        let project_keys = self
-            .project_filter
-            .iter()
-            .filter_map(|id| {
-                if id.is_nil() {
-                    Some(None)
-                } else {
-                    self.state
-                        .projects
-                        .iter()
-                        .find(|p| p.id == *id)
-                        .and_then(|p| self.project_group_key(p))
-                        .map(|(k, rel)| Some((k.to_owned(), rel.to_owned())))
-                }
-            })
-            .collect();
         ChromeCarry {
+            navigation: self.take_window_history(),
             sidebar: self.sidebar,
             sidebar_width: self.sidebar_width,
             window_title: self.window_title.clone(),
             row_scroll: self.area_focus.row_scroll.offset(),
-            project_keys,
+            project_filter: self.project_filter.clone(),
+            search: self.thread_search.carry(),
         }
     }
 
@@ -793,40 +1157,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disconnected {
+            self.start_disconnect_delay(cx);
+        }
         if let Some(carry) = carry {
+            self.navigation = carry.navigation;
             self.sidebar = carry.sidebar;
             self.sidebar_width = carry.sidebar_width;
             self.window_title = carry.window_title;
             self.area_focus.row_scroll.set_offset(carry.row_scroll);
-            if carry.project_keys.is_empty() {
-                self.project_filter.clear();
-            } else {
-                let mut mapped = Vec::new();
-                for entry in carry.project_keys {
-                    match entry {
-                        None => {
-                            if self.has_scratch_project() && !mapped.contains(&Id::nil()) {
-                                mapped.push(Id::nil());
-                            }
-                        }
-                        Some((key, rel)) => {
-                            if let Some(p) = self.state.projects.iter().find(|p| {
-                                self.project_group_key(p) == Some((key.as_str(), rel.as_str()))
-                                    && !self.project_archived(p.id)
-                            }) {
-                                let group = self.project_group_id(p.id);
-                                if !mapped.contains(&group) {
-                                    mapped.push(group);
-                                }
-                            }
-                        }
-                    }
-                }
-                self.project_filter = mapped;
-            }
+            self.area_focus.row_reveal = Default::default();
+            self.project_filter = carry.project_filter;
+            self.thread_search.restore(carry.search, window, cx);
         }
         self.refresh_selected_draft(None, cx);
         self.device_theme.apply(&mut self.state.options, window);
+        self.device_sidebar
+            .apply(&self.environment_key, &mut self.state.options);
+        self.normalize_project_filters();
         let mode = if self.state.options.light {
             ThemeMode::Light
         } else {
@@ -844,7 +1192,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn activate_other(
+    pub(in crate::ui) fn activate_other(
         &mut self,
         view: &Entity<Self>,
         window: &mut Window,
@@ -856,7 +1204,16 @@ impl Workspace {
             .is_foreground(cx)
             .then(|| self.leave_foreground(window));
         cx.global_mut::<Routes>().foreground = view.clone();
-        view.update(cx, |other, cx| other.enter_foreground(carry, window, cx));
+        view.update(cx, |other, cx| {
+            if self.disconnected
+                && !other.loaded
+                && self.client.endpoint.is_some()
+                && self.client.endpoint == other.client.endpoint
+            {
+                other.resume_thread = self.selected.map(|id| (self.state.environment_id, id));
+            }
+            other.enter_foreground(carry, window, cx);
+        });
     }
 
     fn activate_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -869,8 +1226,9 @@ impl Workspace {
         self.enter_foreground(Some(carry), window, cx);
     }
 
-    pub(super) fn needs_attention(&self, cx: &App) -> bool {
-        !self.drafts.is_empty()
+    pub(in crate::ui) fn needs_attention(&self, cx: &App) -> bool {
+        self.popouts.needs_attention(cx)
+            || !self.drafts.is_empty()
             || self.after_new.is_some()
             || !self.submissions.is_empty()
             || !self.uncertain.is_empty()
@@ -879,10 +1237,13 @@ impl Workspace {
             || self.docs.values().any(|d| d.dirty(cx) || d.reviewing(cx))
             || self.unfinished_diff(cx)
             || self.workflows.as_ref().is_some_and(|p| p.dirty(cx))
-            || self.disconnected && self.attachments.values().any(|a| !a.is_empty())
+            || self.disconnected && self.has_unconfirmed_files()
     }
 
     pub(in crate::ui) fn desktop_running_agents(&self, cx: &App) -> bool {
+        if self.popout.is_some() {
+            return false;
+        }
         cx.global::<Routes>().open.iter().any(|route| {
             if matches!(route.endpoint, Some(Endpoint::Direct(_))) {
                 return false;
@@ -901,12 +1262,25 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.popout.is_some() {
+            return true;
+        }
+        if self.popouts.show_pending(cx) {
+            self.toast =
+                Some("Finish saving your work in the thread window before quitting.".into());
+            cx.notify();
+            return false;
+        }
+        let review_other_answers = !self.has_edited_answers(cx);
         let routes = cx.global::<Routes>();
         let other = routes
             .open
             .iter()
             .filter(|r| r.workspace.entity_id() != self.host_id)
-            .find(|r| r.workspace.read(cx).needs_attention(cx))
+            .find(|r| {
+                let view = r.workspace.read(cx);
+                view.needs_attention(cx) || review_other_answers && view.has_edited_answers(cx)
+            })
             .map(|r| r.workspace.clone());
         if let Some(view) = other {
             self.save_draft();

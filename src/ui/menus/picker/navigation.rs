@@ -22,6 +22,7 @@ impl Workspace {
         }
         self.current().is_some_and(|t| {
             self.queue.editing(t.id).is_some()
+                || self.has_multiple_models()
                 || self.has_composer_model(t, self.composer_selection())
                 || self.retained_unavailable_model(t)
         })
@@ -493,6 +494,12 @@ impl Workspace {
             return;
         }
         // The docked picker stays open so one visit can set model, effort and speed.
+        if focus.is_none()
+            && self.model_picker.side.is_none()
+            && let Some(id) = self.selected
+        {
+            self.multiple_models.remove(&id);
+        }
         if self.picker_selection() != &selection {
             self.apply_selection(self.model_picker.side, selection);
         }
@@ -533,6 +540,22 @@ impl Workspace {
                 action if !model_only => self.activate(action, window, cx),
                 _ => {}
             }
+        }
+    }
+
+    pub(super) fn toggle_picker_model(
+        &mut self,
+        choice: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft_model_picker() {
+            self.toggle_draft_model(choice);
+            self.model_picker.pointer_left_row = false;
+            self.focus_picker(Models, window, cx);
+            cx.notify();
+        } else {
+            self.apply_picker_choice(choice, None, window, cx);
         }
     }
 
@@ -1012,6 +1035,15 @@ impl Workspace {
                             return true;
                         }
                         "enter" => {
+                            if mods.shift
+                                && let Some(Item {
+                                    action: Act::Choose(sel),
+                                    ..
+                                }) = self.items(cx).into_iter().nth(self.cursor)
+                            {
+                                self.toggle_picker_model(sel, window, cx);
+                                return true;
+                            }
                             self.choose_row(self.cursor, false, window, cx);
                             return true;
                         }

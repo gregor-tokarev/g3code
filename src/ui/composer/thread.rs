@@ -14,7 +14,7 @@ pub(in crate::ui) fn link_id(url: &str) -> Option<Id> {
     (raw.len() == 36).then_some(id)
 }
 
-pub(super) fn title(label: &str) -> String {
+pub(in crate::ui) fn title(label: &str) -> String {
     let clean = label.replace(
         |c: char| c.is_control() || matches!(c, '[' | ']' | '\\'),
         " ",
@@ -37,71 +37,134 @@ pub(super) fn title(label: &str) -> String {
     }
 }
 
-// Carry the local binding separately from the interoperable clipboard URL.
-// Only offsets in text copied by this process can restore a binding.
-static CLIPBOARD_OWNER: std::sync::LazyLock<Id> = std::sync::LazyLock::new(Id::new_v4);
+pub(super) fn marker(reference: ThreadReference, label: &str, in_code: bool) -> String {
+    let binding = if in_code {
+        String::new()
+    } else {
+        reference.binding()
+    };
+    format!(
+        "[{}](g3-context://v1/thread/thread_{}{binding})",
+        title(label),
+        reference.thread
+    )
+}
 
-pub(super) fn clipboard(text: &str) -> Option<ClipboardItem> {
-    if !text.contains("#local)") {
+pub(super) fn token_id(reference: ThreadReference) -> String {
+    match reference.environment {
+        None => format!("thread:{}", reference.thread),
+        Some(host) => format!("thread:{host}/{}", reference.thread),
+    }
+}
+
+pub(super) fn token_reference(token: &str) -> Option<ThreadReference> {
+    let raw = token.strip_prefix("thread:")?;
+    let (environment, thread) = match raw.split_once('/') {
+        Some((host, id)) => (Some(host.parse().ok()?), id),
+        None => (None, raw),
+    };
+    Some(ThreadReference {
+        environment,
+        thread: thread.parse().ok()?,
+    })
+}
+
+// The pasteboard only gets an opaque ticket and interoperable text. Keep
+// the actual machine bindings in the app and tie them to the exact copy.
+struct ClipboardBindings {
+    ticket: String,
+    digest: [u8; 32],
+    links: Vec<(usize, ThreadReference)>,
+}
+impl Global for ClipboardBindings {}
+
+fn digest(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+// Process raw markers even when fenced, escaped, or missing their closing
+// delimiter. A later edit can expose text that wasn't a Markdown link yet.
+pub(in crate::ui) fn unbound(text: &str) -> std::borrow::Cow<'_, str> {
+    static BINDING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([gt]3-context://v1/thread/thread_[a-zA-Z0-9_.-]{1,192})(?:#local|#linked-[a-fA-F0-9-]{36})").unwrap()
+    });
+    if !text.contains("#local") && !text.contains("#linked-") {
+        return text.into();
+    }
+    BINDING.replace_all(text, "$1")
+}
+
+pub(super) fn clipboard(
+    text: &str,
+    environment: Id,
+    selected: &HashSet<ThreadReference>,
+    cx: &mut App,
+) -> Option<ClipboardItem> {
+    if !text.contains("#local") && !text.contains("#linked-") {
         return None;
     }
     let mut plain = String::new();
     let mut links = Vec::new();
     let mut last = 0;
     for (range, link) in api::message_links(text) {
-        let MessageLink::Thread(id, label) = link else {
+        let MessageLink::Thread(mut reference, label) = link else {
             continue;
         };
-        plain.push_str(&text[last..range.start]);
-        links.push((plain.len(), id));
-        plain.push_str(&format!("[{label}](g3-context://v1/thread/thread_{id})"));
+        plain.push_str(&unbound(&text[last..range.start]));
+        if selected.contains(&reference) && links.len() < 100 {
+            reference.environment.get_or_insert(environment);
+            links.push((plain.len(), reference));
+        }
+        plain.push_str(&marker(reference, &label, true));
         last = range.end;
     }
+    plain.push_str(&unbound(&text[last..]));
     if links.is_empty() {
-        return None;
+        return (plain != text).then(|| ClipboardItem::new_string(plain));
     }
-    plain.push_str(&text[last..]);
-    let metadata = serde_json::to_string(&(*CLIPBOARD_OWNER, links)).ok()?;
-    Some(ClipboardItem::new_string_with_metadata(plain, metadata))
+    let ticket = Id::new_v4().to_string();
+    cx.set_global(ClipboardBindings {
+        ticket: ticket.clone(),
+        digest: digest(&plain),
+        links,
+    });
+    Some(ClipboardItem::new_string_with_metadata(plain, ticket))
 }
 
-pub(super) fn pasted(item: &ClipboardItem, threads: &[Thread]) -> Option<String> {
-    // Resolve an explicit desktop URL against the connected workspace only.
-    // Use the local title, never a label supplied by the clipboard.
-    if let Some(id) = item.text().as_deref().and_then(link_id) {
-        let thread = threads.iter().find(|t| t.id == id && !t.unsent)?;
-        return Some(format!(
-            "[{}](g3-context://v1/thread/thread_{id}#local)",
-            title(&thread.title)
-        ));
+pub(super) fn pasted(item: &ClipboardItem, view: &Workspace, cx: &App) -> Option<String> {
+    let mut text = item.text()?;
+    if let Some(address) = prompt_links::thread_address(&text) {
+        let (reference, thread) = view.resolve_reference(address, cx)?;
+        return Some(marker(reference, &thread.title, false));
     }
-    let (owner, links): (Id, Vec<(usize, Id)>) = serde_json::from_str(item.metadata()?).ok()?;
-    if owner != *CLIPBOARD_OWNER || links.is_empty() {
+    let bindings = cx.try_global::<ClipboardBindings>()?;
+    if item.metadata() != Some(&bindings.ticket) || digest(&text) != bindings.digest {
         return None;
     }
-    let mut text = item.text()?;
-    let offsets = api::message_links(&text)
-        .into_iter()
-        .filter_map(|(range, link)| {
-            let MessageLink::UnboundThread(raw, _) = link else {
-                return None;
-            };
-            let id = Id::parse_str(&raw).ok()?;
-            links
-                .binary_search(&(range.start, id))
-                .is_ok()
-                .then_some(range.end - 1)
-        })
-        .collect::<Vec<_>>();
-    for at in offsets.into_iter().rev() {
-        text.insert_str(at, "#local");
+    for (range, link) in api::message_links(&text).into_iter().rev() {
+        let MessageLink::UnboundThread(raw, _) = link else {
+            continue;
+        };
+        let Ok(index) = bindings
+            .links
+            .binary_search_by_key(&range.start, |(start, _)| *start)
+        else {
+            continue;
+        };
+        let address = bindings.links[index].1;
+        if Id::parse_str(&raw).ok() == Some(address.thread)
+            && let Some((reference, thread)) = view.resolve_reference(address, cx)
+        {
+            text.replace_range(range, &marker(reference, &thread.title, false));
+        }
     }
     Some(text)
 }
 
 struct ThreadPreview {
     workspace: WeakEntity<Workspace>,
-    id: Id,
+    reference: ThreadReference,
     bounds: Bounds<Pixels>,
 }
 
@@ -111,8 +174,19 @@ impl Render for ThreadPreview {
             .workspace
             .upgrade()
             .and_then(|view| {
-                let view = view.read(cx);
-                let thread = view.state.threads.iter().find(|t| t.id == self.id)?;
+                let parent = view.read(cx);
+                let Some(view) = parent.reference_host(self.reference, cx) else {
+                    let link = parent.reference_machine(self.reference.environment?)?;
+                    return Some(chat::hint_card(
+                        broadcast::label(format!("Read the thread on {}", link.name), cx).into(),
+                        cx,
+                    ));
+                };
+                let thread = view
+                    .state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == self.reference.thread)?;
                 let font = view.preference(
                     "interface-font",
                     if cfg!(target_os = "macos") {
@@ -137,6 +211,91 @@ impl Render for ThreadPreview {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn readable_threads(&self, owner: Id, cx: &App) -> Vec<ThreadReference> {
+        let Some((_, _, input)) = self.reply_context(owner) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        input
+            .read(cx)
+            .tokens()
+            .iter()
+            .filter_map(|span| {
+                let reference = token_reference(span.token().id())?;
+                let host = self.reference_host(reference, cx)?;
+                let thread = host.state.threads.iter().find(|t| {
+                    t.id == reference.thread
+                        && !t.unsent
+                        && !t.side_chat
+                        && t.section != Section::Archived
+                })?;
+                (title(&thread.title) == span.token().label().as_ref() && seen.insert(reference))
+                    .then_some(reference)
+            })
+            .take(100)
+            .collect()
+    }
+    pub(in crate::ui) fn reference_machine(&self, id: Id) -> Option<&EnvironmentLink> {
+        self.links_on()
+            .then(|| self.state.links.iter().find(|link| link.id == id))
+            .flatten()
+    }
+
+    pub(super) fn reference_hosts<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Workspace> {
+        std::iter::once(self).chain(
+            self.other_hosts(cx)
+                .into_iter()
+                .map(|(_, owner)| owner)
+                .filter(|other| self.reference_machine(other.state.environment_id).is_some()),
+        )
+    }
+
+    pub(in crate::ui) fn reference_host<'a>(
+        &'a self,
+        reference: ThreadReference,
+        cx: &'a App,
+    ) -> Option<&'a Workspace> {
+        match reference.environment {
+            None => Some(self),
+            Some(id) => self
+                .reference_hosts(cx)
+                .find(|owner| owner.state.environment_id == id),
+        }
+    }
+
+    fn resolve_reference<'a>(
+        &'a self,
+        address: ThreadReference,
+        cx: &'a App,
+    ) -> Option<(ThreadReference, &'a Thread)> {
+        let mut candidates = self.reference_hosts(cx).filter_map(|owner| {
+            let environment = owner.state.environment_id;
+            if address.environment.is_some_and(|e| e != environment) {
+                return None;
+            }
+            let thread = owner.state.threads.iter().find(|thread| {
+                thread.id == address.thread
+                    && !thread.unsent
+                    && !thread.side_chat
+                    && thread.section != Section::Archived
+            })?;
+            Some((
+                ThreadReference {
+                    environment: (owner.host_id != self.host_id).then_some(environment),
+                    thread: thread.id,
+                },
+                thread,
+            ))
+        });
+        let candidate = candidates.next()?;
+        // Old URLs only contain the thread UUID. Never choose between two
+        // copies of the same profile on different machines.
+        candidates.next().is_none().then_some(candidate)
+    }
+
     pub(in crate::ui) fn accepts_thread_context(&self, point: Point<Pixels>) -> bool {
         self.thread_drop_owner(point).is_some()
     }
@@ -166,7 +325,7 @@ impl Workspace {
 
     pub(in crate::ui) fn drop_context_threads(
         &mut self,
-        ids: Vec<Id>,
+        ids: Vec<sidebar::selection::ThreadKey>,
         point: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -182,6 +341,9 @@ impl Workspace {
         if !state.is_editable() || state.is_composing() || state.selections().len() != 1 {
             return;
         }
+        // An outgoing machine link can resolve a reference on demand. Only
+        // unlinked desktop connections need a copy of the saved transcript.
+        let mut remote = Vec::new();
         let text = state.value();
         // Keep the existing selection and insert immediately before it.
         let start = state.selected_range().start;
@@ -201,18 +363,32 @@ impl Workspace {
             })
             .collect::<HashSet<_>>();
         let in_code = super::rich::inside_code(&text, start);
-        let binding = if in_code { "" } else { "#local" };
         let mut markers = String::new();
-        for id in ids {
-            if !in_code && !known.insert(id) {
+        let hosts = self.other_hosts(cx);
+        for (host, id) in ids {
+            let (owner, environment) = if let Some(host) = host {
+                let Some((_, owner)) = hosts.iter().find(|(key, _)| *key == host) else {
+                    continue;
+                };
+                let env = owner.state.environment_id;
+                if self.reference_machine(env).is_none() {
+                    remote.push((host, id));
+                    continue;
+                }
+                (*owner, Some(env))
+            } else {
+                (&*self, None)
+            };
+            let reference = ThreadReference {
+                thread: id,
+                environment,
+            };
+            if !in_code && !known.insert(reference) {
                 continue;
             }
-            let Some(thread) = self
-                .state
-                .threads
-                .iter()
-                .find(|t| t.id == id && !t.unsent && !t.side_chat)
-            else {
+            let Some(thread) = owner.state.threads.iter().find(|t| {
+                t.id == id && !t.unsent && !t.side_chat && t.section != Section::Archived
+            }) else {
                 continue;
             };
             if markers.is_empty() && start > 0 {
@@ -231,10 +407,11 @@ impl Workspace {
                     markers.push(' ');
                 }
             }
-            markers.push_str(&format!(
-                "[{}](g3-context://v1/thread/thread_{id}{binding}) ",
-                title(&thread.title)
-            ));
+            markers.push_str(&marker(reference, &thread.title, in_code));
+            markers.push(' ');
+        }
+        if !remote.is_empty() {
+            self.import_transcripts(owner, input.entity_id(), remote, cx);
         }
         if markers.is_empty() {
             return;
@@ -269,25 +446,56 @@ impl Workspace {
 
     pub(in crate::ui) fn open_thread_reference(
         &mut self,
-        id: Id,
+        reference: ThreadReference,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.threads.iter().any(|t| t.id == id) {
-            self.act(Act::Open(id), window, cx);
-        } else {
+        let id = reference.thread;
+        if let Some(owner) = self.reference_host(reference, cx)
+            && owner
+                .state
+                .threads
+                .iter()
+                .any(|t| t.id == id && !t.unsent && t.section != Section::Archived)
+        {
+            let action = if owner.host_id == self.host_id {
+                Act::Open(id)
+            } else {
+                Act::HostThread(owner.host_id, id)
+            };
+            self.act(action, window, cx);
+        } else if !reference
+            .environment
+            .is_some_and(|env| self.open_reader(env, id, window, cx))
+        {
             self.toast = Some("This thread is no longer available.".into());
             cx.notify();
         }
     }
 
-    pub(in crate::ui) fn thread_badge(&self, id: Id, label: SharedString) -> Div {
-        let project = self
-            .state
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .and_then(|t| t.project);
+    pub(in crate::ui) fn thread_badge(
+        &self,
+        reference: ThreadReference,
+        label: SharedString,
+        cx: &App,
+    ) -> Div {
+        let owner = self.reference_host(reference, cx);
+        if owner.is_none()
+            && reference
+                .environment
+                .and_then(|env| self.reference_machine(env))
+                .is_none()
+        {
+            return Self::unbound_thread(label, cx);
+        }
+        let project = owner.and_then(|owner| {
+            owner
+                .state
+                .threads
+                .iter()
+                .find(|t| t.id == reference.thread)
+                .and_then(|t| t.project)
+        });
         row()
             .min_w_0()
             .gap(px(3.))
@@ -296,19 +504,23 @@ impl Workspace {
             } else {
                 0x009e97
             }))
-            .child(self.project_badge_at(project, 14.))
+            .when_some(owner, |r, o| r.child(o.project_badge_at(project, 14.)))
+            .when(owner.is_none(), |r| {
+                r.child(icon("messages-square").size(px(14.)))
+            })
             .child(div().min_w_0().truncate().child(label))
     }
 
     pub(in crate::ui) fn thread_chip(
         &self,
-        id: Id,
+        reference: ThreadReference,
         label: SharedString,
         element: impl Into<ElementId>,
         workspace: WeakEntity<Self>,
+        cx: &App,
     ) -> Stateful<Div> {
         let bounds = Default::default();
-        self.thread_badge(id, label)
+        self.thread_badge(reference, label, cx)
             .id(element)
             .relative()
             .child(chat::capture_bounds(&bounds))
@@ -317,11 +529,27 @@ impl Workspace {
             .tooltip(move |_, cx| {
                 cx.new(|_| ThreadPreview {
                     workspace: workspace.clone(),
-                    id,
+                    reference,
                     bounds: bounds.get(),
                 })
                 .into()
             })
+    }
+
+    pub(in crate::ui) fn machine_badge(&self, id: Id, label: SharedString, cx: &App) -> Div {
+        let Some(machine) = self.reference_machine(id) else {
+            return Self::unbound_thread(label, cx);
+        };
+        row()
+            .min_w_0()
+            .gap(px(3.))
+            .text_color(rgb(if self.state.options.light {
+                0x217442
+            } else {
+                0x58bd72
+            }))
+            .child(icon("monitor").size(px(14.)))
+            .child(div().min_w_0().truncate().child(machine.name.clone()))
     }
 
     pub(in crate::ui) fn unbound_thread(label: SharedString, cx: &App) -> Div {
@@ -355,7 +583,20 @@ impl Workspace {
                     )),
             );
         }
-        let id = token.token().id().strip_prefix("thread:")?.parse().ok()?;
+        if let Some(machine) = token.token().id().strip_prefix("machine:") {
+            let badge = workspace.upgrade()?.read(cx).machine_badge(
+                machine.parse().ok()?,
+                token.token().label().clone(),
+                cx,
+            );
+            return Some(
+                badge
+                    .h(token.line_height())
+                    .max_w(token.available_width())
+                    .when(token.is_selected(), |s| s.underline().bg(rgba(0x003cce38))),
+            );
+        }
+        let id = token_reference(token.token().id())?;
         let label = token.token().label().clone();
         let chip = workspace
             .upgrade()?
@@ -365,6 +606,7 @@ impl Workspace {
                 label,
                 ("thread-ref", token.range().start),
                 workspace.clone(),
+                cx,
             )
             .h(px(17.))
             .max_w(token.available_width())

@@ -115,6 +115,9 @@ impl Workspace {
             },
             Panel::Device => ClosedTab::Tab(Tab::Device),
             Panel::Side(id) => ClosedTab::Tab(Tab::Side(id)),
+            Panel::LinkedThread(machine, thread) => {
+                ClosedTab::Tab(Tab::LinkedThread(machine, thread))
+            }
             Panel::Linked | Panel::Agents | Panel::Files | Panel::Changes => {
                 ClosedTab::Tab(Tab::saved(panel).unwrap())
             }

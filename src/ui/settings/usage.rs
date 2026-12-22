@@ -1,4 +1,6 @@
 use super::*;
+use g3_server::transport::pairing::Scope;
+mod history;
 mod limits;
 
 pub(super) const PERIODS: [(&str, usize); 4] = [
@@ -19,6 +21,13 @@ const USAGE_PROVIDERS: [&str; 8] = [
     "Pi",
     "Muse Code",
 ];
+
+pub(super) fn provider_order(name: &str) -> usize {
+    USAGE_PROVIDERS
+        .iter()
+        .position(|label| *label == name)
+        .unwrap_or(USAGE_PROVIDERS.len())
+}
 
 pub(super) fn provider_label(name: &str) -> &str {
     if name == "Claude" {
@@ -62,7 +71,8 @@ pub(super) struct UsageView {
     pub hidden: HashSet<String>,
     pub prices: Option<usage_prices::Editor>,
     pub scroll: ScrollHandle,
-    pub model: Option<String>,
+    pub model: Option<usage_report::ModelDialog>,
+    pub reference_time: i64,
     menu: Option<Filter>,
     limit_detail: Option<limits::Detail>,
     limits_now: i64,
@@ -71,12 +81,13 @@ pub(super) struct UsageView {
     close: Option<FocusHandle>,
     segments: HashMap<&'static str, FocusHandle>,
     segment_cursor: HashMap<&'static str, usize>,
-    phone: bool,
+    pub phone: bool,
     cursor: Option<usize>,
     nav: menus::MenuNavigation,
     menu_scroll: ScrollHandle,
-    pub hide_environment: bool,
-    access: Option<HashSet<String>>,
+    pub hidden_environments: HashSet<Id>,
+    access: HashMap<Id, HashSet<String>>,
+    history: HashMap<Id, history::Reading>,
 }
 
 impl UsageView {
@@ -84,6 +95,7 @@ impl UsageView {
         self.period.unwrap_or(30)
     }
     fn choose(&mut self, label: &str) {
+        let previous = self.metric;
         match label {
             "Cost" => self.metric = Metric::Cost,
             "Tokens" => self.metric = Metric::Tokens,
@@ -93,17 +105,85 @@ impl UsageView {
             _ => {
                 if let Some((_, d)) = PERIODS.iter().find(|(k, _)| *k == label) {
                     self.period = Some(*d);
+                    self.reference_time = now();
                 }
             }
         }
         self.menu = None;
         self.limit_detail = None;
         self.model = None;
-        self.scroll.set_offset(Point::default());
+        // Cost and Tokens share one table. Only Limits changes the page.
+        if (previous == Metric::Limits) != (self.metric == Metric::Limits) {
+            self.scroll.set_offset(Point::default());
+        }
+    }
+}
+
+pub(super) struct UsageHost<'a> {
+    pub id: Id,
+    pub name: String,
+    pub view: Option<&'a Workspace>,
+}
+
+impl UsageHost<'_> {
+    fn status(&self, metric: Metric) -> &'static str {
+        let Some(host) = self.view else {
+            return "Unavailable";
+        };
+        if !host.has_scope(Scope::Diagnostics)
+            || (metric == Metric::Limits && host.state.client_scopes.is_some())
+        {
+            return "Restricted";
+        }
+        if metric != Metric::Limits && !host.pref_on("usage.reviewed", false) {
+            return "Needs access";
+        }
+        "Ready"
     }
 }
 
 impl Workspace {
+    // Different routes to a single host share one report. Never merge a
+    // disconnected snapshot or reuse one host's prices/access on another.
+    pub(super) fn usage_hosts<'a>(&'a self, cx: &'a App) -> Vec<UsageHost<'a>> {
+        let mut seen = HashSet::new();
+        let mut hosts = Vec::new();
+        for host in self
+            .search_hosts(cx)
+            .into_iter()
+            .filter(|h| h.connected_host())
+        {
+            let id = host.state.environment_id;
+            if seen.insert(id) {
+                hosts.push(UsageHost {
+                    id,
+                    name: host.desktop_host_name(cx),
+                    view: Some(host),
+                });
+            }
+        }
+        for (id, name) in self.saved_usage_environments(cx) {
+            if seen.insert(id) {
+                hosts.push(UsageHost {
+                    id,
+                    name,
+                    view: None,
+                });
+            }
+        }
+        hosts
+    }
+
+    pub(super) fn report_hosts<'a>(&'a self, cx: &'a App) -> Vec<&'a Workspace> {
+        let u = &self.preferences.usage;
+        self.usage_hosts(cx)
+            .into_iter()
+            .filter(|host| {
+                !u.hidden_environments.contains(&host.id) && host.status(u.metric) == "Ready"
+            })
+            .filter_map(|host| host.view)
+            .collect()
+    }
     pub(super) fn usage_hint(
         &self,
         button: Stateful<Div>,
@@ -159,8 +239,11 @@ impl Workspace {
             .join("usage-page-preferences.json")
     }
 
-    pub(in crate::ui) fn open_usage(&mut self) {
-        let mut view = UsageView::default();
+    pub(in crate::ui) fn open_usage(&mut self, cx: &mut Context<Self>) {
+        let mut view = UsageView {
+            reference_time: now(),
+            ..Default::default()
+        };
         if let Ok(bytes) = std::fs::read(self.usage_path())
             && let Ok(saved) = serde_json::from_slice::<UsagePreferences>(&bytes)
             && PERIODS.iter().any(|(_, days)| *days == saved.window_days)
@@ -170,7 +253,7 @@ impl Workspace {
             view.hidden = saved.hidden_providers;
         }
         self.preferences.usage = view;
-        self.keep_usage_prompt();
+        self.refresh_usage(true, cx);
     }
 
     fn save_usage_preferences(&self) {
@@ -213,16 +296,11 @@ impl Workspace {
                 };
                 self.preferences.usage.choose(label);
                 self.save_usage_preferences();
-                self.keep_usage_prompt();
+                self.refresh_usage(true, cx);
                 self.return_usage_focus(filter, window, cx);
             }
-            Filter::Prices => {
-                if let Some(edit) = &mut self.preferences.usage.prices {
-                    edit.hide_environment = !edit.hide_environment;
-                    edit.status = None;
-                }
-            }
-            Filter::Environment if index == 2 => {
+            Filter::Prices => self.choose_price_target(index, window, cx),
+            Filter::Environment if index == self.usage_hosts(cx).len() + 1 => {
                 self.preferences.usage.menu = None;
                 // Let the dismissed menu disappear from the presented frame
                 // before the nested dialog samples the window for its blur.
@@ -237,11 +315,29 @@ impl Workspace {
                 });
             }
             Filter::Environment => {
+                let ids = self
+                    .usage_hosts(cx)
+                    .into_iter()
+                    .map(|h| h.id)
+                    .collect::<Vec<_>>();
                 let view = &mut self.preferences.usage;
-                view.hide_environment = !view.hide_environment;
+                view.model = None;
+                view.limit_detail = None;
+                let hidden = &mut view.hidden_environments;
+                if index == 0 {
+                    if ids.iter().any(|id| hidden.contains(id)) {
+                        hidden.clear();
+                    } else {
+                        hidden.extend(ids);
+                    }
+                } else if let Some(id) = ids.get(index - 1)
+                    && !hidden.remove(id)
+                {
+                    hidden.insert(*id);
+                }
             }
             Filter::Provider => {
-                let providers = self.usage_providers();
+                let providers = self.usage_providers(cx);
                 let hidden = &mut self.preferences.usage.hidden;
                 if index == 0 {
                     if providers.iter().any(|p| hidden.contains(p)) {
@@ -266,13 +362,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let providers = self.usage_providers();
-        let machine = self.machine().to_owned();
+        let providers = self.usage_providers(cx);
+        let hosts = self
+            .usage_hosts(cx)
+            .into_iter()
+            .map(|h| h.name)
+            .collect::<Vec<_>>();
+        let destinations = self
+            .preferences
+            .usage
+            .prices
+            .iter()
+            .flat_map(|e| e.targets.iter().map(|t| t.label.clone()))
+            .collect::<Vec<_>>();
         let labels = match filter {
             Filter::Metric => vec!["Cost", "Tokens", "Limits"],
             Filter::Period => PERIODS.iter().map(|p| p.0).collect(),
-            Filter::Environment => vec!["All environments", machine.as_str(), "Model prices"],
-            Filter::Prices => vec!["All environments", machine.as_str()],
+            Filter::Environment => std::iter::once("All environments")
+                .chain(hosts.iter().map(String::as_str))
+                .chain(["Model prices"])
+                .collect(),
+            Filter::Prices => std::iter::once("All environments")
+                .chain(destinations.iter().map(String::as_str))
+                .collect(),
             Filter::Provider => std::iter::once("All providers")
                 .chain(providers.iter().map(|p| provider_label(p)))
                 .collect(),
@@ -300,26 +412,44 @@ impl Workspace {
         true
     }
 
-    fn keep_usage_prompt(&mut self) {
-        if self.preferences.usage.metric == Metric::Limits {
-            let time = now();
-            let view = &mut self.preferences.usage;
-            if time - view.limits_now > 60
-                && self
-                    .state
-                    .quota_sources
-                    .iter()
-                    .any(|s| s.enabled && s.checked_at > 0 && time - s.checked_at > 60)
-            {
-                self.request(Request::RefreshQuotas);
-            }
-            self.preferences.usage.limits_now = time;
-        }
-        if self.preferences.usage.metric != Metric::Limits
-            && self.preferences.usage.access.is_none()
-            && !self.pref_on("usage.reviewed", false)
+    // Only a selected, connected host can refresh its own report. Direct
+    // pairings never expose quota accounts or support RefreshQuotas.
+    fn refresh_usage(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        let metric = self.preferences.usage.metric;
+        let now = now();
+        if automatic && (metric != Metric::Limits || now - self.preferences.usage.limits_now <= 60)
         {
-            self.choose_usage_access();
+            return;
+        }
+        self.preferences.usage.limits_now = now;
+        if !automatic {
+            self.preferences.usage.reference_time = now;
+            self.preferences.usage.history.retain(|_, r| r.pending());
+        }
+        let selected = self
+            .report_hosts(cx)
+            .into_iter()
+            .map(|h| h.host_id)
+            .collect::<Vec<_>>();
+        let refresh = |host: &mut Workspace| {
+            if metric == Metric::Limits
+                && host.state.client_scopes.is_none()
+                && host.state.quota_sources.iter().any(|s| {
+                    s.enabled && s.checked_at > 0 && (!automatic || now - s.checked_at > 60)
+                })
+            {
+                host.request(Request::RefreshQuotas);
+            }
+            if !automatic {
+                host.request(Request::Snapshot);
+            }
+        };
+        for id in selected {
+            if id == self.host_id {
+                refresh(self);
+            } else if let Some(host) = self.other_host(id, cx) {
+                host.update(cx, |host, _| refresh(host));
+            }
         }
     }
 
@@ -336,6 +466,9 @@ impl Workspace {
         }
         if self.preferences.usage.prices.is_some() {
             return self.price_key(key, window, cx);
+        }
+        if self.preferences.usage.model.is_some() {
+            return self.model_dialog_key(key, window, cx);
         }
         if key == "tab"
             && !mods.platform
@@ -393,7 +526,7 @@ impl Workspace {
                 .iter()
                 .find(|(_, f)| f.is_focused(window))
         {
-            self.open_usage_filter(filter, Some(key == "up"));
+            self.open_usage_filter(filter, Some(key == "up"), cx);
             cx.notify();
             return true;
         }
@@ -412,9 +545,7 @@ impl Workspace {
                 cx.notify();
                 return true;
             }
-            if view.model.take().is_none() {
-                self.dismiss_settings(window, cx);
-            }
+            self.dismiss_settings(window, cx);
         } else {
             let value = match command {
                 Some("usage.cost") => "Cost",
@@ -422,8 +553,16 @@ impl Workspace {
                 Some("usage.limits") => "Limits",
                 Some("usage.period.day") if view.metric != Metric::Limits => PERIODS[0].0,
                 Some("usage.period.week") if view.metric != Metric::Limits => PERIODS[1].0,
-                Some("usage.period.month") if view.metric != Metric::Limits => PERIODS[2].0,
-                Some("usage.period.quarter") if view.metric != Metric::Limits => PERIODS[3].0,
+                Some("usage.period.month" | "usage.period.monthMac")
+                    if view.metric != Metric::Limits =>
+                {
+                    PERIODS[2].0
+                }
+                Some("usage.period.quarter" | "usage.period.quarterMac")
+                    if view.metric != Metric::Limits =>
+                {
+                    PERIODS[3].0
+                }
                 Some("usage.open") => {
                     self.dismiss_settings(window, cx);
                     cx.notify();
@@ -433,7 +572,7 @@ impl Workspace {
             };
             view.choose(value);
             self.save_usage_preferences();
-            self.keep_usage_prompt();
+            self.refresh_usage(true, cx);
         }
         cx.notify();
         true
@@ -467,7 +606,7 @@ impl Workspace {
                     view.segments[label].focus(w, cx);
                     this.preferences.usage.choose(label);
                     this.save_usage_preferences();
-                    this.keep_usage_prompt();
+                    this.refresh_usage(true, cx);
                 })
                 .track_focus(&usage.segments[label].clone().tab_stop(focused == index))
                 .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
@@ -508,9 +647,12 @@ impl Workspace {
             .filter(|name| !name.is_empty())
     }
 
-    fn usage_providers(&self) -> Vec<String> {
+    fn usage_providers(&self, cx: &App) -> Vec<String> {
         let mut extra = self
-            .usage_history_providers()
+            .search_hosts(cx)
+            .into_iter()
+            .filter(|h| h.has_scope(Scope::Diagnostics))
+            .flat_map(Self::usage_history_providers)
             .filter(|name| !USAGE_PROVIDERS.contains(name))
             .collect::<Vec<_>>();
         extra.sort_unstable();
@@ -526,8 +668,8 @@ impl Workspace {
         self.usage_filter(Filter::Prices, cx)
     }
 
-    pub(super) fn open_price_filter(&mut self, last: bool) {
-        self.open_usage_filter(Filter::Prices, Some(last));
+    pub(super) fn open_price_filter(&mut self, last: bool, cx: &App) {
+        self.open_usage_filter(Filter::Prices, Some(last), cx);
     }
 
     pub(super) fn return_from_prices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,12 +689,20 @@ impl Workspace {
         }
     }
 
-    fn open_usage_filter(&mut self, filter: Filter, last: Option<bool>) {
+    fn open_usage_filter(&mut self, filter: Filter, last: Option<bool>, cx: &App) {
         let count = match filter {
-            Filter::Environment | Filter::Metric => 3,
+            Filter::Environment => self.usage_hosts(cx).len() + 2,
+            Filter::Metric => 3,
             Filter::Period => 4,
-            Filter::Prices => 2,
-            Filter::Provider => 1 + self.usage_providers().len(),
+            Filter::Prices => {
+                1 + self
+                    .preferences
+                    .usage
+                    .prices
+                    .as_ref()
+                    .map_or(0, |e| e.targets.len())
+            }
+            Filter::Provider => 1 + self.usage_providers(cx).len(),
         };
         let view = &mut self.preferences.usage;
         view.limit_detail = None;
@@ -577,15 +727,34 @@ impl Workspace {
         let u = &self.preferences.usage;
         let price = filter == Filter::Prices;
         let env = filter != Filter::Provider;
-        let hidden = if price {
-            u.prices.as_ref().is_some_and(|edit| edit.hide_environment)
+        let hosts = if filter == Filter::Environment {
+            self.usage_hosts(cx)
         } else {
-            u.hide_environment
+            Vec::new()
+        };
+        let shown = hosts
+            .iter()
+            .filter(|host| !u.hidden_environments.contains(&host.id))
+            .collect::<Vec<_>>();
+        let warning = shown.iter().any(|h| h.status(u.metric) != "Ready");
+        let destinations = u
+            .prices
+            .as_ref()
+            .map(|e| e.targets.as_slice())
+            .unwrap_or(&[]);
+        let targets = destinations
+            .iter()
+            .filter(|h| h.selected)
+            .collect::<Vec<_>>();
+        let hidden = if price {
+            targets.len() != destinations.len()
+        } else {
+            shown.len() != hosts.len()
         };
         let providers = if env {
             Vec::new()
         } else {
-            self.usage_providers()
+            self.usage_providers(cx)
         };
         let selected = providers
             .iter()
@@ -598,8 +767,18 @@ impl Workspace {
             "All providers"
         };
         let text = if env {
-            if hidden {
-                "0 environments".to_owned()
+            if price {
+                if !hidden {
+                    all.to_owned()
+                } else if targets.len() == 1 {
+                    targets[0].label.clone()
+                } else {
+                    format!("{} environments", targets.len())
+                }
+            } else if shown.len() == 1 && hidden {
+                shown[0].name.clone()
+            } else if hidden {
+                format!("{} environments", shown.len())
             } else {
                 all.to_owned()
             }
@@ -641,6 +820,7 @@ impl Workspace {
                             this.open_usage_filter(
                                 filter,
                                 w.last_input_was_keyboard().then_some(false),
+                                cx,
                             );
                         }
                     },
@@ -673,7 +853,16 @@ impl Workspace {
                         })
                 })
                 .gap(px(4.))
-                .child(div().min_w_0().max_w(px(168.)).truncate().child(text))
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(168.))
+                        .truncate()
+                        .child(broadcast::label(text, cx)),
+                )
+                .when(warning, |s| {
+                    s.child(icon("circle-alert").size(px(14.)).text_color(rgb(0xeab308)))
+                })
                 .child(icon("chevron-down").size(px(12.)).text_color(self.dim())),
             );
         if !opened {
@@ -721,10 +910,8 @@ impl Workspace {
             .border_1()
             .border_color(self.edge())
             .text_size(px(if phone { 16. } else { 14. }))
-            .w(px(if env && !price && u.metric != Metric::Limits {
-                if phone { 196. } else { 185. }
-            } else if env {
-                if phone { 184. } else { 168. }
+            .w(px(if env {
+                if phone { 260. } else { 326. }
             } else if phone {
                 261.
             } else {
@@ -752,47 +939,72 @@ impl Workspace {
                 .child(all),
             )
             .child(rule());
-        if env {
-            pop = pop
-                .child(
-                    item("this-host".into(), !hidden, 1)
-                        .h(px(if price && !phone {
-                            28.
-                        } else if phone && !price {
-                            36.
-                        } else {
-                            32.
-                        }))
-                        .child(div().min_w_0().truncate().child(self.machine().to_owned()))
-                        .when(!price && u.metric != Metric::Limits, |s| {
-                            s.child(small().text_color(self.dim()).child(if self.disconnected {
-                                "Disconnected"
-                            } else {
-                                "Ready"
-                            }))
+        if price {
+            for (i, host) in destinations.iter().enumerate() {
+                pop = pop.child(
+                    item(format!("price-target-{}", host.id), host.selected, i + 1)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(broadcast::label(host.label.clone(), cx)),
+                        )
+                        .when_some(host.disabled, |s, status| {
+                            s.cursor_default()
+                                .text_color(self.dim())
+                                .child(small().child(status))
                         }),
-                )
-                .when(!price, |s| {
-                    s.child(rule()).child(
-                        self.settings_control("usage-model-prices", cx, |this, win, cx| {
-                            this.pick_usage_filter(Filter::Environment, 2, win, cx);
-                        })
-                        .when(u.cursor == Some(2), |s| s.bg(self.over()))
-                        .on_mouse_move(cx.listener(|this, _, _, cx| {
-                            if this.preferences.usage.cursor != Some(2) {
-                                this.preferences.usage.cursor = Some(2);
-                                cx.notify();
-                            }
-                        }))
-                        .font_weight(FontWeight::NORMAL)
-                        .h(px(if phone { 32. } else { 28. }))
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .justify_start()
-                        .child(icon("sliders-horizontal").size(px(14.)))
-                        .child("Model prices"),
+                );
+            }
+        } else if env {
+            for (idx, host) in hosts.iter().enumerate() {
+                let status = host.status(u.metric);
+                pop = pop.child(
+                    item(
+                        format!("usage-host-{}", host.id),
+                        !u.hidden_environments.contains(&host.id),
+                        idx + 1,
                     )
-                });
+                    .h(px(if phone { 36. } else { 32. }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(broadcast::label(host.name.clone(), cx)),
+                    )
+                    .child(
+                        small()
+                            .text_color(if status == "Ready" {
+                                self.dim()
+                            } else {
+                                rgb(0xe68a31)
+                            })
+                            .child(status),
+                    ),
+                );
+            }
+            let edit = hosts.len() + 1;
+            pop = pop.child(rule()).child(
+                self.settings_control("usage-model-prices", cx, move |this, win, cx| {
+                    this.pick_usage_filter(Filter::Environment, edit, win, cx);
+                })
+                .when(u.cursor == Some(edit), |s| s.bg(self.over()))
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if this.preferences.usage.cursor != Some(edit) {
+                        this.preferences.usage.cursor = Some(edit);
+                        cx.notify();
+                    }
+                }))
+                .font_weight(FontWeight::NORMAL)
+                .h(px(if phone { 32. } else { 28. }))
+                .gap(px(8.))
+                .px(px(8.))
+                .justify_start()
+                .child(icon("sliders-horizontal").size(px(14.)))
+                .child("Model prices"),
+            );
         } else {
             for (idx, p) in providers.iter().enumerate() {
                 pop = pop.child(
@@ -865,7 +1077,11 @@ impl Workspace {
                 if open {
                     this.preferences.usage.menu = None;
                 } else {
-                    this.open_usage_filter(filter, w.last_input_was_keyboard().then_some(false));
+                    this.open_usage_filter(
+                        filter,
+                        w.last_input_was_keyboard().then_some(false),
+                        cx,
+                    );
                 }
             })
             .track_focus(target)
@@ -984,22 +1200,17 @@ impl Workspace {
             .flex_none()
             .gap(px(if phone { 4. } else { 8. }))
             .child(
-                self.settings_click("usage-refresh", cx, |this, _, _| {
-                    let view = &mut this.preferences.usage;
-                    view.limit_detail = None;
-                    view.limits_now = now();
-                    if view.metric == Metric::Limits
-                        && this
-                            .state
-                            .quota_sources
-                            .iter()
-                            .any(|s| s.enabled && s.checked_at > 0)
-                    {
-                        this.request(Request::RefreshQuotas);
-                    } else {
-                        this.request(Request::RefreshProviders);
-                        this.request(Request::Snapshot);
-                    }
+                self.settings_click("usage-refresh", cx, |this, _, cx| {
+                    this.preferences.usage.limit_detail = None;
+                    this.refresh_usage(false, cx);
+                })
+                .aria_label(if metric == Metric::Limits {
+                    "Refresh limits"
+                } else {
+                    "Refresh usage"
+                })
+                .when(self.report_hosts(cx).is_empty(), |s| {
+                    s.opacity(0.5).cursor_default()
                 })
                 .tab_index(0)
                 .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
@@ -1008,7 +1219,7 @@ impl Workspace {
             )
             .child(
                 self.settings_click("close-usage", cx, |this, w, cx| {
-                    this.dismiss_settings(w, cx)
+                    this.close_scoped_settings(w, cx)
                 })
                 .track_focus(close)
                 .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
@@ -1076,6 +1287,13 @@ impl Workspace {
     pub(super) fn usage_access_names(&self) -> Vec<String> {
         let mut names = ["Claude", "Codex"]
             .into_iter()
+            .chain(
+                self.state
+                    .providers
+                    .iter()
+                    .filter(|p| p.name == "Pi" && p.installed)
+                    .map(|p| p.name.as_str()),
+            )
             .chain(self.usage_history_providers())
             .collect::<Vec<_>>();
         names.sort_unstable();
@@ -1083,32 +1301,48 @@ impl Workspace {
         names.into_iter().map(str::to_owned).collect()
     }
 
-    pub(super) fn choose_usage_access(&mut self) {
-        let choices = self
-            .usage_access_names()
-            .into_iter()
-            .filter(|p| self.pref_on(&format!("usage.show.{p}"), true))
-            .collect();
-        self.preferences.usage.access = Some(choices);
+    pub(super) fn can_review_usage(&self) -> bool {
+        self.connected_host()
+            && self.has_scope(Scope::Diagnostics)
+            && self.has_scope(Scope::Settings)
     }
 
-    fn usage_access_panel(&self, cx: &Context<Self>) -> Div {
-        let items = self.usage_access_names();
+    fn needs_usage_review(&self, metric: Metric) -> bool {
+        self.can_review_usage()
+            && !self.pref_on("usage.reviewed", false)
+            && (metric != Metric::Limits
+                || (self.state.client_scopes.is_none()
+                    && self.state.providers.iter().any(|p| {
+                        p.installed
+                            && p.ready
+                            && self.provider_enabled(&p.name)
+                            && matches!(p.name.as_str(), "Claude" | "Codex")
+                    })))
+    }
+
+    fn usage_access_panel(&self, host: &Workspace, cx: &Context<Self>) -> Div {
+        let items = host.usage_access_names();
         let phone = self.preferences.usage.phone;
-        let none = self
+        let environment = host.state.environment_id;
+        let entity = host.host_id;
+        let choices = self
             .preferences
             .usage
             .access
-            .as_ref()
-            .is_some_and(HashSet::is_empty);
+            .get(&environment)
+            .cloned()
+            .unwrap_or_else(|| {
+                items
+                    .iter()
+                    .filter(|p| host.pref_on(&format!("usage.show.{p}"), true))
+                    .cloned()
+                    .collect()
+            });
+        let none = choices.is_empty();
         let mut rows = Vec::new();
         for p in items {
-            let on = self
-                .preferences
-                .usage
-                .access
-                .as_ref()
-                .is_none_or(|a| a.contains(&p));
+            let on = choices.contains(&p);
+            let initial = choices.clone();
             let name = p.clone();
             rows.push(
                 row()
@@ -1129,12 +1363,13 @@ impl Workspace {
                     )
                     .child(
                         self.settings_click(format!("usage-toggle-{p}"), cx, move |this, _, _| {
-                            if this.preferences.usage.access.is_none() {
-                                this.choose_usage_access();
-                            }
-                            if let Some(set) = this.preferences.usage.access.as_mut()
-                                && !set.remove(&name)
-                            {
+                            let set = this
+                                .preferences
+                                .usage
+                                .access
+                                .entry(environment)
+                                .or_insert_with(|| initial.clone());
+                            if !set.remove(&name) {
                                 set.insert(name.clone());
                             }
                         })
@@ -1148,27 +1383,44 @@ impl Workspace {
             );
         }
         let answer = |allow: bool| {
-            move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+            let names = host.usage_access_names();
+            let choices = choices.clone();
+            move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
                 if allow && none {
                     return;
                 }
-                let choices = this.preferences.usage.access.take();
-                for p in this.usage_access_names() {
-                    let on = allow && choices.as_ref().is_none_or(|names| names.contains(&p));
-                    this.state
-                        .options
-                        .preferences
-                        .insert(format!("usage.show.{p}"), on.to_string());
+                let apply = |selected: &mut Workspace| {
+                    if selected.state.environment_id != environment
+                        || !selected.can_review_usage()
+                        || selected.pref_on("usage.reviewed", false)
+                    {
+                        return;
+                    }
+                    let prefs = &mut selected.state.options.preferences;
+                    for p in &names {
+                        prefs.insert(
+                            format!("usage.show.{p}"),
+                            (allow && choices.contains(p)).to_string(),
+                        );
+                    }
+                    prefs.insert("usage.reviewed".into(), "true".into());
+                    selected.save_settings();
+                };
+                this.preferences.usage.access.remove(&environment);
+                if this.host_id == entity {
+                    apply(this);
+                } else if let Some(other) = this.other_host(entity, cx) {
+                    other.update(cx, |selected, cx| {
+                        apply(selected);
+                        cx.notify();
+                    });
                 }
-                this.state
-                    .options
-                    .preferences
-                    .insert("usage.reviewed".into(), "true".into());
-                this.save_settings();
             }
         };
-        let description =
-            "Show usage recorded for native threads on this server. Pick which agents to allow.";
+        let machine = broadcast::label(host.desktop_host_name(cx), cx);
+        let description = format!(
+            "Show usage recorded for threads and imported sessions on {machine}. Pick which agents to allow. You can include other local sessions in Settings → Providers."
+        );
         let intro = col()
             .gap(px(4.))
             .child(
@@ -1225,7 +1477,12 @@ impl Workspace {
     fn usage_limits(&self, width: f32, window: &Window, cx: &Context<Self>) -> Div {
         let (mut list, mut warnings) = self.limit_sections(width, window, cx);
         for p in &self.state.providers {
-            if self.preferences.usage.hide_environment
+            if self.state.client_scopes.is_some()
+                || self
+                    .preferences
+                    .usage
+                    .hidden_environments
+                    .contains(&self.state.environment_id)
                 || !p.installed
                 || p.ready
                 || !self.provider_enabled(&p.name)
@@ -1303,8 +1560,9 @@ impl Workspace {
         height: f32,
         top: f32,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        self.sync_history(cx);
         self.preferences.usage.phone = window.viewport_size().width < px(640.);
         self.preferences
             .usage
@@ -1338,23 +1596,26 @@ impl Workspace {
                 .or_insert_with(|| cx.focus_handle().tab_stop(true));
         }
         let u = &self.preferences.usage;
-        let (scope, end) = u.scope.as_ref().unwrap();
-        let ask = u.access.is_some()
-            || (!self.pref_on("usage.reviewed", false)
-                && (u.metric != Metric::Limits
-                    || self.state.providers.iter().any(|p| {
-                        p.installed
-                            && p.ready
-                            && self.provider_enabled(&p.name)
-                            && matches!(p.name.as_str(), "Claude" | "Codex")
-                    })));
-        let content = if ask {
+        // Review only eligible machines, one at a time. Pairings that lack
+        // diagnostics or settings access cannot answer for a different host.
+        let prompt = self
+            .usage_hosts(cx)
+            .into_iter()
+            .filter(|host| !u.hidden_environments.contains(&host.id))
+            .filter_map(|host| host.view)
+            .find(|host| host.needs_usage_review(u.metric));
+        let mut detail = None;
+        let content = if let Some(host) = prompt {
             col()
                 .items_center()
                 .justify_center()
                 .min_h((window.viewport_size().height * 0.7).min(px(544.)))
-                .child(self.usage_access_panel(cx))
-        } else if u.hide_environment {
+                .child(self.usage_access_panel(host, cx))
+        } else if self
+            .usage_hosts(cx)
+            .iter()
+            .all(|h| u.hidden_environments.contains(&h.id))
+        {
             col()
                 .text_color(self.dim())
                 .child(if u.metric == Metric::Limits {
@@ -1362,11 +1623,22 @@ impl Workspace {
                 } else {
                     "Select an environment to see usage."
                 })
+        } else if self.report_hosts(cx).is_empty() {
+            col().text_color(self.dim()).child("No selected environment can share this report. Check the environment menu and usage permissions.")
         } else if u.metric == Metric::Limits {
             self.usage_limits(width, window, cx)
         } else {
-            self.usage_report(width, cx)
+            let (report, dialog) = self.usage_report(width, window, cx);
+            detail = dialog;
+            report
         };
+        // A selected host can disappear or withdraw access during a refresh.
+        // Never trap keyboard input in a dialog that can no longer be shown.
+        if detail.is_none() {
+            self.preferences.usage.model = None;
+        }
+        let u = &self.preferences.usage;
+        let (scope, end) = u.scope.as_ref().unwrap();
         col()
             .id("usage-overlay")
             .absolute()
@@ -1376,7 +1648,7 @@ impl Workspace {
             .justify_center()
             .bg(self.dialog_tint(false, 0x000000ba))
             .occlude()
-            .on_click(cx.listener(|this, _, w, cx| this.dismiss_settings(w, cx)))
+            .on_click(cx.listener(|this, _, w, cx| this.close_scoped_settings(w, cx)))
             .child(
                 col()
                     .id("usage-modal")
@@ -1423,6 +1695,7 @@ impl Workspace {
                     ),
             )
             .children(self.backdrop.layer(true))
+            .children(detail)
             .when_some(u.prices.as_ref(), |s, edit| {
                 s.child(self.price_dialog(edit, window, cx))
             })

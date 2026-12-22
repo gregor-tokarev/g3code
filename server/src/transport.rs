@@ -1,4 +1,6 @@
 //! Authenticated native client transport. Local embedded clients use Server directly.
+mod attachments;
+pub mod credentials;
 #[cfg(unix)]
 pub mod local;
 pub mod pairing;
@@ -72,10 +74,25 @@ pub async fn serve(server: Server, listener: TcpListener, token: String) -> Resu
 fn router(host: Host) -> Router {
     Router::new()
         .route("/link", axum::routing::post(pairing::peers::incoming))
+        .route(
+            "/link/move",
+            axum::routing::post(pairing::peers::incoming_move),
+        )
         .route("/mcp", axum::routing::post(mcp))
         .route("/health", get(|| async { "ok" }))
-        .route("/ws", get(upgrade))
+        .route("/ws", get(upgrade).delete(revoke_desktop))
         .with_state(host)
+}
+
+async fn revoke_desktop(State(host): State<Host>, headers: HeaderMap) -> StatusCode {
+    if host
+        .pairing
+        .is_some_and(|pairing| pairing.remove_desktop(&headers))
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
 }
 
 async fn upgrade(
@@ -87,25 +104,34 @@ async fn upgrade(
     if revocation.is_none() && !authorized(&headers, &host.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.max_message_size(16 * 1024 * 1024)
-        .on_upgrade(move |mut socket| async move {
-            let scopes = revocation.as_ref().map(|(_, scopes)| scopes.clone());
-            let connection = handle(host.server, &mut socket, scopes);
-            if let Some((key, _)) = revocation.as_mut() {
-                tokio::select! {
-                    biased;
-                    _ = key.changed() => {
-                        let _ = socket.send(Message::Close(Some(CloseFrame {
-                            code: 1008,
-                            reason: "Access to this environment was revoked.".into(),
-                        }))).await;
+    let reconnect = revocation.as_mut().and_then(|a| a.reconnect.take());
+    let mut response =
+        ws.max_message_size(16 * 1024 * 1024)
+            .on_upgrade(move |mut socket| async move {
+                let scopes = revocation.as_ref().map(|a| a.scopes.clone());
+                let connection = handle(host.server, &mut socket, scopes);
+                if let Some(access) = revocation.as_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = access.revocation.changed() => {
+                            let _ = socket.send(Message::Close(Some(CloseFrame {
+                                code: 1008,
+                                reason: "Access to this environment was revoked.".into(),
+                            }))).await;
+                        }
+                        _ = connection => {}
                     }
-                    _ = connection => {}
+                } else {
+                    let _ = connection.await;
                 }
-            } else {
-                let _ = connection.await;
-            }
-        })
+            });
+    if let Some(key) = reconnect
+        && let Ok(mut header) = axum::http::HeaderValue::from_str(&key)
+    {
+        header.set_sensitive(true);
+        response.headers_mut().insert("x-g3-session", header);
+    }
+    response
 }
 
 /// Keep slow file and Git requests ordered on their own bounded queue. The
@@ -125,11 +151,32 @@ impl Connection {
         let (results, replies) = mpsc::channel(4);
         let worker = server.clone();
         tokio::spawn(async move {
-            while let Some((command, path)) = jobs.recv().await {
+            let mut uploads = attachments::Uploads::default();
+            loop {
+                let job = if let Some(delay) = uploads.next_expiry() {
+                    match tokio::time::timeout(delay, jobs.recv()).await {
+                        Ok(job) => job,
+                        Err(_) => {
+                            uploads.expire();
+                            continue;
+                        }
+                    }
+                } else {
+                    jobs.recv().await
+                };
+                let Some((command, path)) = job else {
+                    break;
+                };
                 if results.is_closed() {
                     break;
                 }
-                let result = worker.request_at(command.request, Some(path)).await;
+                let result = match command.request {
+                    request @ (Request::PrepareTriage
+                    | Request::StageAttachment(_)
+                    | Request::CancelUpload(_)
+                    | Request::ReadAttachment(..)) => uploads.handle(&worker, request).await,
+                    request => worker.request_at(request, Some(path)).await,
+                };
                 if results
                     .send(Reply::result(command.serial, result))
                     .await
@@ -155,6 +202,7 @@ impl Connection {
             Request::Steer(..)
             | Request::SteerQueued(..)
             | Request::SearchMessages(_)
+            | Request::ReadUsageHistory
             | Request::HostResources
             | Request::Generator(_)
             | Request::Link(_)
@@ -165,6 +213,7 @@ impl Connection {
             Request::Steer(..)
             | Request::SteerQueued(..)
             | Request::SearchMessages(_)
+            | Request::ReadUsageHistory
             | Request::HostResources
             | Request::Generator(_)
             | Request::Link(_) => {
@@ -179,6 +228,12 @@ impl Connection {
                 ..
             }
             | Request::CreateProject { .. }
+            | Request::ReadTranscript(_)
+            | Request::PrepareTriage
+            | Request::StageAttachment(_)
+            | Request::CancelUpload(_)
+            | Request::ReadAttachment(..)
+            | Request::AttachTranscript { .. }
             | Request::ListUnusedWorktrees
             | Request::RemoveUnusedWorktree(_)
             | Request::ProjectSources
@@ -193,6 +248,8 @@ impl Connection {
             | Request::GithubRepository(_)
             | Request::BrowseFolders(_)
             | Request::TrackFolder { .. }
+            | Request::ViewProject(..)
+            | Request::RecoverWorkspace { .. }
             | Request::Repository(..)
             | Request::OpenProjectFolder { .. }
             | Request::Inbox { .. } => {
@@ -207,6 +264,7 @@ impl Connection {
             | Request::DesktopTree(id, ..)
             | Request::DesktopRead(id, ..)
             | Request::ProjectFile(id, ..)
+            | Request::SubmitModels(id, ..)
             | Request::SubmitInWorktree(id, ..) => {
                 let engine = self.server.inner.lock().unwrap();
                 match engine.thread(*id) {
@@ -263,10 +321,13 @@ impl Reply {
 }
 
 async fn handle(
-    server: Server,
+    mut server: Server,
     socket: &mut WebSocket,
     scopes: Option<Vec<pairing::Scope>>,
 ) -> Result<()> {
+    server.restore_worktrees = scopes
+        .as_ref()
+        .is_none_or(|s| s.contains(&pairing::Scope::Git));
     let mut connection = Connection::new(server);
     loop {
         let mut reply = tokio::select! {
@@ -289,11 +350,27 @@ async fn handle(
             reply = connection.next_reply() => reply
         };
         if let Some(scopes) = &scopes {
+            let diagnostics = scopes.contains(&pairing::Scope::Diagnostics);
+            let hide_usage = |thread: &mut crate::Thread| {
+                thread.usage = Default::default();
+                thread.usage_by_provider.clear();
+                thread.usage_samples.clear();
+            };
             match &mut reply.event {
                 Event::Snapshot(s) | Event::Resync(s, _) => {
                     s.client_scopes = Some(scopes.clone());
                     s.quota_sources.clear();
                     s.links.clear();
+                    if !diagnostics || !scopes.contains(&pairing::Scope::Read) {
+                        s.usage_history = None;
+                    }
+                    if !diagnostics {
+                        s.options.preferences.remove("usage.prices");
+                        s.threads.iter_mut().for_each(hide_usage);
+                    }
+                }
+                Event::Thread(thread) | Event::ThreadState(thread, _) if !diagnostics => {
+                    hide_usage(thread)
                 }
                 Event::Terminal(..)
                 | Event::Terminals(..)

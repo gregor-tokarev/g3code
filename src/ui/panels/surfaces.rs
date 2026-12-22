@@ -97,12 +97,7 @@ impl Workspace {
         }
     }
 
-    fn open_terminal_in_group(
-        &mut self,
-        group: Id,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_terminal_in_group(&mut self, group: Id, window: &mut Window, cx: &mut Context<Self>) {
         if !self.terminal_in_panel() {
             self.show_side_terminal();
         }
@@ -127,6 +122,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.can_use_terminal() {
+            return false;
+        }
         let Some(thread) = self.selected else {
             return false;
         };
@@ -464,7 +462,8 @@ impl Workspace {
         } else {
             0.
         };
-        (unscale_px(window.viewport_size().height - app_menu::height()) - sheet_offset - 52.).max(0.)
+        (unscale_px(window.viewport_size().height - app_menu::height()) - sheet_offset - 52.)
+            .max(0.)
     }
     pub(in crate::ui) fn panel_maximized(&self) -> bool {
         self.panel_state.maximized && self.panel.is_some()
@@ -1610,6 +1609,9 @@ impl Workspace {
         if panel == Panel::Device {
             self.panel_state.devices = Default::default();
         }
+        if let Panel::LinkedThread(machine, thread) = panel {
+            self.panel_state.readers.close((machine, thread));
+        }
         if let Panel::Side(id) = panel {
             self.close_side_chat(id, window, cx);
         }
@@ -1773,6 +1775,9 @@ impl Workspace {
                         .unwrap_or_else(|| "Browser".into()),
                 ),
                 Panel::PullRequest => (self.pull_indicator().0, self.pull_title()),
+                Panel::LinkedThread(machine, thread) => {
+                    ("messages-square", self.reader_title((machine, thread), cx))
+                }
                 Panel::Linked => ("link-2", "Linked items".to_owned()),
                 Panel::Agents => ("bot", "Subagents".to_owned()),
                 Panel::Files => (
@@ -2440,6 +2445,9 @@ impl Workspace {
         // scrolled to the shorter "Side chat" title on creation.
         let side_layout = match panel {
             Panel::Side(id) => Some((id, self.side_title(id), width as i32)),
+            Panel::LinkedThread(machine, id) => {
+                Some((id, self.reader_title((machine, id), cx), width as i32))
+            }
             _ => None,
         };
         let reveal_tab = changed
@@ -2573,6 +2581,7 @@ impl Workspace {
         }
         let body = match panel {
             Panel::Side(id) => self.side_view(id, width, changed || request_focus, window, cx),
+            Panel::LinkedThread(machine, thread) => self.reader_panel((machine, thread), width, cx),
             Panel::Launcher | Panel::Linked | Panel::Agents => {
                 let focus = self
                     .panel_state
@@ -2870,19 +2879,21 @@ impl Workspace {
                         menu.on_mouse_down_out(cx.listener(Self::dismiss_file_menu))
                     })
                     .when(popup != Popup::File && popup != Popup::Diff, |menu| {
-                        menu.on_mouse_down_out(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            if has_submenu
-                                && this.panel_state.submenu_bounds.get().contains(&e.position)
-                            {
-                                return;
-                            }
-                            if this.panel_state.popup == Some(popup) {
-                                this.panel_state.popup = None;
-                                this.panel_state.surface_menu_cursor = None;
-                                this.panel_state.profile_cursor = None;
-                                cx.notify();
-                            }
-                        }))
+                        menu.on_mouse_down_out(cx.listener(
+                            move |this, e: &MouseDownEvent, _, cx| {
+                                if has_submenu
+                                    && this.panel_state.submenu_bounds.get().contains(&e.position)
+                                {
+                                    return;
+                                }
+                                if this.panel_state.popup == Some(popup) {
+                                    this.panel_state.popup = None;
+                                    this.panel_state.surface_menu_cursor = None;
+                                    this.panel_state.profile_cursor = None;
+                                    cx.notify();
+                                }
+                            },
+                        ))
                     })
                     .top(px(top))
                     .left(px(left))

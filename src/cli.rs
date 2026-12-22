@@ -3,7 +3,15 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use g3_server::*;
 use std::path::PathBuf;
+mod environments;
+mod projects;
+mod question;
+mod threads;
+mod triage;
+mod usage;
 mod workflows;
+use question::PromptInput;
+pub(crate) use threads::NeedsInput;
 
 #[derive(Parser)]
 #[command(version, about = "Native desktop client and CLI for G3 Code")]
@@ -14,12 +22,27 @@ pub struct Args {
     pub connect: Option<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
-    /// Open a project folder or a copied g3code://threads/ link in the desktop app.
+    /// Open a project folder, thread link or shared prompt for review in the desktop app.
     pub path: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Show recorded usage or cached quota windows in JSON.
+    #[command(subcommand)]
+    Usage(usage::Report),
+    /// Investigate a G3 Code problem with a local coding agent.
+    Triage(triage::Triage),
+    /// Print one single-use loopback pairing link for the running local host.
+    Pair(environments::Pair),
+    /// Manage one-time pairing invitations and client sessions on this host.
+    #[command(subcommand)]
+    Auth(environments::Auth),
+    /// Manage this host's name and its links to other G3 machines.
+    Environment {
+        #[command(subcommand)]
+        action: environments::Environment,
+    },
     /// Manage durable TypeScript workflows on a running server.
     Workflow {
         #[command(subcommand)]
@@ -27,16 +50,30 @@ pub enum Command {
     },
     /// List installed agents, projects and conversations.
     Status,
-    /// Add a workspace folder.
-    Project { path: PathBuf },
-    /// Import a Codex, Claude or Pi JSONL transcript as a new conversation.
+    /// Add a workspace folder, or manage an existing project.
+    Project(projects::Projects),
+    /// Start, read and continue conversations on a running host.
+    #[command(subcommand)]
+    Thread(threads::Threads),
+    /// Import a Codex, Claude or Pi JSONL transcript, including Codex .jsonl.zst archives.
     Import {
         path: PathBuf,
         #[arg(long)]
         project: Option<Id>,
     },
     /// Show a conversation.
-    Show { id: Id },
+    Show {
+        id: Id,
+        /// Read visible messages from a directly linked environment.
+        #[arg(long)]
+        environment: Option<Id>,
+        /// Request a bounded page of messages (1 to 50).
+        #[arg(long,value_parser=clap::value_parser!(u8).range(1..=50))]
+        limit: Option<u8>,
+        /// Continue at the beforePosition from a previous page.
+        #[arg(long)]
+        before: Option<i64>,
+    },
     /// Find a conversation by title or message.
     Search { text: String },
     /// Start a conversation, or continue one with --thread.
@@ -64,13 +101,15 @@ pub enum Command {
 pub async fn run(mut client: Client, command: Command) -> Result<()> {
     let mut through = None;
     let req = match command {
+        Command::Usage(report) => return report.run(client).await,
+        Command::Triage(_) => bail!("Run triage on the affected machine."),
+        Command::Pair(pair) => return pair.run(client).await,
+        Command::Auth(auth) => return auth.run(client).await,
+        Command::Environment { action } => return action.run(client).await,
         Command::Workflow { action } => return action.remote(client).await,
         Command::Status => Request::Snapshot,
-        Command::Project { path } => Request::AddProject(if client.remote {
-            path
-        } else {
-            path.canonicalize()?
-        }),
+        Command::Project(project) => return project.run(client).await,
+        Command::Thread(thread) => return thread.run(client).await,
         Command::Import { path, project } => Request::Import {
             id: Id::new_v4(),
             project,
@@ -80,7 +119,23 @@ pub async fn run(mut client: Client, command: Command) -> Result<()> {
                 path.canonicalize()?
             },
         },
-        Command::Show { id } => Request::History(id),
+        Command::Show {
+            id,
+            environment: None,
+            limit: None,
+            before: None,
+        } => Request::History(id),
+        Command::Show {
+            id,
+            environment,
+            limit,
+            before,
+        } => Request::Link(LinkRequest::ReadThread(ThreadRead {
+            thread_id: id,
+            environment_id: environment,
+            limit,
+            before_position: before,
+        })),
         Command::Search { text } => Request::Search(text),
         Command::Stop { id } => Request::Interrupt(id),
         Command::Rpc { command } => serde_json::from_str(&command)?,
@@ -125,6 +180,8 @@ pub async fn run(mut client: Client, command: Command) -> Result<()> {
             if thread.is_none() {
                 client
                     .call(Request::New {
+                        title: None,
+                        group: None,
                         planned_worktree: None,
                         checkout_from: None,
                         id,
@@ -137,6 +194,7 @@ pub async fn run(mut client: Client, command: Command) -> Result<()> {
                 .call(Request::Send(
                     id,
                     Prompt {
+                        readable_threads: Vec::new(),
                         agent_origin: true,
                         id: Id::new_v4(),
                         text: message,
@@ -157,21 +215,23 @@ pub async fn run(mut client: Client, command: Command) -> Result<()> {
                 _ => bail!("Unexpected send response. Check thread {id} before retrying."),
             };
             through = Some(accepted);
-            let mut waiting = None;
+            let mut waiting: Option<PromptInput> = None;
             let mut answering = None;
             let mut other_client_answered = false;
             let (answers, mut input) = tokio::sync::mpsc::unbounded_channel();
+            let interrupted = tokio::signal::ctrl_c();
+            tokio::pin!(interrupted);
             loop {
                 // Keep receiving turn completions even while another client can
                 // answer or interrupt the question printed on this terminal.
                 let reply = tokio::select! {
+                    _ = &mut interrupted=>bail!("Stopped waiting. Check thread {id} for the current turn."),
                     reply = client.rx.recv() => reply?,
                     Some((question, line)) = input.recv() => {
-                        if waiting == Some(question) {
+                        if waiting.as_ref().is_some_and(|p|p.id==question) {
                             waiting = None;
                             let line: std::io::Result<String> = line;
-                            let answer = line?.trim().to_owned();
-                            if answer.is_empty() { bail!("No answer provided. Check thread {id}."); }
+                            let answer = line.with_context(||format!("Check thread {id} to continue."))?;
                             answering = Some(client.send(Request::Answer(id, question, answer))?);
                         }
                         continue;
@@ -201,19 +261,22 @@ pub async fn run(mut client: Client, command: Command) -> Result<()> {
                                 "Another client answered the previous question. Continue answering there in thread {id}."
                             );
                         }
-                        if waiting == Some(q.id) || answering.is_some() {
+                        if waiting.as_ref().is_some_and(|p| p.id == q.id) || answering.is_some() {
                             continue;
                         }
-                        waiting = Some(q.id);
-                        eprintln!("{}\n{}", q.prompt, q.choices.join(" / "));
+                        if waiting.is_some() {
+                            bail!("The question changed. Check thread {id} to continue.");
+                        }
+                        waiting = Some(PromptInput::show(&q)?);
                         let tx = answers.clone();
                         std::thread::spawn(move || {
-                            let mut line = String::new();
-                            let result = std::io::stdin().read_line(&mut line).map(|_| line);
+                            let result = PromptInput::read(&q);
                             let _ = tx.send((q.id, result));
                         });
                     }
-                    Event::Answered(_, key) if waiting == Some(key) => {
+                    Event::Answered(_, key) | Event::QuestionExpired(_, key)
+                        if waiting.as_ref().is_some_and(|p| p.id == key) =>
+                    {
                         // A blocking console read cannot be reassigned to a new approval.
                         other_client_answered = true;
                         waiting = None;

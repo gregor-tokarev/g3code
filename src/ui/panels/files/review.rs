@@ -41,7 +41,7 @@ impl Workspace {
     pub(super) fn hover_file_row(&mut self, pos: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         let row = pos.and_then(|p| {
             let doc = self.docs.get(&self.selected?)?;
-            if doc.path.is_absolute() {
+            if doc.path.is_absolute() || self.current().is_some_and(Thread::conversation_locked) {
                 return None;
             }
             let editor = doc.editor.read(cx);
@@ -178,7 +178,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if doc.path.is_absolute() {
+        if doc.path.is_absolute() || self.current().is_some_and(Thread::conversation_locked) {
             return None;
         }
         let outer = self.panel_state.files.source_bounds.get();

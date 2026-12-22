@@ -22,10 +22,14 @@ impl Target {
 }
 
 pub(super) struct LinkForm {
+    source: EntityId,
+    source_name: String,
     many: bool,
     index: usize,
     highlight: Option<usize>,
     focused: bool,
+    remember: bool,
+    remember_focused: bool,
     targets: Vec<Target>,
     errors: Vec<String>,
 }
@@ -61,8 +65,64 @@ impl LinkForm {
 }
 
 impl Workspace {
-    pub(in crate::ui::settings) fn links_on(&self) -> bool {
+    pub(in crate::ui) fn links_on(&self) -> bool {
         self.state.client_scopes.is_none() && self.pref_on("linked-environments", false)
+    }
+
+    // Choosing a remote conversation must not hide links owned by the
+    // local desktop, or send a new pairing code to the selected remote.
+    pub(in crate::ui::settings) fn map_owner<'a>(&'a self, cx: &'a App) -> Option<&'a Self> {
+        if !self.client.chooser && self.links_on() {
+            return Some(self);
+        }
+        self.other_hosts(cx)
+            .into_iter()
+            .map(|(_, owner)| owner)
+            .find(|owner| owner.client.local.is_some() && owner.links_on())
+    }
+
+    pub(super) fn map_links<'a>(&'a self, cx: &'a App) -> &'a [api::EnvironmentLink] {
+        self.map_owner(cx).map_or(&[], |owner| &owner.state.links)
+    }
+
+    fn send_link(
+        &mut self,
+        source: EntityId,
+        request: LinkRequest,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.map_owner(cx)
+                .is_some_and(|owner| owner.host_id == source),
+            "The source machine changed. Open Environments again."
+        );
+        if source == self.host_id {
+            return self.client.send(Request::Link(request));
+        }
+        let view = self
+            .other_host(source, cx)
+            .ok_or_else(|| anyhow::anyhow!("The source is no longer connected."))?;
+        let sender = cx.weak_entity();
+        view.update(cx, |owner, _| {
+            let serial = owner.client.send(Request::Link(request))?;
+            owner
+                .preferences
+                .environment
+                .forwarded_links
+                .insert(serial, sender);
+            Ok(serial)
+        })
+    }
+
+    pub(in crate::ui::settings) fn request_link(
+        &mut self,
+        source: EntityId,
+        request: LinkRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.send_link(source, request, cx) {
+            self.temporary_notice(error.to_string(), cx);
+        }
     }
     pub(in crate::ui::settings) fn links_toggle(&self, cx: &Context<Self>) -> Div {
         let on = self.links_on();
@@ -133,13 +193,15 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.links_on() {
+        let Some(owner) = self.map_owner(cx) else {
             return;
-        }
+        };
+        let source = owner.host_id;
+        let source_name = owner.desktop_host_name(cx);
         let entries = if many {
             self.machines(cx)
                 .into_iter()
-                .filter(|m| !m.current)
+                .filter(|m| m.view != Some(source))
                 .filter_map(|m| match m.endpoint {
                     Some(Endpoint::Direct(url)) => {
                         let selected = self.batch_selected(&Endpoint::Direct(url.clone()));
@@ -172,6 +234,7 @@ impl Workspace {
                             }
                             if matches!(e, InputEvent::Focus | InputEvent::Change) {
                                 form.focused = false;
+                                form.remember_focused = false;
                             }
                             if matches!(e, InputEvent::Change)
                                 && form.many
@@ -211,10 +274,14 @@ impl Workspace {
             .collect();
         self.set_environment_form(
             Some(Form::Peer(LinkForm {
+                source,
+                source_name,
                 many,
                 index: 1,
                 highlight: None,
                 focused: false,
+                remember: false,
+                remember_focused: false,
                 targets,
                 errors: vec![],
             })),
@@ -239,20 +306,36 @@ impl Workspace {
         }
         f.errors.clear();
         let permission = f.index.checked_sub(1).map(|i| menus::MODES[i].0.clone());
-        for t in f.targets.iter_mut().filter(|t| t.selected) {
-            let (host, code) = t.credentials(cx);
+        let source = f.source;
+        let remember = f.remember;
+        let requests = f
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.selected)
+            .map(|(i, t)| (i, t.credentials(cx)))
+            .collect::<Vec<_>>();
+        for (i, (host, code)) in requests {
             let result = Endpoint::direct(&host).and_then(|endpoint| {
                 let Endpoint::Direct(address) = endpoint else {
                     unreachable!()
                 };
-                self.client.send(Request::Link(LinkRequest::Connect {
-                    address,
-                    code,
-                    permission: permission.clone(),
-                }))
+                self.send_link(
+                    source,
+                    LinkRequest::Connect {
+                        address,
+                        code,
+                        permission: permission.clone(),
+                        remember,
+                    },
+                    cx,
+                )
             });
+            let Some(Form::Peer(f)) = &mut self.preferences.environment.dialog else {
+                break;
+            };
             match result {
-                Ok(serial) => t.pending = Some(serial),
+                Ok(serial) => f.targets[i].pending = Some(serial),
                 Err(e) => f.errors.push(e.to_string()),
             }
         }
@@ -266,9 +349,39 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let source = self.host_id;
+        if let Some(n) = serial
+            && let Some(sender) = self.preferences.environment.forwarded_links.remove(&n)
+        {
+            let event = event.clone();
+            w.defer(cx, move |w, cx| {
+                let _ = sender.update(cx, |view, cx| {
+                    if !view.finish_link(source, Some(n), &event, w, cx)
+                        && let api::Event::Error(reason) = event
+                    {
+                        view.temporary_notice(reason, cx);
+                    }
+                });
+            });
+            return true;
+        }
+        self.finish_link(source, serial, event, w, cx)
+    }
+
+    fn finish_link(
+        &mut self,
+        source: EntityId,
+        serial: Option<u64>,
+        event: &api::Event,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(Form::Peer(f)) = &mut self.preferences.environment.dialog else {
             return false;
         };
+        if f.source != source {
+            return false;
+        }
         if let api::Event::Disconnected(e) = event {
             for target in &mut f.targets {
                 target.pending = None;
@@ -323,6 +436,7 @@ impl Workspace {
         } else {
             match key {
                 "escape" => self.set_environment_form(None, w, cx),
+                "enter" | "space" if f.remember_focused && !f.busy() => f.remember = !f.remember,
                 "enter" | "space" | "down" if f.focused => f.highlight = Some(f.index),
                 "enter" => self.submit_link(cx),
                 "tab" => {
@@ -332,13 +446,14 @@ impl Workspace {
                         .filter(|t| t.selected)
                         .flat_map(|t| [&t.address, &t.code])
                         .collect::<Vec<_>>();
-                    let n = fields.len() + 1;
+                    let n = fields.len() + 2;
                     let current = fields
                         .iter()
                         .position(|x| x.read(cx).focus_handle(cx).is_focused(w))
-                        .unwrap_or(n - 1);
+                        .unwrap_or(if f.remember_focused { n - 1 } else { n - 2 });
                     let next = (current + if shift { n - 1 } else { 1 }) % n;
-                    f.focused = next == n - 1;
+                    f.focused = next == n - 2;
+                    f.remember_focused = next == n - 1;
                     if let Some(field) = fields.get(next) {
                         field.update(cx, |s, cx| s.focus(w, cx));
                     } else {
@@ -445,7 +560,7 @@ impl Workspace {
     }
 
     pub(super) fn link_body(&self, f: &LinkForm, w: &Window, cx: &Context<Self>) -> Div {
-        let name = self.machine();
+        let name = broadcast::label(f.source_name.clone(), cx);
         let (heading, description, button) = if f.many {
             let count = f.count();
             (
@@ -481,7 +596,7 @@ impl Workspace {
                     })
                     .justify_start()
                     .child(icon(if t.selected { "square-check" } else { "square" }))
-                    .child(t.name.clone()),
+                    .child(broadcast::label(t.name.clone(), cx)),
                 );
                 if !t.selected {
                     continue;
@@ -510,7 +625,24 @@ impl Workspace {
             .line_height(px(20.))
             .child(title(heading).text_size(px(20.)).line_height(px(28.)))
             .child(div().mt(px(8.)).text_color(self.dim()).child(description))
-            .child(panel.mt(px(16.)).child(self.access_options(f, cx)))
+            .child(
+                panel.mt(px(16.)).child(self.access_options(f, cx)).child(
+                    self.settings_click("remember-server-link", cx, |this, _, cx| {
+                        if let Some(Form::Peer(form)) = &mut this.preferences.environment.dialog
+                            && !form.busy()
+                        {
+                            form.remember = !form.remember;
+                            form.remember_focused = false;
+                            cx.notify();
+                        }
+                    })
+                    .justify_start()
+                    .gap(px(7.))
+                    .when(f.remember_focused, |s| s.shadow(self.inset_focus_ring(2.)))
+                    .child(icon(if f.remember { "square-check" } else { "square" }))
+                    .child("Remember in the source machine’s credential store"),
+                ),
+            )
             .children(f.errors.iter().map(|error| {
                 small()
                     .mt(px(8.))
@@ -563,8 +695,11 @@ impl Workspace {
     }
 
     pub(super) fn peer_forget(&self, id: Id, cx: &Context<Self>) -> Stateful<Div> {
+        let source = self
+            .map_owner(cx)
+            .map_or(self.host_id, |owner| owner.host_id);
         self.settings_button(format!("forget-link-{id}"), cx, move |this, w, cx| {
-            this.preferences.dialog = Some(Dialog::ForgetLink(id));
+            this.preferences.dialog = Some(Dialog::ForgetLink(source, id));
             this.focus.focus(w, cx);
         })
         .h(px(24.))
@@ -585,8 +720,7 @@ impl Workspace {
         )
     }
     pub(super) fn link_rows(&self, cx: &Context<Self>) -> Vec<Div> {
-        self.state
-            .links
+        self.map_links(cx)
             .iter()
             .map(|link| {
                 let label = link
@@ -605,21 +739,20 @@ impl Workspace {
                                     div()
                                         .font_weight(weight())
                                         .truncate()
-                                        .child(link.name.clone()),
+                                        .child(broadcast::label(link.name.clone(), cx)),
                                 ),
                             )
                             .child(
-                                small()
-                                    .line_height(px(16.))
-                                    .text_color(self.dim())
-                                    .child(format!("{label} · {}", link.status)),
+                                small().line_height(px(16.)).text_color(self.dim()).child(
+                                    broadcast::label(format!("{label} · {}", link.status), cx),
+                                ),
                             )
                             .child(
                                 small()
                                     .line_height(px(16.))
                                     .text_color(self.dim().opacity(0.8))
                                     .truncate()
-                                    .child(link.address.clone()),
+                                    .child(broadcast::label(link.address.clone(), cx)),
                             ),
                     )
                     .child(self.peer_forget(link.id, cx))

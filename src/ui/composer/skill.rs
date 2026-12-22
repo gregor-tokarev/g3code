@@ -1,4 +1,6 @@
 use super::*;
+mod expand;
+pub(super) use expand::Expansions;
 use kit::component::input::{InlineToken, InlineTokenContext, InputContent};
 
 // Rank commands and skills together. A short name wins over a loose
@@ -100,6 +102,9 @@ pub(super) fn suggestions(
         }
     }
     for skill in skills {
+        if prefix == ':' && skill.instructions.is_none() {
+            continue;
+        }
         let rank = if q.is_empty() {
             0
         } else if let Some(rank) = skill_rank(skill, &q, slash) {
@@ -147,12 +152,12 @@ pub(super) fn tokens(
         if content.tokens().len() >= 128 {
             break;
         }
-        if start != 0 && !text[..start].ends_with(char::is_whitespace) {
+        if start != 0 && !text[..start].ends_with(trigger::boundary) {
             continue;
         }
-        let end = text[start..]
-            .find(char::is_whitespace)
-            .map_or(text.len(), |n| start + n);
+        let end = text[after..]
+            .find(trigger::boundary)
+            .map_or(text.len(), |n| after + n);
         if (!include_last && end == text.len())
             || content
                 .tokens()
@@ -342,7 +347,7 @@ impl Workspace {
     fn skill_provider(&self, owner: Id) -> &str {
         &self
             .side_selection(owner)
-            .unwrap_or(&self.selection)
+            .unwrap_or_else(|| self.composer_selection())
             .provider
     }
 
@@ -361,6 +366,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn discover_skills(&mut self, id: Id) {
+        let thread = self.queue.thread(id).unwrap_or(id);
         let provider = self.skill_provider(id).to_owned();
         if self
             .catalogs
@@ -377,7 +383,7 @@ impl Workspace {
                 instructions: None,
             }
         };
-        match self.client.send(Request::Workspace(id, action)) {
+        match self.client.send(Request::Workspace(thread, action)) {
             Ok(serial) => {
                 // Keep at most the visible main/side catalogs, including empty results.
                 self.catalogs
@@ -420,7 +426,7 @@ impl Workspace {
         let api::Event::Workspace(id, WorkspaceResult::SkillCatalog(skills)) = event else {
             return false;
         };
-        if owner != *id {
+        if self.queue.thread(owner).unwrap_or(owner) != *id {
             return true;
         }
         catalog.entries = std::mem::take(skills);

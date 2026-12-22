@@ -114,8 +114,7 @@ pub(super) fn explorer_entries(cwd: &Path, needle: &str, limit: usize) -> Vec<(P
     results
 }
 
-/// Keep Ctrl+P and project-wide content search in the same order. Metadata
-/// comes from the workspace host, including for a remotely attached desktop.
+/// Metadata comes from the workspace host, including for a remote desktop.
 pub(super) struct File {
     path: PathBuf,
     modified: u64,
@@ -148,7 +147,64 @@ impl File {
     }
 }
 
-pub(super) fn recent_first(files: impl Iterator<Item = File>) -> Vec<(PathBuf, u64)> {
+/// The file picker favors files touched in recent, small commits. Use the
+/// history as a ranking signal only, never to add paths to the workspace
+/// walk. In particular, a previously tracked file may now be ignored.
+pub(super) fn picker_files(cwd: &Path, files: impl Iterator<Item = File>) -> Vec<(PathBuf, u64)> {
+    let mut files = recent_first(files);
+    if files.len() < 2 || locate_git_dirs(cwd).is_none() {
+        return files;
+    }
+    // A NUL-delimited list preserves embedded tabs and newlines. Git emits
+    // three NUL bytes and a line feed before each commit's paths.
+    let Ok(Some(log)) = run_with_timeout(
+        cwd,
+        "git",
+        &[
+            "log",
+            "--no-merges",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--no-renames",
+            "--format=%x00%x00",
+            "--name-only",
+            "--relative",
+            "-z",
+            "-n",
+            "64",
+            "--",
+            ".",
+        ],
+        Some(512 * 1024),
+        1,
+    ) else {
+        return files;
+    };
+    let mut touches = HashMap::<&Path, u8>::new();
+    for paths in log
+        .split("\0\0\0\n")
+        .map(|s| s.trim_end_matches('\0'))
+        .filter(|s| !s.is_empty() && s.split('\0').take(51).count() <= 50)
+        .take(10)
+    {
+        for name in paths.split('\0') {
+            *touches.entry(Path::new(name)).or_default() += 1;
+        }
+    }
+    if !touches.is_empty() {
+        files.sort_by(|(a, _), (b, _)| {
+            touches
+                .get(b.as_path())
+                .cmp(&touches.get(a.as_path()))
+                .then_with(|| a.as_os_str().cmp(b.as_os_str()))
+        });
+    }
+    files
+}
+
+fn recent_first(files: impl Iterator<Item = File>) -> Vec<(PathBuf, u64)> {
     let mut files = files.collect::<Vec<_>>();
     files.sort_unstable_by(|a, b| {
         b.modified

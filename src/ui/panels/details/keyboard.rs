@@ -456,7 +456,9 @@ impl Workspace {
             }
         }
         if menu == DetailMenu::Branch
-            && self.current().is_some_and(|t| t.planned_worktree.is_some())
+            && self
+                .current()
+                .is_some_and(|t| self.draft_worktree_plan(t).is_some())
         {
             let toggle = &self.area_focus.navigation["start-ref-toggle"];
             let focused = toggle.is_focused(w);

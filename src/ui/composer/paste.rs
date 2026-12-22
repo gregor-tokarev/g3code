@@ -76,6 +76,11 @@ impl Workspace {
                 ClipboardEntry::ExternalPaths(_) | ClipboardEntry::Image(_)
             )
         }) {
+            if let Some(text) = item.text()
+                && Self::fold_large_paste(weak, owner, text, window, cx)
+            {
+                return true;
+            }
             let Some(view) = weak.upgrade() else {
                 return false;
             };
@@ -86,7 +91,7 @@ impl Workspace {
             return super::rich::paste(
                 &input.clone(),
                 item,
-                super::thread::pasted(item, &view.state.threads),
+                super::thread::pasted(item, view, cx),
                 view.pref_on("rich-text", true),
                 window,
                 cx,
@@ -110,20 +115,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.client.remote {
-            self.toast = Some("Choose an attachment on the remote machine.".into());
-            cx.notify();
-            return;
-        }
         let Some(root) = self.client.recovery_dir.parent().map(Path::to_owned) else {
             return;
         };
         for entry in item.into_entries() {
             match entry {
                 ClipboardEntry::ExternalPaths(files) => {
-                    for path in files.paths() {
-                        self.add_file(owner, path.clone(), cx);
-                    }
+                    self.attach_desktop_files(owner, files.paths().to_owned(), window, cx);
+                }
+                ClipboardEntry::Image(image)
+                    if self.client.remote || self.answer_drafts.contains_key(&owner) =>
+                {
+                    self.attach_clipboard_image(owner, image, window, cx);
                 }
                 ClipboardEntry::Image(image) => {
                     if self.attachments.get(&owner).is_some_and(|a| a.len() >= 100) {

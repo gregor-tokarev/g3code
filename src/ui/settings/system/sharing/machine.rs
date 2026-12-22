@@ -62,7 +62,17 @@ impl Workspace {
     }
 
     fn detected_kind(&self) -> usize {
-        if self.client.remote { 0 } else { 3 }
+        match self.state.machine_kind {
+            MachineKind::Server => 0,
+            MachineKind::Cloud => 1,
+            MachineKind::Linux => 2,
+            MachineKind::Desktop => 3,
+            MachineKind::Laptop => 4,
+            MachineKind::MacMini => 5,
+            MachineKind::MacStudio => 6,
+            MachineKind::Unknown if self.client.remote => 0,
+            MachineKind::Unknown => 3,
+        }
     }
     fn machine_kind(&self) -> usize {
         KINDS
@@ -86,9 +96,22 @@ impl Workspace {
         self.save_settings();
     }
 
-    pub(in crate::ui::settings) fn toggle_machine_pin(&mut self) {
-        let pin = !self.pref_on("environment.pinned", false);
-        self.update_machine("environment.pinned", pin.then_some("true"));
+    pub(in crate::ui) fn can_pin_machine(&self, cx: &App) -> bool {
+        self.can_edit_machine() || self.saved_machine_route(cx)
+    }
+
+    pub(in crate::ui::settings) fn toggle_machine_pin(&mut self, cx: &mut Context<Self>) {
+        let pin = !self.desktop_pinned(cx);
+        if let Some(endpoint) = self
+            .client
+            .endpoint
+            .clone()
+            .filter(|_| self.saved_machine_route(cx))
+        {
+            self.update_desktop_pin(&endpoint, pin, cx);
+        } else if self.can_edit_machine() {
+            self.update_machine("environment.pinned", pin.then_some("true"));
+        }
     }
 
     fn machine_menu_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -101,7 +124,7 @@ impl Workspace {
         }
         self.preferences.machine_menu.dismiss();
         match index {
-            0 => self.toggle_machine_pin(),
+            0 => self.toggle_machine_pin(cx),
             2 => {
                 let name = self.machine().to_string();
                 let end = name.len();
@@ -183,7 +206,7 @@ impl Workspace {
         if self.preferences.dialog.is_some() {
             return false;
         }
-        let pinned = self.pref_on("environment.pinned", false);
+        let pinned = self.desktop_pinned(cx);
         let state = &mut self.preferences.machine_menu;
         if state.scopes.dismiss_key(key) {
             cx.notify();
@@ -311,7 +334,7 @@ impl Workspace {
         if !open {
             return root;
         }
-        let pinned = self.pref_on("environment.pinned", false);
+        let pinned = self.desktop_pinned(cx);
         let surface = || {
             col()
                 .w(px(160.))

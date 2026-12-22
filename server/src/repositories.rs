@@ -314,6 +314,156 @@ pub(super) fn review(
     Ok(Event::Workspace(id, result))
 }
 
+/// Repair a workspace without moving files or reusing a provider session
+/// tied to the old directory. A project and its root conversations must land
+/// in the same transaction, including drafts and archived conversations.
+pub(super) fn recover(
+    inner: &Arc<Mutex<Engine>>,
+    id: Id,
+    previous: &Path,
+    project: Option<Id>,
+    value: &str,
+) -> Result<Event> {
+    let path = workspace::project_path(value)?
+        .canonicalize()
+        .context("Choose an existing folder")?;
+    ensure!(path.is_dir(), "Choose a folder.");
+    let defaults = project.map(|_| workspace::project_defaults(&path));
+    let mut e = inner.lock().unwrap();
+    let current = e.thread(id)?;
+    ensure!(
+        current.cwd == previous && workspace::missing_folder(previous)?,
+        "The workspace changed. Check the current folder again."
+    );
+    ensure!(
+        current.section != Section::Archived && current.delegation.is_none() && !current.side_chat,
+        "Choose an active main conversation to change the folder."
+    );
+    let root = e
+        .state
+        .projects
+        .iter()
+        .find(|p| Some(p.id) == current.project && p.path == previous);
+    ensure!(
+        project == root.map(|p| p.id),
+        "The project changed. Check the current folder again."
+    );
+    ensure!(
+        !path.starts_with(&e.root),
+        "Choose a folder outside the G3 Code data directory."
+    );
+    ensure!(
+        !e.removing_worktrees.iter().any(|p| path.starts_with(p))
+            && !e.busy.values().any(|p| p == previous || p == &path)
+            && project.is_none_or(|id| !e.busy.contains_key(&id)),
+        "Workspace in use."
+    );
+    let mut updated = root.cloned();
+    if let Some(p) = &mut updated {
+        ensure!(
+            !e.state
+                .projects
+                .iter()
+                .any(|other| other.id != p.id && other.path == path),
+            "This folder belongs to another project. Use Move to project instead."
+        );
+        p.path = path.clone();
+        p.updated = now();
+        p.repository = None;
+        p.file_defaults = defaults.unwrap_or_default();
+        p.folders.retain(|f| !f.discovered && f.path != path);
+    }
+    let mut threads = Vec::new();
+    for old in
+        e.state.threads.iter().filter(|t| {
+            t.id == id || (project.is_some() && t.project == project && t.cwd == previous)
+        })
+    {
+        ensure!(
+            !old.running
+                && !old.conversation_locked()
+                && !e.busy.contains_key(&old.id)
+                && old.queue.is_empty()
+                && !old.tasks.iter().any(|task| task.next.is_some()),
+            "Finish active work, clear queued messages and pause scheduled tasks in “{}” first.",
+            old.title
+        );
+        e.ensure_delegations_done(old.id)?;
+        let mut t = old.clone();
+        t.cwd = path.clone();
+        t.checkpoints.clear();
+        t.latest_turn = None;
+        t.planned_worktree = None;
+        t.checkout_selected = Some(false);
+        t.clear_sessions();
+        threads.push(t);
+    }
+    e.db.save_workspace(&threads, updated.as_ref())?;
+    if let Some(p) = updated {
+        let _ = e.repository_probes.send((p.id, path));
+        if let Some(slot) = e.state.projects.iter_mut().find(|other| other.id == p.id) {
+            *slot = p;
+        }
+    }
+    for t in threads {
+        e.terminals.close_thread(t.id);
+        e.publish(t, None);
+    }
+    if project.is_some() {
+        e.emit(Event::Snapshot(e.state.clone()));
+    }
+    Ok(Event::Ok)
+}
+
+/// View a registered checkout from an unsent, device-local draft. Accept
+/// only project reads, never an arbitrary root or a mutating Git operation.
+pub(super) fn view_project(
+    inner: &Arc<Mutex<Engine>>,
+    draft: Id,
+    project: Id,
+    action: WorkspaceAction,
+) -> Result<Event> {
+    use WorkspaceResult as R;
+    ensure!(
+        action.can_view_project(),
+        "This connection cannot change the workspace."
+    );
+    let validate = |engine: &Engine| -> Result<PathBuf> {
+        let p = engine
+            .state
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .context("Project is no longer available.")?;
+        ensure!(
+            !engine.busy.values().any(|root| *root == p.path),
+            "Checkout operation in progress."
+        );
+        Ok(p.path.clone())
+    };
+    let (root, home) = {
+        let e = inner.lock().unwrap();
+        (validate(&e)?, e.root.clone())
+    };
+    ensure!(root.canonicalize()? == root, "Project moved or missing.");
+    let result = match workspace::execute(&root, &home, action)? {
+        R::Paths { files, directories } => {
+            let ignored = workspace::git_ignored(&root, &files, &directories);
+            R::ExplorerPaths {
+                files,
+                directories,
+                ignored,
+            }
+        }
+        other => other,
+    };
+    ensure!(
+        validate(&inner.lock().unwrap())? == root,
+        "Project changed during operation."
+    );
+    Ok(Event::Workspace(draft, result))
+}
+
 /// A project mention can open a second explorer in the same conversation.
 /// Resolve its directory on the server and keep all file operations under the
 /// existing checkout checks. Never use a caller-supplied path as a new root.

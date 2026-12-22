@@ -47,6 +47,23 @@ pub(super) fn run_with_timeout(
     execute_command(root, exe, args, limit, seconds, None)
 }
 
+pub(super) fn clear_checkout_env(command: &mut tokio::process::Command) {
+    // Git helpers can start the server with paths pointing at their own
+    // checkout. Always resolve the repository from the working directory.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+}
+
 fn execute_command(
     root: &Path,
     exe: &str,
@@ -58,6 +75,7 @@ fn execute_command(
     use tokio::io::AsyncReadExt;
 
     let mut command = tokio::process::Command::new(exe);
+    clear_checkout_env(&mut command);
     if exe == "git" && matches!(args.first().copied(), Some("status" | "diff")) {
         // Prevent read-only status/diff commands from rewriting `.git/index`
         // stat caches and triggering spurious worktree watcher invalidations.
@@ -233,15 +251,13 @@ fn read_text(root: &Path, path: &Path) -> Result<(PathBuf, String)> {
         file.starts_with(root) && file.is_file(),
         "Choose a file inside this project"
     );
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     fs::File::open(&file)?
         .take(2_000_001)
-        .read_to_string(&mut text)
-        .context("Cannot display a binary file")?;
-    ensure!(
-        text.len() <= 2_000_000 && !text.contains('\0'),
-        "File is binary or larger than 2 MB"
-    );
+        .read_to_end(&mut bytes)?;
+    ensure!(!bytes.contains(&0), "Cannot display a binary file");
+    ensure!(bytes.len() <= 2_000_000, "File is larger than 2 MB");
+    let text = String::from_utf8(bytes).context("Cannot display a binary file")?;
     Ok((file, text))
 }
 fn read(root: &Path, path: &Path) -> Result<(PathBuf, String, String)> {
@@ -374,10 +390,17 @@ pub(crate) fn git_ignored(root: &Path, files: &[PathBuf], directories: &[PathBuf
         }
 
         let mut command = tokio::process::Command::new("git");
+        clear_checkout_env(&mut command);
         #[cfg(unix)]
         command.process_group(0);
         let Ok(mut child) = command
-            .args(["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "check-ignore",
+                "-z",
+                "--stdin",
+            ])
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env_remove("G3_TOKEN")
@@ -507,6 +530,39 @@ struct GitDirs {
     worktree_root: PathBuf,
     git_dir: PathBuf,
     common_dir: PathBuf,
+}
+
+pub(super) fn git_common_directory(cwd: &Path) -> Option<PathBuf> {
+    locate_git_dirs(cwd).map(|dirs| dirs.common_dir)
+}
+
+/// Verify both directions of a linked worktree's registration. A copy of a
+/// gitfile from another checkout must never authorize writes to its index.
+pub(super) fn linked_checkout(cwd: &Path) -> Option<(PathBuf, String)> {
+    let dirs = locate_git_dirs(cwd)?;
+    let admin = dirs.git_dir.canonicalize().ok()?;
+    if dirs.worktree_root != cwd
+        || admin.parent()? != dirs.common_dir.join("worktrees")
+        || !cwd.join(".git").symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let back = fs::read_to_string(admin.join("gitdir")).ok()?;
+    let target = admin.join(back.trim_end_matches(['\r', '\n']));
+    if target.canonicalize().ok()? != cwd.join(".git") {
+        return None;
+    }
+    let head = fs::read_to_string(admin.join("HEAD")).ok()?;
+    let head = head.trim_end();
+    let branch = if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+        branch.to_owned()
+    } else if matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // A detached checkout is valid but cannot be recreated by branch.
+        String::new()
+    } else {
+        return None;
+    };
+    Some((dirs.common_dir, branch))
 }
 
 fn locate_git_dirs(cwd: &Path) -> Option<GitDirs> {
@@ -668,10 +724,7 @@ impl RepoCacheKey {
     fn depends_on_worktree(&self) -> bool {
         matches!(
             self,
-            Self::Status(_)
-                | Self::BranchSummary(..)
-                | Self::Compare(..)
-                | Self::Review(..)
+            Self::Status(_) | Self::BranchSummary(..) | Self::Compare(..) | Self::Review(..)
         )
     }
 }
@@ -729,10 +782,7 @@ fn worktree_revision(worktree_root: &Path, common_dir: &Path) -> Option<(u64, u6
     };
     // Perform recursive watch registration outside the global mutex so slow or
     // failing directory walks never stall unrelated repositories.
-    if watcher
-        .watch(&canonical, RecursiveMode::Recursive)
-        .is_err()
-    {
+    if watcher.watch(&canonical, RecursiveMode::Recursive).is_err() {
         if let Ok(mut failures) = WATCHER_FAILURES.lock() {
             failures.insert(canonical, Instant::now());
         }
@@ -1088,20 +1138,22 @@ fn status(root: &Path) -> Result<GitStatus> {
         ""
     } else if has_ab
         || (unborn
-            && (git_dirs
-                .as_ref()
-                .is_some_and(|d| d.common_dir.join("refs/remotes").join(raw_upstream).is_file())
-                || run(
-                    root,
-                    "git",
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        "--quiet",
-                        &format!("refs/remotes/{raw_upstream}"),
-                    ],
-                )
-                .is_ok()))
+            && (git_dirs.as_ref().is_some_and(|d| {
+                d.common_dir
+                    .join("refs/remotes")
+                    .join(raw_upstream)
+                    .is_file()
+            }) || run(
+                root,
+                "git",
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/remotes/{raw_upstream}"),
+                ],
+            )
+            .is_ok()))
     {
         raw_upstream
     } else {
@@ -1210,9 +1262,7 @@ fn status(root: &Path) -> Result<GitStatus> {
             .find(|r| r.as_str() == "origin")
             .or_else(|| remote_names.first())
             .map(String::as_str);
-        let origin = primary
-            .and_then(|r| remote_urls.get(r)?.first())
-            .cloned();
+        let origin = primary.and_then(|r| remote_urls.get(r)?.first()).cloned();
         let computed = (|| -> Option<(PushTarget, String)> {
             let primary_remote = primary?;
             if branch.starts_with("HEAD ") || branch.is_empty() {
@@ -1324,7 +1374,11 @@ fn status(root: &Path) -> Result<GitStatus> {
     });
 
     let mut result = GitStatus {
-        head,
+        head: if head.is_empty() {
+            head_oid.to_owned()
+        } else {
+            head
+        },
         has_remote,
         has_origin,
         push_target,
@@ -1361,7 +1415,8 @@ fn status(root: &Path) -> Result<GitStatus> {
         } else {
             None
         };
-        result.ahead = fast_ahead.unwrap_or_else(|| comparison::ahead_of_base(root).unwrap_or_default());
+        result.ahead =
+            fast_ahead.unwrap_or_else(|| comparison::ahead_of_base(root).unwrap_or_default());
     }
 
     // A small, bounded scan includes new files without following symlinks or
@@ -1439,9 +1494,7 @@ fn status(root: &Path) -> Result<GitStatus> {
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            if let Some(path) = fields
-                .next()
-                .and_then(|p| p.strip_prefix(prefix_trimmed))
+            if let Some(path) = fields.next().and_then(|p| p.strip_prefix(prefix_trimmed))
                 && let Some(change) = by_path.get_mut(path)
             {
                 change.added = added;
@@ -1473,6 +1526,7 @@ fn worktree_base(
     cwd: &Path,
     expected: &str,
     from_remote: bool,
+    allow_revision: bool,
     start_ref: Option<&str>,
     start_remote: Option<&str>,
     fetched: &mut bool,
@@ -1485,6 +1539,51 @@ fn worktree_base(
         "The current branch changed. Reopen New worktree to check the starting point."
     );
     let current = start_ref.unwrap_or(current);
+    if allow_revision && let Some(name) = start_ref {
+        ensure!(
+            !from_remote && start_remote.is_none(),
+            "Select a local revision or a remote branch."
+        );
+        // Accept literal refs and abbreviated object IDs, never a revision
+        // expression or an option. Resolve once so the worktree is pinned to
+        // this commit, even if the branch moves before git worktree add.
+        ensure!(
+            !name.starts_with('-')
+                && !name.is_empty()
+                && git(&["check-ref-format", &format!("refs/heads/{name}")]).is_ok(),
+            "Enter a literal branch, tag or commit."
+        );
+        let mut candidates = if name.starts_with("refs/") {
+            ensure!(
+                ["refs/heads/", "refs/tags/", "refs/remotes/"]
+                    .iter()
+                    .any(|p| name.starts_with(p)),
+                "Enter a branch or tag ref."
+            );
+            vec![name.to_owned()]
+        } else {
+            vec![
+                format!("refs/heads/{name}"),
+                format!("refs/tags/{name}"),
+                format!("refs/remotes/{name}"),
+            ]
+        };
+        if (4..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            candidates.push(name.to_owned());
+        }
+        for candidate in candidates {
+            if let Ok(commit) = git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{candidate}^{{commit}}"),
+            ]) {
+                return Ok(commit.trim().to_owned());
+            }
+        }
+        anyhow::bail!("Cannot find a branch, tag or commit named {name}.");
+    }
     let explicit_remote = if let Some(expected_remote) = start_remote {
         let name = start_ref.context("Select a remote branch.")?;
         let (remote, short) = branches::remote_ref(cwd, name)?;
@@ -1507,8 +1606,12 @@ fn worktree_base(
     } else {
         "HEAD^{commit}".to_owned()
     };
-    let local = git(&["rev-parse", "--verify", &revision])
-        .context("Make an initial commit before creating a worktree")?;
+    let local = git(&["rev-parse", "--verify", &revision]).map_err(|error| match start_ref {
+        Some(name) => {
+            anyhow::anyhow!("Cannot find the starting branch {name}. Choose a base branch again.")
+        }
+        None => error.context("Make an initial commit before creating a worktree"),
+    })?;
     if !from_remote || current.is_empty() {
         return Ok(local.trim().to_owned());
     }
@@ -1566,7 +1669,7 @@ fn worktree_base(
     Ok(commit.to_owned())
 }
 
-fn worktree_directory(home: &Path, directory: &str) -> Result<PathBuf> {
+pub(super) fn worktree_directory(home: &Path, directory: &str) -> Result<PathBuf> {
     let selected = directory.trim();
     ensure!(
         crate::protocol::WorktreeRequest::valid_directory(selected),
@@ -1606,6 +1709,7 @@ pub(super) fn scheduled_workspace(
                 start_remote,
                 cwd: repo.to_owned(),
                 branch: format!("g3/task-{}", Id::new_v4().simple()),
+                allow_revision: false,
                 directory,
                 from_remote,
                 base_branch: branch.trim_end().into(),
@@ -1734,6 +1838,7 @@ pub(super) fn create_worktree(
         WorktreeRequest::Create {
             directory,
             from_remote,
+            allow_revision,
             base_branch,
             start_ref,
             start_remote,
@@ -1741,14 +1846,26 @@ pub(super) fn create_worktree(
         } => (
             worktree_directory(home, directory)?,
             WorktreeRequest::folder(root, branch),
-            worktree_base(
-                root,
-                base_branch,
-                *from_remote,
-                start_ref.as_deref(),
-                start_remote.as_deref(),
-                &mut fetched,
-            )?,
+            {
+                let mut resolve = || {
+                    worktree_base(
+                        root,
+                        base_branch,
+                        *from_remote,
+                        *allow_revision,
+                        start_ref.as_deref(),
+                        start_remote.as_deref(),
+                        &mut fetched,
+                    )
+                };
+                if let Some(base) = progress.as_ref().and_then(|job| job.batch_base.as_ref()) {
+                    base.get_or_init(|| resolve().map_err(|e| format!("{e:#}")))
+                        .clone()
+                        .map_err(anyhow::Error::msg)?
+                } else {
+                    resolve()?
+                }
+            },
         ),
     };
     if let Some(job) = &mut progress {
@@ -1806,46 +1923,69 @@ pub(super) fn create_worktree(
             return Ok(R::Worktree(path));
         }
     }
-    let mut modules = "none";
-    if let WorktreeRequest::Create { submodules, .. } = request
-        && submodules != crate::protocol::Submodules::Skip
-        && path.join(".gitmodules").is_file()
-    {
-        let submodules = if submodules == crate::protocol::Submodules::Inherit {
-            project_defaults(root)
-                .submodules
-                .unwrap_or(crate::protocol::Submodules::Recursive)
-        } else {
-            submodules
-        };
-        if submodules == crate::protocol::Submodules::Skip {
-            if let Some(job) = &mut progress {
-                job.complete(Some("skipped"));
+    let submodules = match request {
+        WorktreeRequest::Create { submodules, .. } => submodules,
+        _ => crate::Submodules::Skip,
+    };
+    match init_submodules(root, &path, submodules) {
+        Ok(updated) => {
+            if let Some(job) = progress {
+                job.complete((!updated).then_some("skipped"));
             }
-            return Ok(R::Worktree(path));
         }
-        modules = "";
-        let mut args = vec!["submodule", "update", "--init"];
-        if submodules == crate::protocol::Submodules::Recursive {
-            args.push("--recursive");
-        }
-        if let Err(err) = run(&path, "git", &args) {
-            // The checkout already exists and must stay associated with this thread.
+        Err(err) => {
+            // The checkout already exists and must stay attached to the thread.
             return Ok(R::WorktreeWarning(path, err.to_string()));
         }
-    }
-    if let Some(job) = progress {
-        if !path.join(".gitmodules").is_file() {
-            modules = "none";
-        } else if !modules.is_empty() {
-            modules = "skipped";
-        }
-        job.complete((!modules.is_empty()).then_some(modules));
     }
     Ok(R::Worktree(path))
 }
 
+pub(super) fn init_submodules(root: &Path, path: &Path, mode: crate::Submodules) -> Result<bool> {
+    use crate::Submodules;
+    if mode == Submodules::Skip || !path.join(".gitmodules").is_file() {
+        return Ok(false);
+    }
+    let mode = if mode == Submodules::Inherit {
+        project_defaults(root)
+            .submodules
+            .unwrap_or(Submodules::Recursive)
+    } else {
+        mode
+    };
+    if mode == Submodules::Skip {
+        return Ok(false);
+    }
+    let mut args = vec!["submodule", "update", "--init"];
+    if mode == Submodules::Recursive {
+        args.push("--recursive");
+    }
+    run(path, "git", &args)?;
+    Ok(true)
+}
+
+pub(super) fn missing_folder(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(!meta.is_dir()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(e) => Err(e).with_context(|| format!("Cannot check {}", path.display())),
+    }
+}
+
 pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
+    if matches!(action, A::Status) && missing_folder(root)? {
+        return Ok(R::Status(GitStatus {
+            missing: true,
+            ..Default::default()
+        }));
+    }
     let cwd = root.canonicalize()?;
     let scratch = cwd.starts_with(home.join("scratch"));
     // A data directory may itself live under a checkout. Do not treat that
@@ -1932,7 +2072,7 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                     let meta = fs::symlink_metadata(cwd.join(&path)).ok();
                     search::File::new(path, meta.as_ref())
                 });
-                return Ok(R::RecentFiles(search::recent_first(files)));
+                return Ok(R::RecentFiles(search::picker_files(&cwd, files)));
             }
             paths.sort_unstable_by(|(a, ad), (b, bd)| bd.cmp(ad).then(a.cmp(b)));
             if mentions {
@@ -1989,7 +2129,8 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             ignore_space,
             untracked,
         } => {
-            let key = RepoCacheKey::BranchSummary(cwd.clone(), base.clone(), ignore_space, untracked);
+            let key =
+                RepoCacheKey::BranchSummary(cwd.clone(), base.clone(), ignore_space, untracked);
             let cache_ctx = match cache_lookup(&key, &cwd) {
                 Some((_, _, _, Some(cached))) => return Ok(cached),
                 Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
@@ -2043,19 +2184,14 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                 A::Uncommitted(ignore_space) => (None, true, ignore_space),
                 _ => unreachable!(),
             };
-            let key = RepoCacheKey::Compare(
-                cwd.clone(),
-                selected.clone(),
-                uncommitted,
-                ignore_space,
-            );
+            let key =
+                RepoCacheKey::Compare(cwd.clone(), selected.clone(), uncommitted, ignore_space);
             let cache_ctx = match cache_lookup(&key, &cwd) {
                 Some((_, _, _, Some(cached))) => return Ok(cached),
                 Some((dirs, stamp, rev, None)) => Some((dirs, stamp, rev)),
                 None => None,
             };
-            let result =
-                comparison::review(&cwd, selected.as_deref(), uncommitted, ignore_space)?;
+            let result = comparison::review(&cwd, selected.as_deref(), uncommitted, ignore_space)?;
             if let Some((dirs, stamp, rev)) = cache_ctx {
                 let extra = selected
                     .as_deref()
@@ -2204,9 +2340,7 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             // staged path and has no folds. Keep its normal patch size.
             let mixed = side.is_none()
                 && changes.iter().any(|change| {
-                    change.status != "??"
-                        && !change.status.contains(' ')
-                        && path_buf == change.path
+                    change.status != "??" && !change.status.contains(' ') && path_buf == change.path
                 });
             let review = |args: &[&str]| if mixed { git(args) } else { patch(&cwd, args) };
             let staged = if side == Some(false) {
@@ -2246,7 +2380,8 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
                 R::Diff(diff)
             };
             if let Some((dirs, stamp, rev)) = cache_ctx {
-                let watched = build_watched_stamps(&cwd, std::slice::from_ref(&path_buf), std::iter::empty());
+                let watched =
+                    build_watched_stamps(&cwd, std::slice::from_ref(&path_buf), std::iter::empty());
                 cache_store(
                     key,
                     &cwd,

@@ -99,6 +99,15 @@ enum Mark {
     Image { label: String, png: String },
 }
 impl Mark {
+    fn group_icon(&self) -> Option<GroupIcon> {
+        match self {
+            Self::Lucide(name, c) => Some(GroupIcon::Lucide(name.clone(), *c)),
+            Self::Emoji(s) => Some(GroupIcon::Emoji(s.clone())),
+            Self::Monogram(s, c) => Some(GroupIcon::Monogram(s.clone(), *c)),
+            Self::Image { .. } => None,
+        }
+    }
+
     fn description(&self) -> String {
         match self {
             Self::Emoji(s) => s.clone(),
@@ -118,6 +127,7 @@ enum Mode {
 }
 pub(in crate::ui::settings) struct IconPicker {
     id: Id,
+    no_icon: bool,
     mode: Mode,
     icon: String,
     emoji: String,
@@ -294,9 +304,10 @@ impl Workspace {
                         return;
                     }
                     let name = field.read(cx).value().trim().to_owned();
-                    let Some(p) = this.settings_project(id) else {
+                    let Some(mut p) = this.settings_project(id) else {
                         return;
                     };
+                    p.name = this.settings_project_label(id, cx).to_owned();
                     if name.is_empty()
                         || p.name != initial
                         || name != field.read(cx).value().as_ref()
@@ -477,7 +488,44 @@ impl Workspace {
             id.is_nil()
                 .then(|| Mark::Lucide("message-square-dashed".into(), 0))
         });
-        let (initials, auto_color) = project_mark(&self.project_name(Some(id)));
+        self.start_icon_picker(id, self.project_name(Some(id)), current, file, window, cx);
+        self.preferences.dialog = Some(Dialog::ProjectIcon);
+        if file {
+            if let Some(p) = &self.preferences.project_icon {
+                p.search.update(cx, |s, cx| s.focus(window, cx));
+            }
+            self.load_project_icons(id, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn start_group_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.group_dialog.group.clone() else {
+            return;
+        };
+        let mark = group.icon.map(|icon| match icon {
+            GroupIcon::Lucide(s, c) => Mark::Lucide(s, c),
+            GroupIcon::Emoji(s) => Mark::Emoji(s),
+            GroupIcon::Monogram(s, c) => Mark::Monogram(s, c),
+        });
+        self.start_icon_picker(group.id, group.name, mark, false, window, cx);
+    }
+
+    fn start_icon_picker(
+        &mut self,
+        id: Id,
+        name: String,
+        current: Option<Mark>,
+        file: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (initials, auto_color) = project_mark(&name);
         let (mode, color) = match &current {
             Some(Mark::Monogram(_, c)) => (Mode::Monogram, *c),
             Some(Mark::Emoji(_)) => (Mode::Emoji, auto_color),
@@ -539,30 +587,76 @@ impl Workspace {
         );
         self.preferences.project_icon = Some(IconPicker {
             id,
+            no_icon: current.is_none() && self.menu == Some(Menu::Group(GroupMenu::Edit)),
             mode: if file { Mode::File } else { mode },
             color: color % COLORS.len(),
             icon: saved.unwrap_or_else(|| "folder-code".into()),
             emoji: glyph,
             letters,
             custom,
-            search: search.clone(),
+            search,
             scroll: Default::default(),
             files: Default::default(),
         });
-        self.preferences.dialog = Some(Dialog::ProjectIcon);
-        if file {
-            search.update(cx, |s, cx| s.focus(window, cx));
-            self.load_project_icons(id, cx);
-        } else {
-            self.focus.focus(window, cx);
-        }
     }
 
     fn close_project_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu == Some(Menu::Group(GroupMenu::Edit)) {
+            self.act(Act::Dismiss, window, cx);
+            return;
+        }
         self.preferences.dialog = None;
         self.preferences.project_icon = None;
         self.focus.focus(window, cx);
         cx.notify();
+    }
+    pub(in crate::ui) fn finish_group_editor(&mut self) {
+        self.preferences.project_icon = None;
+    }
+
+    pub(in crate::ui) fn edited_group(&self, cx: &App) -> Option<ThreadGroup> {
+        let p = self.preferences.project_icon.as_ref()?;
+        let name = ThreadGroup::normalized_name(&self.query.read(cx).value());
+        if name.is_empty() {
+            return None;
+        }
+        let icon = if p.no_icon {
+            None
+        } else {
+            Some(p.selection(cx)?.group_icon()?)
+        };
+        Some(ThreadGroup {
+            id: p.id,
+            name,
+            icon,
+        })
+    }
+
+    pub(in crate::ui) fn group_editor_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match key.key.as_str() {
+            "escape" => self.project_icon_key("escape", false, window, cx),
+            "enter" => {
+                if let Some(p) = self.preferences.project_icon.as_mut()
+                    && p.search.read(cx).focus_handle(cx).is_focused(window)
+                    && !p.search.read(cx).value().is_empty()
+                    && let Some(name) = p.names(cx).first().map(|s| s.to_string())
+                {
+                    p.icon = name;
+                    p.no_icon = false;
+                    self.query.update(cx, |q, cx| q.focus(window, cx));
+                    cx.notify();
+                } else if let Some(group) = self.edited_group(cx) {
+                    self.act(GroupAction::Apply(Some(group)).into(), window, cx);
+                }
+                true
+            }
+            _ => false,
+        }
     }
     fn commit_mark(&mut self, mark: Mark, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = &self.preferences.project_icon
@@ -640,11 +734,12 @@ impl Workspace {
         for line in names.chunks(cols) {
             let mut strip = row().w_full().gap(px(4.)).flex_none();
             for &name in line {
-                let picked = if is_emoji {
-                    p.emoji == name
-                } else {
-                    p.icon == name
-                };
+                let picked = !p.no_icon
+                    && if is_emoji {
+                        p.emoji == name
+                    } else {
+                        p.icon == name
+                    };
                 let key = name.to_owned();
                 let button = self
                     .settings_click(
@@ -652,6 +747,7 @@ impl Workspace {
                         cx,
                         move |this, window, cx| {
                             if let Some(picker) = &mut this.preferences.project_icon {
+                                picker.no_icon = false;
                                 if is_emoji {
                                     picker.emoji = key.clone();
                                     picker
@@ -692,7 +788,7 @@ impl Workspace {
             .child(settings_scrollbar(&p.scroll))
     }
 
-    pub(in crate::ui::settings) fn project_icon_dialog(
+    pub(in crate::ui) fn project_icon_dialog(
         &self,
         window: &Window,
         cx: &Context<Self>,
@@ -703,14 +799,23 @@ impl Workspace {
         if p.mode == Mode::File {
             return self.project_file_dialog(p, window, cx);
         }
-        let phone = self.preferences.phone;
+        let group = self.menu == Some(Menu::Group(GroupMenu::Edit));
+        let phone = if group {
+            unscale_px(window.viewport_size().width) < 544.
+        } else {
+            self.preferences.phone
+        };
         let width = if phone {
             unscale_px(window.viewport_size().width)
         } else {
             512.
         };
         let selected = p.selection(cx);
-        let valid = selected.is_some();
+        let valid = if group {
+            self.edited_group(cx).is_some()
+        } else {
+            selected.is_some()
+        };
         let mut tabs = row()
             .flex_none()
             .p(px(2.))
@@ -725,12 +830,16 @@ impl Workspace {
             tabs = tabs.child(
                 self.settings_control(name, cx, move |this, w, cx| {
                     if let Some(picker) = &mut this.preferences.project_icon {
+                        if group && mode != picker.mode && mode != Mode::Icons {
+                            picker.no_icon = false;
+                        }
                         picker.mode = mode;
                         picker.scroll.set_offset(Point::default());
                     }
                     this.focus.focus(w, cx);
                 })
                 .tab_index(0)
+                .when(group, |s| s.flex_1())
                 .h(px(24.))
                 .px(px(11.))
                 .rounded(px(6.))
@@ -754,19 +863,83 @@ impl Workspace {
                     .gap(px(8.))
                     .flex_none()
                     .child(
-                        title("Choose project icon")
-                            .text_size(px(20.))
-                            .line_height(px(28.)),
+                        title(if group {
+                            "Edit group"
+                        } else {
+                            "Choose project icon"
+                        })
+                        .text_size(px(20.))
+                        .line_height(px(28.)),
                     )
-                    .child(
-                        div()
-                            .text_color(self.dim())
-                            .child("Choose an icon, emoji, or monogram."),
-                    ),
+                    .child(div().text_color(self.dim()).child(if group {
+                        "Change the group's name, icon, and color."
+                    } else {
+                        "Choose an icon, emoji, or monogram."
+                    })),
             )
-            .child(tabs);
+            .when(group, |s| {
+                let name = ThreadGroup::normalized_name(&self.query.read(cx).value());
+                s.child(
+                    col()
+                        .w_full()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(div().font_weight(weight()).child("Name"))
+                        .child(self.mark_input(&self.query, "Name", name.is_empty(), window, cx)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(row().w_full().child("Preview").child(spacer()).when(
+                            !p.no_icon,
+                            |r| {
+                                r.child(
+                                    self.settings_click("clear-group-icon", cx, |this, _, _| {
+                                        if let Some(picker) = &mut this.preferences.project_icon {
+                                            picker.no_icon = true;
+                                            picker.mode = Mode::Icons;
+                                        }
+                                    })
+                                    .text_size(px(12.))
+                                    .text_color(self.dim())
+                                    .child("Remove icon"),
+                                )
+                            },
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .h(px(36.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(self.edge())
+                                .when(!p.no_icon, |r| {
+                                    r.child(self.group_icon(
+                                        selected.as_ref().and_then(Mark::group_icon).as_ref(),
+                                        16.,
+                                    ))
+                                })
+                                .child(div().min_w_0().flex_1().truncate().child(name))
+                                .child(
+                                    small()
+                                        .text_color(self.dim())
+                                        .child(self.group_dialog.count().to_string()),
+                                ),
+                        ),
+                )
+            })
+            .child(tabs.when(group, |s| s.w_full()));
         if p.mode != Mode::Emoji {
-            let mut swatches = row().flex_none().w_full().flex_wrap().gap(px(6.));
+            let mut swatches =
+                row()
+                    .flex_none()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(if group { 0. } else { 6. }));
             for (index, (name, swatch)) in COLORS.into_iter().enumerate() {
                 swatches = swatches.child(
                     self.settings_control(format!("color-{name}"), cx, move |this, _, _| {
@@ -820,8 +993,13 @@ impl Workspace {
                     .child(self.mark_input(&p.custom, "Custom emoji", !valid, window, cx)),
             ),
             Mode::Monogram => {
-                let mark = monogram(&p.letters.read(cx).value())
-                    .unwrap_or_else(|| project_mark(&self.project_name(Some(p.id))).0);
+                let mark = monogram(&p.letters.read(cx).value()).unwrap_or_else(|| {
+                    if group {
+                        project_mark(&self.query.read(cx).value()).0
+                    } else {
+                        project_mark(&self.project_name(Some(p.id))).0
+                    }
+                });
                 body.child(
                     row()
                         .w_full()
@@ -859,7 +1037,11 @@ impl Workspace {
             .child("Cancel");
         let save = self
             .settings_control("icon-save", cx, move |this, w, cx| {
-                if let Some(mark) = selected.clone() {
+                if group {
+                    if let Some(group) = this.edited_group(cx) {
+                        this.act(GroupAction::Apply(Some(group)).into(), w, cx);
+                    }
+                } else if let Some(mark) = selected.clone() {
                     this.commit_mark(mark, w, cx)
                 }
             })
@@ -870,7 +1052,7 @@ impl Workspace {
             .when(phone, |s| s.w_full().h(px(36.)))
             .bg(self.settings_accent())
             .text_color(rgb(0xffffff))
-            .child("Save icon");
+            .child(if group { "Save" } else { "Save icon" });
         let footer = (if phone {
             col().child(save).child(cancel)
         } else {

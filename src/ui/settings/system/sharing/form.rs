@@ -11,7 +11,8 @@ struct ActiveLink {
 
 #[derive(Default)]
 pub(in crate::ui::settings) struct PairingForm {
-    cancelled: Option<(String, Vec<Scope>)>,
+    cancelled: Option<(String, Vec<Scope>, bool)>,
+    allow_reconnect: bool,
     label: Option<Entity<InputState>>,
     selected: Vec<Scope>,
     scroll: ScrollHandle,
@@ -25,6 +26,7 @@ pub(in crate::ui::settings) struct PairingForm {
 impl PairingForm {
     pub(in crate::ui::settings) fn clear_draft(&mut self) {
         self.cancelled = None;
+        self.allow_reconnect = false;
         self.label = None;
         self.selected.clear();
         self.scroll = ScrollHandle::new();
@@ -40,6 +42,7 @@ enum Control {
     Label,
     ReadOnly,
     Standard,
+    Reconnect,
     Permission(Scope),
     Cancel,
     Create,
@@ -134,12 +137,12 @@ impl Workspace {
     pub(super) fn open_pairing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let active_link = self.preferences.pairing.active_link.take();
         let mcp_copied = self.preferences.pairing.mcp_copied.take();
-        let (label, selected) = self
+        let (label, selected, allow_reconnect) = self
             .preferences
             .pairing
             .cancelled
             .take()
-            .unwrap_or_else(|| (String::new(), Scope::STANDARD.to_vec()));
+            .unwrap_or_else(|| (String::new(), Scope::STANDARD.to_vec(), false));
         let input = cx.new(|cx| {
             InputState::new(w, cx)
                 .placeholder("e.g. Living room iPad")
@@ -149,6 +152,7 @@ impl Workspace {
         self.preferences.pairing = PairingForm {
             label: Some(input),
             selected,
+            allow_reconnect,
             focus: Some(cx.focus_handle()),
             active_link,
             mcp_copied,
@@ -333,7 +337,7 @@ impl Workspace {
                     .as_ref()
                     .map(|field| field.read(cx).value().to_string())
                     .unwrap_or_default();
-                let draft = (label, std::mem::take(selected));
+                let draft = (label, std::mem::take(selected), form.allow_reconnect);
                 self.close_access(w, cx);
                 self.preferences.pairing.cancelled = Some(draft);
                 return;
@@ -346,7 +350,8 @@ impl Workspace {
                         .map(|input| input.read(cx).value().trim().chars().take(80).collect())
                         .unwrap_or_default();
                     let scopes = selected.clone();
-                    let value = access.create_link(label.clone(), scopes.clone());
+                    let value =
+                        access.create_link(label.clone(), scopes.clone(), form.allow_reconnect);
                     let network = access.network_url().is_some();
                     cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
                     self.preferences.expanded.remove("invitation-copied");
@@ -385,6 +390,7 @@ impl Workspace {
             }
             Control::ReadOnly => *selected = Scope::READ_ONLY.to_vec(),
             Control::Standard => *selected = Scope::STANDARD.to_vec(),
+            Control::Reconnect => form.allow_reconnect = !form.allow_reconnect,
             Control::Permission(View) => {} // Required by the desktop subscription.
             Control::Permission(scope) => {
                 if selected.contains(&scope) {
@@ -427,7 +433,12 @@ impl Workspace {
                 if form.scroll.max_offset().y > px(0.) || current == Control::Viewport {
                     stops.push(Control::Viewport);
                 }
-                stops.extend([Control::Label, Control::ReadOnly, Control::Standard]);
+                stops.extend([
+                    Control::Label,
+                    Control::Reconnect,
+                    Control::ReadOnly,
+                    Control::Standard,
+                ]);
                 stops.extend(
                     PERMISSIONS
                         .iter()
@@ -438,7 +449,10 @@ impl Workspace {
                 let next = stops[(pos + if shift { stops.len() - 1 } else { 1 }) % stops.len()];
                 form.cursor = Some(next);
                 form.reveal.set(matches!(next, Control::Permission(_)));
-                if matches!(next, Control::Label | Control::ReadOnly | Control::Standard) {
+                if matches!(
+                    next,
+                    Control::Label | Control::Reconnect | Control::ReadOnly | Control::Standard
+                ) {
                     form.scroll.set_offset(Point::default());
                 }
                 if next == Control::Label {
@@ -784,14 +798,9 @@ impl Workspace {
                                         .child(icon("plug").size(px(14.)).text_color(self.dim()))
                                         .child("Configuration copied"),
                                 )
-                                .child(
-                                    small()
-                                        .whitespace_normal()
-                                        .text_color(self.dim())
-                                        .child(
-                                            "Paste the read-only configuration into your MCP client.",
-                                        ),
-                                ),
+                                .child(small().whitespace_normal().text_color(self.dim()).child(
+                                    "Paste the read-only configuration into your MCP client.",
+                                )),
                         )
                         .child(
                             row()
@@ -976,6 +985,13 @@ impl Workspace {
                         .flex_none()
                         .mb(px(16.)),
                 )
+                .child(self.settings_click("allow-desktop-reconnect",cx,|this,w,cx|this.pairing_action(Control::Reconnect,w,cx))
+                    .flex_none().justify_start().gap(px(7.)).mb(px(4.))
+                    .when(active==Some(Control::Reconnect),|s|s.shadow(self.inset_focus_ring(2.)))
+                    .child(icon(if form.allow_reconnect{"square-check"}else{"square"}))
+                    .child("Allow this desktop to reconnect"))
+                .child(small().flex_none().mb(px(12.)).whitespace_normal().line_height(px(16.)).text_color(self.dim())
+                    .child("The same permissions apply for up to 30 days. Revoking access or restarting this server ends access."))
                 .child(
                     row()
                         .gap(px(4.))

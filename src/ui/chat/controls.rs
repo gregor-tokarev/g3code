@@ -89,7 +89,9 @@ impl Render for ComposerTextareaView {
             .bordered(false)
             .aria_label("Message")
             .token(move |token, _, cx| {
-                if let Some(chip) = composer::reference::chip(token, root.as_deref(), cx) {
+                if let Some(chip) =
+                    composer::reference::chip(token, root.as_deref(), &context, owner, cx)
+                {
                     return chip;
                 }
                 if let Some(chip) = Workspace::thread_token(token, &context, cx) {
@@ -508,14 +510,7 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if is_dir {
-                            this.browse_reference_folder(open_path.clone());
-                            cx.notify();
-                        } else if let Some(thread) = this.selected
-                            && this.guard_document(thread, window, cx)
-                        {
-                            this.choose_file(open_path.clone(), false, cx);
-                        }
+                        this.open_attachment_path(id, &open_path, is_dir, window, cx);
                     }))
                     .child(file_glyph)
                     .child(div().min_w_0().truncate().child(name));
@@ -588,11 +583,9 @@ impl Workspace {
                 });
             });
         }
-        let default_base_slot = window.use_keyed_state(
-            "worktree-default-base",
-            cx,
-            |_, _| (None::<(Id, PathBuf)>, None::<(Id, String)>),
-        );
+        let default_base_slot = window.use_keyed_state("worktree-default-base", cx, |_, _| {
+            (None::<(Id, PathBuf)>, None::<(Id, String)>)
+        });
         if thread.unsent && thread.project.is_some() && !self.status.branch.is_empty() {
             let linked = self
                 .state
@@ -685,11 +678,14 @@ impl Workspace {
         let provider_ready = self.has_composer_model(thread, selection);
         // A CLI-created conversation can reference a provider the desktop
         // never enabled. Preserve the selected model without enabling Send.
-        let show_model = editing || provider_ready || self.retained_unavailable_model(thread);
+        let show_model = editing
+            || provider_ready
+            || self.multiple_models.contains_key(&thread.id)
+            || self.retained_unavailable_model(thread);
         let approving = self
             .questions
             .get(&thread.id)
-            .is_some_and(Question::is_approval);
+            .is_some_and(Question::can_redirect);
         let offer = (!editing).then(|| self.offered_prompt(cx)).flatten();
         let label = if approving {
             "Send a message to decline and redirect the agent"
@@ -716,7 +712,10 @@ impl Workspace {
                 && (self.area_focus.rest_model.is_focused(window)
                     || self.area_focus.rest_permission.is_focused(window)));
         let editor_focused = if editing {
-            self.queue_input().read(cx).focus_handle(cx).is_focused(window)
+            self.queue_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         } else {
             self.composer_focus.is_focused(window)
         };
@@ -729,6 +728,7 @@ impl Workspace {
             Some(Menu::Attachments) if !self.model_picker.is_side() => false,
             _ if self.media.is_some()
                 || self.removing_image.is_some()
+                || self.attachment_transfers.previewing()
                 || self.edit_menu.is_some() =>
             {
                 !expanded
@@ -809,7 +809,9 @@ impl Workspace {
                 self.completing(thread.id),
             ));
         if !resting {
-            surface = surface.children(self.attachment_row(owner, files, phone, cx));
+            surface = surface
+                .children(self.upload_progress(owner, cx))
+                .children(self.attachment_row(owner, files, phone, cx));
         }
         let hovered_skill = self.hovered_skill(owner);
         let images = self.image_paths(files);
@@ -855,7 +857,7 @@ impl Workspace {
             }
         }
         let textarea_view = slot.read(cx).view.clone();
-        let input = composer::rich::editor_actions(self.queue_input())
+        let input = composer::rich::editor_actions(self.queue_input(), self.state.environment_id)
             .relative()
             .min_h(px((size * 3.25).ceil() + 12.))
             // A single line does not fill the editor's minimum height. Keep
@@ -952,9 +954,20 @@ impl Workspace {
             .gap(px(2.))
             .when(resting, |s| s.justify_start().h(px(28.)).ml(px(7.)));
         if show_model {
-            let model = self.composer_model_label(selection);
-            let unavailable = self.unavailable_model(selection);
-            let effort = self.effort_label(selection);
+            let models = self.multiple_models.get(&thread.id);
+            let model = models.map_or_else(
+                || self.composer_model_label(selection),
+                |choices| choices.label(self, false),
+            );
+            let unavailable = models.map_or_else(
+                || self.unavailable_model(selection),
+                |choices| choices.selections.iter().any(|s| self.unavailable_model(s)),
+            );
+            let effort = if models.is_some() {
+                String::new()
+            } else {
+                self.effort_label(selection)
+            };
             // At phone widths drop the permission caption before cutting off
             // the model. Keep the glyph until the whole mode block overflows.
             let (show_label, overflow) = if phone {
@@ -1034,7 +1047,25 @@ impl Workspace {
                     &self.model_bounds,
                     self.menu == Some(Menu::Models),
                 ))
-                .child(self.provider_badge(&selection.provider, provider_icon(&selection.provider)))
+                .map(|button| {
+                    if let Some(models) = models {
+                        let mut badges = row().flex_none();
+                        for (i, other) in models.selections.iter().take(3).enumerate() {
+                            badges = badges.child(row().when(i != 0, |r| r.ml(px(-5.))).child(
+                                self.provider_badge(
+                                    &other.provider,
+                                    provider_icon(&other.provider),
+                                ),
+                            ));
+                        }
+                        button.child(badges)
+                    } else {
+                        button.child(self.provider_badge(
+                            &selection.provider,
+                            provider_icon(&selection.provider),
+                        ))
+                    }
+                })
                 .when(resting, |s| s.text_color(self.dim()))
                 .hover(move |s| {
                     if resting {
@@ -1083,9 +1114,18 @@ impl Workspace {
                         )
                     };
                 }
-                if !unavailable {
+                if !unavailable && models.is_none() {
                     model_button = model_button.children(self.model_trait_icons(selection));
                 }
+            }
+            if let Some(models) = models {
+                model_button = self.with_hint(
+                    model_button,
+                    "draft-model-list",
+                    models.label(self, true),
+                    true,
+                    cx,
+                );
             }
             controls = controls.child(model_button);
             if !fresh && self.show_permission_chip(thread, selection) {
@@ -1211,7 +1251,11 @@ impl Workspace {
                     continue;
                 }
                 MessageLink::Thread(id, label) => {
-                    chips.push((span, self.thread_badge(id, label.into())));
+                    chips.push((span, self.thread_badge(id, label.into(), cx)));
+                    continue;
+                }
+                MessageLink::Machine(id, label) => {
+                    chips.push((span, self.machine_badge(id, label.into(), cx)));
                     continue;
                 }
                 MessageLink::Image(_, name) => ("image", name, 0x00bbba),
@@ -1345,6 +1389,24 @@ impl Workspace {
         send_size: Pixels,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if self.disconnected || !self.can_operate_threads() {
+            let label = if self.disconnected {
+                "Environment disconnected"
+            } else {
+                "This connection cannot change threads."
+            };
+            let button = row()
+                .id("disabled-send")
+                .aria_label(label)
+                .size(send_size)
+                .flex_none()
+                .rounded_full()
+                .justify_center()
+                .bg(self.scheme_color("accent", rgb(0x346bf1)))
+                .opacity(0.48)
+                .child(send_arrow().text_color(rgb(0xffffff)));
+            return action_hint(button, label).into_any_element();
+        }
         if self.queue.editing(thread.id).is_some() {
             return self.queued_save_button(thread, empty, send_size, cx);
         }
@@ -1410,7 +1472,7 @@ impl Workspace {
             && self
                 .questions
                 .get(&thread.id)
-                .is_some_and(Question::is_approval)
+                .is_some_and(Question::can_redirect)
         {
             (
                 Act::Steer,
@@ -1443,6 +1505,8 @@ impl Workspace {
             // no active hover tooltip when disabled due to an empty composer.
             let hint = if submit {
                 tip
+            } else if self.status.missing {
+                "Workspace folder missing"
             } else {
                 "Environment disconnected"
             };
@@ -1558,9 +1622,7 @@ impl Workspace {
                 .text_color(self.dim())
                 .size(px(if compact { 12. } else { 16. })),
         )
-        .when(label, |s| {
-            s.child(self.desktop_label(permission.label()))
-        })
+        .when(label, |s| s.child(self.desktop_label(permission.label())))
         .aria_label("Permissions")
         .aria_description(description)
     }
@@ -1608,7 +1670,7 @@ impl Workspace {
             strip = strip.child(self.with_hint(trigger, "draft-host", label, true, cx));
         }
         if let Some(id) = thread.project
-            && (!self.status.branch.is_empty() || thread.planned_worktree.is_some())
+            && (!self.status.branch.is_empty() || self.draft_worktree_plan(thread).is_some())
         {
             let worktree = self
                 .state
@@ -1616,7 +1678,7 @@ impl Workspace {
                 .iter()
                 .any(|p| p.id == id && p.path != thread.cwd);
             let menu = self.workspace_menu(thread);
-            let (glyph, name) = if thread.planned_worktree.is_some() {
+            let (glyph, name) = if self.draft_worktree_plan(thread).is_some() {
                 ("folder-git-2", "New worktree")
             } else if worktree {
                 ("folder-git", "Current worktree")
@@ -1624,26 +1686,37 @@ impl Workspace {
                 ("folder", "Current checkout")
             };
             let key = self.binding("composer.workspace");
-            let hint = if key.is_empty() || !thread.unsent {
+            let forced = self.has_multiple_models();
+            let hint = if forced {
+                "Each model starts in its own worktree.".to_owned()
+            } else if key.is_empty() || !thread.unsent {
                 name.to_owned()
             } else {
                 format!("{name} · {}", shortcuts::label(key))
             };
-            let trigger = self
-                .button_base("workspace", Act::Menu(menu), cx)
-                .track_focus(&self.area_focus.navigation["workspace"])
-                .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
-                .relative()
-                .child(capture_bounds(&self.workspace_bounds))
-                .h(px(24.))
-                .font_weight(FontWeight::NORMAL)
-                .gap(px(6.))
-                .hover(move |s| s.bg(hover))
-                .when(self.menu == Some(menu), |s| s.bg(hover))
-                .child(icon(glyph).size(px(12.)))
-                .when(width > 320. && (hosts.is_empty() || width > 530.), |s| {
-                    s.child(self.desktop_label(name))
-                });
+            let trigger = if forced {
+                row()
+                    .id("workspace")
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .text_color(self.dim())
+                    .opacity(0.7)
+            } else {
+                self.button_base("workspace", Act::Menu(menu), cx)
+                    .track_focus(&self.area_focus.navigation["workspace"])
+                    .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                    .hover(move |s| s.bg(hover))
+            }
+            .relative()
+            .child(capture_bounds(&self.workspace_bounds))
+            .h(px(24.))
+            .font_weight(FontWeight::NORMAL)
+            .gap(px(6.))
+            .when(self.menu == Some(menu), |s| s.bg(hover))
+            .child(icon(glyph).size(px(12.)))
+            .when(width > 320. && (hosts.is_empty() || width > 530.), |s| {
+                s.child(self.desktop_label(name))
+            });
             strip = strip.child(self.with_hint(trigger, "workspace", hint, true, cx));
         }
         // Below the composer surface's 36rem breakpoint, the branch stays
@@ -1751,7 +1824,7 @@ impl Workspace {
         let mut controls = Vec::with_capacity(9);
         let selection = self.composer_selection();
         let ready = self.has_composer_model(t, selection);
-        let show_model = ready || self.retained_unavailable_model(t);
+        let show_model = ready || self.has_multiple_models() || self.retained_unavailable_model(t);
         let width = unscale_px(self.composer_bounds.get().size.width);
         if show_model || !(234.0..264.).contains(&width) {
             controls.push((&nav["paperclip"], Act::Menu(Menu::Attachments)));
@@ -1781,8 +1854,12 @@ impl Workspace {
         if self.draft_hosts(cx).iter().any(|h| h.current) {
             controls.push((&nav["draft-host"], Act::Menu(Menu::DraftHost)));
         }
-        if t.project.is_some() && (!self.status.branch.is_empty() || t.planned_worktree.is_some()) {
-            controls.push((&nav["workspace"], Act::Menu(self.workspace_menu(t))));
+        if t.project.is_some()
+            && (!self.status.branch.is_empty() || self.draft_worktree_plan(t).is_some())
+        {
+            if !self.has_multiple_models() {
+                controls.push((&nav["workspace"], Act::Menu(self.workspace_menu(t))));
+            }
             if !self.status.branch.is_empty() {
                 controls.push((&nav["branch"], Act::Menu(Menu::Branches)));
             }

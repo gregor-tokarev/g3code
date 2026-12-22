@@ -2,6 +2,8 @@ use super::*;
 use kit::base::ElementExt as _;
 use kit::component::tooltip::Tooltip;
 
+mod answers;
+pub(super) use answers::AnswerDraft;
 mod availability;
 mod citation;
 pub(super) use citation::Citations;
@@ -23,7 +25,8 @@ mod stash;
 pub(in crate::ui) use rail::jump as jump_to_turn;
 pub(super) use stash::StashDrawer;
 mod timeline;
-pub(super) use timeline::{elapsed, link_prompt, prompt_url};
+use prompt_links::shareable as link_prompt;
+pub(super) use timeline::{elapsed, prompt_url};
 mod worktree;
 pub(super) use media::MediaPreview;
 pub(super) use worktree::Setup;
@@ -73,7 +76,7 @@ pub(super) fn hint_card(label: SharedString, cx: &App) -> Div {
         })
         .text_color(theme.foreground)
         .max_w(px(320.))
-        .child(label)
+        .child(broadcast::label(label.to_string(), cx))
 }
 
 pub(super) fn action_hint(button: Stateful<Div>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -538,7 +541,10 @@ impl Workspace {
             std::mem::discriminant(&d.status).hash(&mut h);
             d.started_at.hash(&mut h);
             d.completed_at.hash(&mut h);
-            d.result.as_deref().map(|r| (r.len(), r.as_bytes().last())).hash(&mut h);
+            d.result
+                .as_deref()
+                .map(|r| (r.len(), r.as_bytes().last()))
+                .hash(&mut h);
             d.remote
                 .as_ref()
                 .map(|r| (r.environment_id, r.name.as_str(), r.question.is_some()))
@@ -561,9 +567,9 @@ impl Workspace {
                     d.completed_at.hash(&mut h);
                     d.result.as_deref().map(str::len).hash(&mut h);
                     d.remote
-                .as_ref()
-                .map(|r| (r.environment_id, r.name.as_str(), r.question.is_some()))
-                .hash(&mut h);
+                        .as_ref()
+                        .map(|r| (r.environment_id, r.name.as_str(), r.question.is_some()))
+                        .hash(&mut h);
                 } else {
                     false.hash(&mut h);
                 }
@@ -618,6 +624,8 @@ impl Workspace {
             (now() / 60).hash(&mut h);
         }
         self.highlight.hash(&mut h);
+        self.finding_thread().hash(&mut h);
+        self.device_sidebar.enabled("broadcast-mode").hash(&mut h);
         self.highlight_line.hash(&mut h);
         self.reply_highlight.as_ref().map(|hit| hit.0).hash(&mut h);
         self.citations.fingerprint().hash(&mut h);
@@ -658,7 +666,9 @@ impl Workspace {
         }
         self.edit_menu.is_some().hash(&mut h);
         self.in_workflow_transcript().hash(&mut h);
-        self.workflow_thread_marker(thread.id).is_some().hash(&mut h);
+        self.workflow_thread_marker(thread.id)
+            .is_some()
+            .hash(&mut h);
         if let Some(hint) = &self.hint {
             true.hash(&mut h);
             hint.trigger.hash(&mut h);
@@ -666,7 +676,7 @@ impl Workspace {
         } else {
             false.hash(&mut h);
         }
-        let term_below = self.console.is_some() && !self.terminal_in_panel();
+        let term_below = self.terminal_drawer_visible();
         term_below.hash(&mut h);
         if term_below {
             f32::from(self.composer_bounds.get().size.height)
@@ -1045,9 +1055,18 @@ impl Workspace {
             }
             if let Some(q) = self.questions.get(&thread.id)
                 && !inline_approval(q)
+                && !self.answer_drafts.contains_key(&q.id)
             {
                 dock = dock.child(self.user_question(thread, q, cx));
             }
+        }
+        if !thread.extension_statuses.is_empty()
+            && !thread.conversation_locked()
+            && thread.section != Section::Archived
+            && !self.questions.contains_key(&thread.id)
+            && self.driver_for(&thread.selection.provider) == "Pi"
+        {
+            dock = dock.child(self.extension_status(thread, cx));
         }
         if thread.section == Section::Archived {
             dock = dock.child(
@@ -1070,11 +1089,18 @@ impl Workspace {
                         .child("Unarchive"),
                     ),
             );
+        } else if thread.conversation_locked() {
+            dock = dock.child(self.transfer_notice(thread, available, cx));
         } else if let Some(remote) = thread.delegation.as_ref().and_then(|d| d.remote.as_ref()) {
             dock = dock.child(self.linked_task_notice(thread, remote, cx));
+        } else if let Some(answer) = self.answer_composer(thread, available, cx) {
+            dock = dock.child(answer);
         } else {
             if thread.section == Section::Snoozed {
                 dock = dock.child(self.snoozed_banner(thread, cx));
+            }
+            if self.status.missing && !self.disconnected {
+                dock = dock.child(self.missing_folder_banner(thread, cx));
             }
             dock = dock
                 .children(
@@ -1089,10 +1115,13 @@ impl Workspace {
                 dock = dock.child(self.context_strip(thread, available, width < 640., cx));
             }
         }
-        if (!fresh
+        if self.disconnected && self.client.endpoint.is_some() {
+            dock = dock.child(self.disconnected_banner(cx));
+        } else if (!fresh
             || self.has_composer_model(thread, &self.selection)
             || self.retained_unavailable_model(thread))
             && thread.section != Section::Archived
+            && !thread.conversation_locked()
         {
             if let Some(alerts) = self.failure_alerts(thread, width < 640., cx) {
                 view = view.child(alerts);
@@ -1115,6 +1144,74 @@ impl Workspace {
                 }))
                 .child(dock),
         )
+    }
+
+    fn missing_folder_banner(&self, thread: &api::Thread, cx: &Context<Self>) -> Div {
+        let warning = rgb(if self.state.options.light {
+            0x915500
+        } else {
+            0xf6c761
+        });
+        let mut buttons = row().flex_wrap().gap(px(6.)).text_color(self.fg());
+        if let Some(label) = self.replacement_folder_label(thread) {
+            buttons = buttons.child(
+                self.primary("recover-folder", Act::RecoverFolder(thread.id), cx)
+                    .aria_label(label)
+                    .h(px(25.))
+                    .child(label),
+            );
+        }
+        if self.can_leave_missing(thread) {
+            buttons = buttons.child(
+                self.border_button("leave-missing", Act::LeaveMissing(thread.id), cx)
+                    .aria_label("Continue without project")
+                    .h(px(25.))
+                    .child("Continue without project"),
+            );
+        }
+        buttons = buttons.child(
+            self.button("check-workspace", Act::Work(WorkspaceAction::Status), cx)
+                .aria_label("Check again")
+                .h(px(25.))
+                .child("Check again"),
+        );
+        let path = broadcast::label(thread.cwd.display().to_string(), cx);
+        col()
+            .w_full()
+            .mb(px(8.))
+            .p(px(10.))
+            .gap(px(6.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(warning.opacity(0.35))
+            .bg(warning.opacity(0.06))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .font_weight(weight())
+                    .text_color(warning)
+                    .child(icon("folder").size(px(15.)))
+                    .child(if self.status.restore_worktree {
+                        format!(
+                            "Send a message or open a terminal to restore the worktree on {}",
+                            self.status.branch
+                        )
+                    } else {
+                        "Workspace folder missing".to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .id("missing-workspace-path")
+                    .line_clamp(3)
+                    .overflow_hidden()
+                    .text_color(self.dim())
+                    .child(path.clone())
+                    .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx)),
+            )
+            .child(buttons)
     }
 
     fn snoozed_banner(&self, thread: &api::Thread, cx: &Context<Self>) -> Stateful<Div> {
@@ -1262,7 +1359,62 @@ impl Workspace {
                         self.desktop_label(name.clone())
                     }),
             );
-        if thread.project.is_some() {
+        if self.triage_playbook(thread, cx).is_some() {
+            let machine = self.desktop_host_name(cx);
+            let version = self
+                .state
+                .triage_version
+                .as_ref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_default();
+            let command = self
+                .button_base("triage-command", Act::CopyTriage, cx)
+                .px_0()
+                .h(px(24.))
+                .gap(px(5.))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(self.dim())
+                .hover(|s| s.underline())
+                .child("or run")
+                .child(
+                    div()
+                        .font_family(self.code_font().to_owned())
+                        .text_size(px(12.))
+                        .child("g3code triage"),
+                );
+            return heading
+                .child(
+                    div()
+                        .text_size(px(size))
+                        .line_height(px(36.))
+                        .child(heading_text("What went wrong?".into())),
+                )
+                .child(
+                    row()
+                        .max_w_full()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .text_size(px(14.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(weight())
+                                .child(self.desktop_label(machine)),
+                        )
+                        .child(div().text_color(self.dim()).child(version))
+                        .child("·")
+                        .child(self.with_hint(
+                            command,
+                            "triage-command",
+                            "Copy command for a terminal".into(),
+                            false,
+                            cx,
+                        )),
+                );
+        }
+        let hero = if thread.project.is_some() {
             let project = self.with_hint(project, "pick-project", name, true, cx);
             let mut hero = if inline {
                 heading.child(
@@ -1286,38 +1438,39 @@ impl Workspace {
                     })
                     .child(project.text_size(px(16.)))
             };
-            if self.state.scratch_workspace_root.is_none() {
-                return hero;
-            }
-            let shortcut = self.binding("chat.newWithoutProject");
-            hero = hero.child(
-                self.button_base(
-                    "without-project",
-                    Act::Request(Request::Edit(thread.id, Edit::Move(None))),
-                    cx,
-                )
-                .h(px(20.))
-                .my(px(2.))
-                .px_0()
-                .track_focus(&self.area_focus.navigation["without-project"])
-                .when(
-                    self.area_focus.keyboard_hint == Some("without-project"),
-                    |s| s.rounded(px(0.)).shadow(self.inset_focus_ring(0.)),
-                )
-                .text_color(self.dim())
-                .font_weight(FontWeight::NORMAL)
-                .hover(|s| s.underline())
-                .when(!shortcut.is_empty(), |button| {
-                    self.with_hint(
-                        button,
+            if self.state.scratch_workspace_root.is_some()
+                && !(self.groups_enabled() && thread.group.is_some())
+            {
+                let shortcut = self.binding("chat.newWithoutProject");
+                hero = hero.child(
+                    self.button_base(
                         "without-project",
-                        shortcuts::label(shortcut),
-                        false,
+                        Act::Request(Request::Edit(thread.id, Edit::Move(None))),
                         cx,
                     )
-                })
-                .child(self.desktop_label(self.tr("or start without a project"))),
-            );
+                    .h(px(20.))
+                    .my(px(2.))
+                    .px_0()
+                    .track_focus(&self.area_focus.navigation["without-project"])
+                    .when(
+                        self.area_focus.keyboard_hint == Some("without-project"),
+                        |s| s.rounded(px(0.)).shadow(self.inset_focus_ring(0.)),
+                    )
+                    .text_color(self.dim())
+                    .font_weight(FontWeight::NORMAL)
+                    .hover(|s| s.underline())
+                    .when(!shortcut.is_empty(), |button| {
+                        self.with_hint(
+                            button,
+                            "without-project",
+                            shortcuts::label(shortcut),
+                            false,
+                            cx,
+                        )
+                    })
+                    .child(self.desktop_label(self.tr("or start without a project"))),
+                );
+            }
             hero
         } else {
             heading
@@ -1328,19 +1481,30 @@ impl Workspace {
                         .child(heading_text(self.tr("What should we work on?").to_string())),
                 )
                 .child(project)
-        }
+        };
+        hero.when_some(
+            thread.group.as_ref().filter(|_| self.groups_enabled()),
+            |r, group| {
+                r.child(
+                    row()
+                        .max_w_full()
+                        .gap(px(6.))
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .text_color(self.dim())
+                        .child(icon("list-tree").size(px(14.)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("In group {}", group.name)),
+                        ),
+                )
+            },
+        )
     }
 }
 
-// Some Codex command requests allow only a subset of the ordinary decisions.
-// Redirect needs both Allow once and Decline, while this row can show a subset.
 pub(super) fn inline_approval(q: &Question) -> bool {
-    !q.choices.is_empty()
-        && q.choices.iter().all(|label| {
-            matches!(
-                label.as_str(),
-                "Allow once" | "Decline" | "Cancel" | "Always allow this session"
-            )
-        })
-        && q.choices.iter().any(|label| label != "Cancel")
+    q.is_approval()
 }

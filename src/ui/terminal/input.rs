@@ -11,8 +11,32 @@ pub(super) fn cursor(code: char, application: bool) -> String {
     }
 }
 
-pub(super) fn key(k: &Keystroke, application: bool) -> String {
+pub(super) fn key(k: &Keystroke, screen: &vt100::Screen) -> String {
+    let application = screen.application_cursor();
     let mods = &k.modifiers;
+    // Let the shell redraw its own prompt and pending input on clear.
+    // Full-screen programs keep their normal cursor navigation.
+    if !mods.shift && !mods.control {
+        if !screen.alternate_screen() && !mods.platform && mods.alt {
+            match k.key.as_str() {
+                "left" => return "\x1bb".into(),
+                "right" => return "\x1bf".into(),
+                _ => {}
+            }
+        }
+        if cfg!(target_os = "macos") && mods.platform && !mods.alt {
+            match k.key.as_str() {
+                "k" => return "\x0c".into(),
+                "backspace" => return "\x15".into(),
+                "left" if !screen.alternate_screen() => return "\x01".into(),
+                "right" if !screen.alternate_screen() => return "\x05".into(),
+                _ => {}
+            }
+        }
+    }
+    if mods.platform {
+        return String::new();
+    }
     let ctrl = mods.control;
     let alt = mods.alt && !cfg!(target_os = "macos");
     let modifier = 1 + u8::from(mods.shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);

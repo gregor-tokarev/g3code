@@ -3,6 +3,7 @@ mod context;
 mod emulator;
 mod input;
 mod screen;
+mod search;
 mod tabs;
 use screen::{CellPosition, Metrics};
 
@@ -37,9 +38,8 @@ struct SavedTerminalTab {
     cols: u16,
 }
 
-static SAVED_LAYOUT: std::sync::OnceLock<
-    std::sync::Mutex<Option<(PathBuf, SavedTerminalLayout)>>,
-> = std::sync::OnceLock::new();
+static SAVED_LAYOUT: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, SavedTerminalLayout)>>> =
+    std::sync::OnceLock::new();
 
 fn read_terminal_layout(path: &std::path::Path) -> SavedTerminalLayout {
     std::fs::read(path)
@@ -100,6 +100,7 @@ fn store_terminal_layout(dir: &std::path::Path, layout: &SavedTerminalLayout) {
 
 #[derive(Default)]
 pub(super) struct TerminalState {
+    pub(super) empty_drawer: Option<Id>,
     pub(super) height: Option<f32>,
     pub(super) resizing: bool,
     pub(super) drag_offset: f32,
@@ -294,6 +295,7 @@ pub(super) struct Console {
     pub process: Option<String>,
     pub parser: vt100::Parser<emulator::Modes>,
     pub end: u64,
+    find: Option<search::TerminalFind>,
     wheel_remainder: f64,
     number: usize,
     pub(super) group: Id,
@@ -321,34 +323,33 @@ impl Console {
             .filter(|t| t.thread == thread)
             .map(|t| t.number)
             .collect();
-        let (number, rows, cols, group, stacked, in_panel, reattached) = if let Some(tab) =
-            saved_tab
-        {
-            let number = if tab.number > 0 && !used.contains(&tab.number) {
-                tab.number
+        let (number, rows, cols, group, stacked, in_panel, reattached) =
+            if let Some(tab) = saved_tab {
+                let number = if tab.number > 0 && !used.contains(&tab.number) {
+                    tab.number
+                } else {
+                    (1..).find(|n| !used.contains(n)).unwrap()
+                };
+                (
+                    number,
+                    tab.rows.clamp(2, 500),
+                    tab.cols.clamp(2, 1000),
+                    tab.group,
+                    tab.stacked,
+                    tab.in_panel,
+                    true,
+                )
             } else {
-                (1..).find(|n| !used.contains(n)).unwrap()
-            };
-            (
-                number,
-                tab.rows.clamp(2, 500),
-                tab.cols.clamp(2, 1000),
-                tab.group,
-                tab.stacked,
-                tab.in_panel,
-                true,
-            )
-        } else {
-            if let Some(st) = saved_thread {
-                for tab in &st.tabs {
-                    if tab.number > 0 {
-                        used.insert(tab.number);
+                if let Some(st) = saved_thread {
+                    for tab in &st.tabs {
+                        if tab.number > 0 {
+                            used.insert(tab.number);
+                        }
                     }
                 }
-            }
-            let number = (1..).find(|n| !used.contains(n)).unwrap();
-            (number, 13, 80, id, false, false, false)
-        };
+                let number = (1..).find(|n| !used.contains(n)).unwrap();
+                (number, 13, 80, id, false, false, false)
+            };
         Self {
             id,
             thread,
@@ -361,6 +362,7 @@ impl Console {
                 Default::default(),
             ),
             end: 0,
+            find: None,
             wheel_remainder: 0.,
             group,
             stacked,
@@ -537,7 +539,11 @@ fn color(c: vt100::Color, default: Rgba) -> Rgba {
 }
 impl Workspace {
     pub(in crate::ui) fn sync_terminal_layout(&mut self) {
-        let dir = self.client.recovery_dir.parent().map(std::path::Path::to_path_buf);
+        let dir = self
+            .client
+            .recovery_dir
+            .parent()
+            .map(std::path::Path::to_path_buf);
         if !self.terminal_state.layout_loaded
             && let Some(dir) = &dir
         {
@@ -569,9 +575,9 @@ impl Workspace {
                         let active = saved
                             .and_then(|s| s.active)
                             .filter(|id| {
-                                self.consoles.iter().any(|c| {
-                                    c.id == *id && c.thread == thread && !c.in_panel
-                                })
+                                self.consoles
+                                    .iter()
+                                    .any(|c| c.id == *id && c.thread == thread && !c.in_panel)
                             })
                             .or_else(|| {
                                 self.consoles
@@ -652,7 +658,12 @@ impl Workspace {
     }
 
     fn persist_terminal_layout(&mut self) {
-        let Some(dir) = self.client.recovery_dir.parent().map(std::path::Path::to_path_buf) else {
+        let Some(dir) = self
+            .client
+            .recovery_dir
+            .parent()
+            .map(std::path::Path::to_path_buf)
+        else {
             return;
         };
         let mut layout = self.terminal_state.saved_layout.clone();
@@ -778,6 +789,9 @@ impl Workspace {
         } else {
             self.console = next;
             self.terminal_state.popup = None;
+            if next.is_none() && !self.can_use_terminal() && !closed.in_panel {
+                self.terminal_state.empty_drawer = Some(closed_thread);
+            }
         }
         if !background && self.console.is_none() && self.focus.is_focused(window) {
             self.focus_composer(window, cx);
@@ -789,6 +803,17 @@ impl Workspace {
     }
     pub(super) fn terminal_in_panel(&self) -> bool {
         self.panel == Some(Panel::Terminal)
+    }
+    pub(super) fn terminal_drawer_visible(&self) -> bool {
+        !self.terminal_in_panel()
+            && (self.console.is_some()
+                || self
+                    .selected
+                    .is_some_and(|id| self.terminal_state.empty_drawer == Some(id)))
+    }
+    pub(super) fn can_use_terminal(&self) -> bool {
+        use g3_server::transport::pairing::Scope;
+        self.has_scope(Scope::TerminalUse) && self.has_scope(Scope::TerminalRead)
     }
     pub(super) fn reveal_terminal(
         &mut self,
@@ -959,6 +984,17 @@ impl Workspace {
         let Some(thread) = self.selected else {
             return;
         };
+        if !self.has_scope(g3_server::transport::pairing::Scope::TerminalRead) {
+            self.temporary_notice("This connection cannot view terminals.".into(), cx);
+            return;
+        }
+        if self.terminal_state.empty_drawer.take() == Some(thread)
+            && !new
+            && !self.terminal_in_panel()
+        {
+            self.focus_composer(window, cx);
+            return;
+        }
         self.terminal_state.selections.clear();
         let in_panel = self.terminal_in_panel();
         if !in_panel && self.near_bottom() {
@@ -988,6 +1024,14 @@ impl Workspace {
             self.console = Some(t.id);
             self.terminal_state.restored_thread = Some(thread);
             self.persist_terminal_layout();
+        } else if !self.can_use_terminal() {
+            if in_panel {
+                self.hide_panel(window, cx);
+            } else if !new {
+                self.terminal_state.empty_drawer = Some(thread);
+                self.request(Request::Terminals(thread));
+            }
+            return;
         } else {
             let id = Id::new_v4();
             match self.client.send(Request::Terminal(
@@ -1017,6 +1061,9 @@ impl Workspace {
         self.focus.focus(window, cx);
     }
     pub(super) fn write_terminal(&mut self, bytes: Vec<u8>) {
+        if !self.can_use_terminal() {
+            return;
+        }
         if let (Some(t), Some(id)) = (self.selected, self.console) {
             self.request(Request::Terminal(t, id, TerminalAction::Write(bytes)));
         }
@@ -1049,7 +1096,7 @@ impl Workspace {
             });
             return;
         }
-        let value = input::key(k, screen.application_cursor());
+        let value = input::key(k, screen);
         if !value.is_empty() {
             screen.set_scrollback(0);
             self.write_terminal(value.into_bytes());
@@ -1075,18 +1122,49 @@ impl Workspace {
     }
 
     pub(super) fn terminal_view(&mut self, window: &Window, cx: &Context<Self>) -> Div {
+        let interactive = self.can_use_terminal();
         let Some(active) = self.console else {
+            let create = if interactive {
+                self.border_button("create-terminal", Act::NewTerminal, cx)
+            } else {
+                row()
+                    .id("terminal-disabled")
+                    .aria_label("New terminal (read-only)")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .gap(px(5.))
+                    .border_1()
+                    .border_color(self.edge())
+                    .opacity(0.5)
+            };
             return col()
-                .flex_1()
+                .relative()
+                .when(self.terminal_in_panel(), |s| s.flex_1())
+                .when(!self.terminal_in_panel(), |s| {
+                    s.flex_none()
+                        .h(px(self.terminal_height(window)))
+                        .border_t_1()
+                        .border_color(self.edge())
+                        .child(
+                            self.button("hide-empty-terminal", Act::Terminal, cx)
+                                .absolute()
+                                .top(px(6.))
+                                .right(px(6.))
+                                .size(px(24.))
+                                .aria_label("Hide terminal")
+                                .child(icon("x").size(px(14.))),
+                        )
+                })
                 .justify_center()
                 .items_center()
                 .gap(px(12.))
-                .child(muted_label("No terminals open"))
-                .child(
-                    self.border_button("create-terminal", Act::NewTerminal, cx)
-                        .child(icon("plus"))
-                        .child("New terminal"),
-                );
+                .child(muted_label(if interactive {
+                    "No terminals open"
+                } else {
+                    "No terminal sessions for this thread yet."
+                }))
+                .child(create.child(icon("plus")).child("New terminal"));
         };
         let in_panel = self.terminal_in_panel();
         let groups = self.terminal_groups();
@@ -1196,9 +1274,14 @@ impl Workspace {
                 && term.created_at.elapsed() < std::time::Duration::from_millis(250);
             if !waiting_scrollback && term.parser.screen().size() != (rows, cols) {
                 term.resize(rows, cols);
-                let req =
-                    Request::Terminal(term.thread, term.id, TerminalAction::Resize { rows, cols });
-                self.request(req);
+                if interactive {
+                    let req = Request::Terminal(
+                        term.thread,
+                        term.id,
+                        TerminalAction::Resize { rows, cols },
+                    );
+                    self.request(req);
+                }
                 self.terminal_state.selections.remove(id);
                 resized_any = true;
             }
@@ -1267,7 +1350,11 @@ impl Workspace {
             shell = shell
                 .child(div().w(px(6.)))
                 .child(self.terminal_tabs(&groups, active, split, window, cx));
-        } else {
+        } else if !self
+            .consoles
+            .iter()
+            .any(|term| term.id == active && term.find.is_some())
+        {
             shell = shell.child(
                 row()
                     .absolute()

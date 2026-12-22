@@ -6,12 +6,14 @@ mod generators;
 mod review;
 pub(crate) use review::provider_reviews;
 pub use review::{
-    AssistantQuote, MessageLink, ReplyTo, ReviewNote, TerminalExcerpt, assistant_quotes,
-    markdown_code_ranges, message_links, prompt_label, readable_reviews, reviews,
+    AssistantQuote, MessageLink, ReplyTo, ReviewNote, TerminalExcerpt, ThreadReference,
+    assistant_quotes, markdown_code_ranges, message_links, prompt_label, readable_reviews, reviews,
 };
 mod workflows;
 pub use workflows::*;
+mod attachments;
 mod goals;
+pub use attachments::*;
 pub use generators::*;
 pub use goals::{GoalStatus, ProviderCommand, ThreadGoal};
 
@@ -297,6 +299,12 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn thread_groups_enabled(&self) -> bool {
+        self.preferences
+            .get("thread-groups")
+            .is_some_and(|v| v == "true")
+    }
+
     pub fn auto_pull_seconds(&self) -> u64 {
         let preset = match self.project_setting(None, "background-activity") {
             Some("Battery saver") => 0,
@@ -348,7 +356,7 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Section {
     Pinned,
     #[default]
@@ -362,6 +370,9 @@ pub enum Section {
 pub struct TurnCheckpoint {
     #[serde(default)]
     pub can_rollback: bool,
+    /// A path may still exist after switching the underlying branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub turn: Id,
     pub completed: i64,
     pub number: usize,
@@ -426,11 +437,97 @@ pub struct Delegation {
     pub remote: Option<RemoteTask>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum GroupIcon {
+    Lucide(String, usize),
+    Emoji(String),
+    Monogram(String, usize),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ThreadGroup {
+    pub id: Id,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<GroupIcon>,
+}
+
+/// One row of a sidebar drop. Different hosts share the same ordering space.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadPlacement {
+    pub id: Id,
+    pub from: Section,
+    pub expected: Option<ThreadGroup>,
+    pub section: Section,
+    pub group: Option<ThreadGroup>,
+    pub order: Vec<u8>,
+    pub member_order: Option<Vec<u8>>,
+}
+
+/// Choose a key strictly between adjacent positions without renumbering the list.
+/// The empty slice on either side denotes the edge of the list.
+pub fn sidebar_key_between(lower: &[u8], mut upper: &[u8]) -> Vec<u8> {
+    let mut key = Vec::new();
+    for i in 0.. {
+        let low = lower.get(i).copied().unwrap_or(0) as u16;
+        let high = upper.get(i).map_or(256, |n| *n as u16);
+        if high > low + 1 {
+            key.push(((low + high) / 2) as u8);
+            break;
+        }
+        key.push(low as u8);
+        if high > low {
+            upper = &[];
+        }
+    }
+    key
+}
+
+/// Reserve space above manually placed Active rows for new and returning
+/// conversations. Split a block around its midpoint so each extra byte can
+/// accommodate many more rows, even when two existing positions are close.
+pub fn sidebar_keys(
+    section: Section,
+    lower: &[u8],
+    upper: &[u8],
+    count: usize,
+) -> Option<Vec<Vec<u8>>> {
+    fn fill(rows: &mut [Vec<u8>], lower: &[u8], upper: &[u8]) -> Option<()> {
+        let (left, right) = rows.split_at_mut(rows.len() / 2);
+        if let Some((mid, right)) = right.split_first_mut() {
+            *mid = sidebar_key_between(lower, upper);
+            if mid.len() > 256 {
+                return None;
+            }
+            fill(left, lower, mid)?;
+            fill(right, mid, upper)?;
+        }
+        Some(())
+    }
+    if !upper.is_empty() && lower >= upper {
+        return None;
+    }
+    let now = (!chrono::Utc::now().timestamp_millis()).to_be_bytes();
+    let lower = if section == Section::Active
+        && lower.is_empty()
+        && (upper.is_empty() || now.as_slice() < upper)
+    {
+        &now
+    } else {
+        lower
+    };
+    let mut keys = vec![Vec::new(); count];
+    fill(&mut keys, lower, upper)?;
+    Some(keys)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thread {
     /// Orders direct replies and broadcasts for this thread within a server session.
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<ThreadTransfer>,
     pub id: Id,
     pub project: Option<Id>,
     pub cwd: PathBuf,
@@ -443,6 +540,11 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_worktree: Option<WorktreePlan>,
     pub never_settle: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<ThreadGroup>,
+    /// Group order is independent of recent activity and the thread's individual pin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_order: Option<Vec<u8>>,
     pub section: Section,
     /// Snooze temporarily hides the underlying shelf. Older saved snoozes
     /// didn't retain it and wake into the active list.
@@ -456,6 +558,9 @@ pub struct Thread {
     /// Inbox order after restoring a thread. Its displayed message age stays unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returned_at_ms: Option<i64>,
+    /// Stable sidebar anchor. Editing a title or finishing a turn cannot reorder a group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     pub updated: i64,
     /// Project activity is based on what the person sent. Imports, provider
     /// replies and agent-authored prompts have independent timestamps.
@@ -470,6 +575,9 @@ pub struct Thread {
     pub last_error: Option<bool>,
     /// Imports and cancelled runs have no completed provider turn to mark unread.
     pub has_completed_run: Option<bool>,
+    /// None on hosts that still store manual marks in preferences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<bool>,
     pub selection: Selection,
     pub running: bool,
     pub active_turn: Option<Id>,
@@ -482,6 +590,9 @@ pub struct Thread {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_file_rewind: Option<Id>,
     pub sessions: BTreeMap<String, String>,
+    /// The current provider's compact status display, keyed by extension.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extension_statuses: BTreeMap<String, String>,
     /// Startup notice eligible for a manual retry in the same checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_retry: Option<Id>,
@@ -512,6 +623,43 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub fn conversation_locked(&self) -> bool {
+        matches!(
+            self.transfer,
+            Some(
+                ThreadTransfer::Sending { .. }
+                    | ThreadTransfer::Moved { .. }
+                    | ThreadTransfer::Received {
+                        needs_review: true,
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// Imported chats can have a newer file modification time than their
+    /// conversation. Only live runs add activity beyond the last prompt.
+    pub fn activity_at(&self) -> i64 {
+        let sent = self.latest_user_at.unwrap_or(self.updated);
+        let sent = if matches!(self.transfer, Some(ThreadTransfer::Received { .. })) {
+            sent.max(self.created_at_ms.unwrap_or_default() / 1000)
+        } else {
+            sent
+        };
+        if self.latest_turn.is_some() {
+            sent.max(self.updated)
+        } else {
+            sent
+        }
+    }
+
+    pub fn can_mark_read(&self) -> bool {
+        !self.unsent
+            && !self.running
+            && self.section != Section::Archived
+            && self.has_completed_run == Some(true)
+    }
+
     /// A steered follow-up shares its originating turn's snapshot.
     pub fn rollback_turns(&self, history: &[Message], key: Id) -> Option<Vec<Id>> {
         let start = history.iter().position(|m| {
@@ -531,6 +679,19 @@ impl Thread {
             turns.push(message.id);
         }
         Some(turns)
+    }
+
+    pub fn rollback_matches_branch(&self, turns: &[Id], branch: &str) -> bool {
+        // Older checkpoints only recorded a path. It may now point at a
+        // different branch. Keep messages-only rewind available in that case.
+        self.project.is_none()
+            || (!branch.is_empty()
+                && self
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .take(turns.len())
+                    .all(|c| c.branch.as_deref() == Some(branch)))
     }
 
     pub fn review_turn(&self) -> Option<Id> {
@@ -583,8 +744,8 @@ impl Thread {
         };
         key.clone().unwrap_or_else(|| {
             let time = self
-                .updated
-                .saturating_mul(1000)
+                .created_at_ms
+                .unwrap_or_else(|| self.updated.saturating_mul(1000))
                 .max(self.returned_at_ms.unwrap_or_default());
             let mut order = (!time).to_be_bytes().to_vec();
             order.extend_from_slice(self.id.as_bytes());
@@ -626,6 +787,7 @@ impl Thread {
         self.limit_resume = None;
         self.startup_retry = None;
         self.sessions.clear();
+        self.extension_statuses.clear();
         self.agent_tasks.clear();
         self.goal = None;
         self.context_window = None;
@@ -714,9 +876,45 @@ impl PullAction {
 }
 
 impl Question {
+    pub fn allows_text(&self) -> bool {
+        !matches!(self.input, Some(QuestionInput::Choice))
+    }
+
+    pub fn attachment_limit(&self) -> usize {
+        self.form().map_or(0, |form| form.remaining.min(100))
+    }
+
+    pub fn form(&self) -> Option<&QuestionForm> {
+        if let Some(QuestionInput::Text(form)) = &self.input {
+            Some(form)
+        } else {
+            None
+        }
+    }
+
+    pub fn allows_empty(&self) -> bool {
+        self.form().is_some_and(|form| form.allow_empty)
+    }
+
     pub fn is_approval(&self) -> bool {
-        self.choices.first().is_some_and(|s| s == "Allow once")
-            && self.choices.iter().any(|s| s == "Decline")
+        matches!(self.input, None | Some(QuestionInput::Choice))
+            && !self.choices.is_empty()
+            && self.choices.iter().all(|label| {
+                matches!(
+                    label.as_str(),
+                    "Allow once" | "Decline" | "Cancel" | "Always allow this session"
+                )
+            })
+            && self.choices.iter().any(|s| s != "Cancel")
+    }
+
+    pub fn can_redirect(&self) -> bool {
+        self.is_approval() && self.choices.iter().any(|s| s == "Decline")
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|end| tokio::time::Instant::now() >= end)
     }
 }
 
@@ -823,27 +1021,57 @@ impl LinkedPull {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    /// Informational subset of output. Never add it to the token total.
+    #[serde(default)]
+    pub reasoning: u64,
     pub cached: u64,
     pub cache_write: u64,
+    /// One-hour writes are already included in cache_write.
+    pub cache_write_hour: u64,
 }
 
 impl Usage {
     pub fn accumulate(&mut self, other: Self) {
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
         self.cached = self.cached.saturating_add(other.cached);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_write_hour = self.cache_write_hour.saturating_add(other.cache_write_hour);
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageSpeed {
+    #[default]
+    Standard,
+    Fast,
+    Ultrafast,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageSample {
+    pub calls: u64,
+    pub speed: UsageSpeed,
+    /// The same imported session can appear in several projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_session: Option<Id>,
+    /// Non-reversible attribution for a native sample, even after /clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session: Option<Id>,
     pub timestamp: i64,
     pub provider: String,
     pub model: String,
     pub usage: Usage,
     pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UsageHistory {
+    pub samples: Vec<UsageSample>,
+    pub notices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -852,8 +1080,49 @@ pub struct PromptSuggestion {
     pub text: String,
 }
 
+/// Only the machine category is shared. Hardware names stay on the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MachineKind {
+    Server,
+    Cloud,
+    Linux,
+    Desktop,
+    Laptop,
+    MacMini,
+    MacStudio,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Stable per server data directory. Older servers cannot accept a move.
+    #[serde(default)]
+    pub environment_id: Id,
+    #[serde(default)]
+    pub multiple_models: bool,
+    #[serde(default)]
+    pub thread_transcripts: bool,
+    #[serde(default)]
+    pub model_prices: bool,
+    /// Present on hosts supporting opt-in session file accounting. Each
+    /// permission has its own revision so stale scans cannot repopulate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_history: Option<BTreeMap<String, Id>>,
+    /// A read-only desktop may browse a registered project before there
+    /// is a thread on the server.
+    #[serde(default)]
+    pub project_view: bool,
+    #[serde(default)]
+    pub file_uploads: bool,
+    #[serde(default)]
+    pub direct_upload_bytes: usize,
+    #[serde(default)]
+    pub triage_version: Option<String>,
+    #[serde(default)]
+    pub thread_groups: bool,
     #[serde(default)]
     pub live_turn_diff: bool,
     #[serde(default)]
@@ -873,6 +1142,8 @@ pub struct Snapshot {
     pub exhausted_until: BTreeMap<String, i64>,
     #[serde(default)]
     pub machine: String,
+    #[serde(default)]
+    pub machine_kind: MachineKind,
     #[serde(default)]
     pub server_os: String,
     #[serde(default)]
@@ -949,6 +1220,9 @@ pub struct ModelControls {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderHealth {
+    /// Slash commands reported by the provider, without any local source paths.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<String, String>,
     pub checked_at: i64,
     pub checking: bool,
     pub auth_unknown: bool,
@@ -973,6 +1247,10 @@ pub struct ProviderHealth {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Provider {
+    /// The stock driver has no private launch settings. A legacy server never
+    /// advertises this, so its clients continue to pick numbered instance IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfigured: bool,
     #[serde(default)]
     pub health: ProviderHealth,
     pub name: String,
@@ -1120,8 +1398,63 @@ pub struct HtmlRender {
     pub html: String,
 }
 
+/// Visible timeline data for an explicit cross-environment drop. Runtime
+/// sessions, approvals, unsent drafts and attachment contents are excluded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadTranscript {
+    pub thread: Id,
+    pub title: String,
+    pub updated: i64,
+    pub entries: Vec<TranscriptEntry>,
+}
+
+/// A page of visible conversation text. Positions are opaque, exclusive
+/// cursors on this machine. The page never includes files or tool output.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadRead {
+    pub thread_id: Id,
+    pub environment_id: Option<Id>,
+    pub limit: Option<u8>,
+    pub before_position: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPage {
+    pub environment_id: Id,
+    pub thread_id: Id,
+    pub title: String,
+    #[serde(default)]
+    pub working: bool,
+    pub items: Vec<ThreadItem>,
+    pub before_position: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadItem {
+    pub position: i64,
+    pub timestamp: i64,
+    pub role: Role,
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub id: Id,
+    pub role: Role,
+    pub text: String,
+    pub timestamp: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
+    /// The answer belongs to the active turn and has no independent checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Box<str>>,
     /// Imported transcript rows have no live turn or checkpoint behind them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
@@ -1147,6 +1480,8 @@ pub struct Message {
     /// Keep this separate from stdout, which may itself contain a "cwd" line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_summary: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_status: Option<ActivityStatus>,
     pub id: Id,
     pub thread: Id,
     pub role: Role,
@@ -1155,13 +1490,50 @@ pub struct Message {
     pub files: Vec<PathBuf>,
 }
 
+/// Older rows only stored a display prefix. Keep reading those rows while
+/// new providers report lifecycle separately from arbitrary tool text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityStatus {
+    Pending,
+    Completed,
+    Failed,
+    Declined,
+    Notification,
+}
+
+impl ActivityStatus {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending · ",
+            Self::Failed => "Failed · ",
+            Self::Declined => "Declined · ",
+            _ => "",
+        }
+    }
+}
+
 impl Message {
+    pub fn activity_status(&self) -> ActivityStatus {
+        self.activity_status.unwrap_or_else(|| {
+            use ActivityStatus::*;
+            if self.text.starts_with("Provider retry · ")
+                || self.text.starts_with("Subagents unavailable.")
+            {
+                return Notification;
+            }
+            [Pending, Failed, Declined]
+                .into_iter()
+                .find(|s| self.text.starts_with(s.prefix()))
+                .unwrap_or(Completed)
+        })
+    }
     pub(crate) fn user_timestamp(&self) -> Option<i64> {
         (matches!(self.role, Role::User) && !self.agent_origin).then_some(self.timestamp)
     }
 
     pub fn new(thread: Id, role: Role, text: impl Into<String>) -> Self {
         Self {
+            question: None,
             id: Id::new_v4(),
             thread,
             imported: false,
@@ -1171,6 +1543,7 @@ impl Message {
             resumed_from: None,
             interrupted_prompt: None,
             approval_summary: None,
+            activity_status: None,
             html: None,
             role,
             text: text.into(),
@@ -1184,8 +1557,19 @@ pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+pub const MESSAGE_LIMIT: usize = 120_000;
+
+/// Match the composer and JavaScript's length for astral Unicode characters.
+pub fn fits_message(text: &str) -> bool {
+    text.len() <= MESSAGE_LIMIT || text.encode_utf16().nth(MESSAGE_LIMIT).is_none()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
+    /// The desktop supplies only visible, resolved references on submission.
+    /// Replaying a Markdown marker or an old message grants no access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable_threads: Vec<ThreadReference>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_origin: bool,
     #[serde(default = "Id::new_v4")]
@@ -1235,6 +1619,16 @@ impl Prompt {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Edit {
+    ConfigureModel {
+        revision: u64,
+        selection: Box<Selection>,
+    },
+    LeaveMissing(PathBuf),
+    AdoptThread,
+    SetUnread {
+        turn: Option<Id>,
+        unread: bool,
+    },
     CloseUnusedSideChat,
     UnlinkPull(String),
     RegenerateTitle,
@@ -1412,6 +1806,21 @@ pub struct WorktreePlan {
     pub from_remote: bool,
 }
 
+/// One new conversation and checkout per model. The draft's original paths
+/// let the server compare the saved draft even when images were resized.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelBatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable_threads: Vec<ThreadReference>,
+    pub project: Id,
+    pub group: Option<ThreadGroup>,
+    pub worktree: WorktreeRequest,
+    pub selections: Vec<Selection>,
+    pub text: String,
+    pub files: Vec<PathBuf>,
+    pub draft_files: Vec<PathBuf>,
+}
+
 /// Older clients send just a branch name and always start at local HEAD.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -1423,6 +1832,10 @@ pub enum WorktreeRequest {
         directory: String,
         from_remote: bool,
         base_branch: String,
+        /// Only explicit CLI bases may resolve to a tag or a commit. A
+        /// branch chosen in the desktop must still exist when submitted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_revision: bool,
         #[serde(default)]
         start_ref: Option<String>,
         #[serde(default)]
@@ -1486,8 +1899,46 @@ pub struct LocalRef {
     pub is_default: bool,
 }
 
+impl WorkspaceAction {
+    /// The device can supply a draft id, never a workspace path or a write.
+    pub(crate) fn can_view_project(&self) -> bool {
+        use WorkspaceAction as A;
+        matches!(
+            self,
+            A::Status
+                | A::BranchSummary { .. }
+                | A::Files(_)
+                | A::Read(_)
+                | A::RecentFiles
+                | A::MentionPaths
+                | A::Find(_)
+                | A::SearchContents(..)
+                | A::Branches
+                | A::History
+                | A::CommitList
+                | A::ShowCommit(_)
+                | A::ComparisonRefs
+                | A::CommitsSince(_)
+                | A::Compare(..)
+                | A::Uncommitted(_)
+                | A::Review { .. }
+                | A::Diff(_)
+                | A::DiffIgnoringSpace(_)
+                | A::Scripts
+                | A::Skills
+                | A::SkillCatalog
+        )
+    }
+}
+
 #[derive(PartialEq, Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GitStatus {
+    /// A confirmed missing directory is distinct from an ordinary non-Git folder.
+    #[serde(default)]
+    pub missing: bool,
+    /// A managed worktree can be checked out again on an explicit send or terminal open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_worktree: bool,
     #[serde(default)]
     pub head: String,
     #[serde(default)]
@@ -1706,16 +2157,103 @@ pub struct EnvironmentLink {
     pub permission: Option<Permission>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ThreadTransfer {
+    /// Persisted before the destination can accept anything. A lost reply
+    /// must be reconciled against the destination's durable receipt.
+    Sending {
+        id: Id,
+        environment: Id,
+        label: String,
+    },
+    Moved {
+        environment: Id,
+        label: String,
+        thread: Id,
+    },
+    Received {
+        label: String,
+        needs_review: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoveProject {
+    pub id: Id,
+    pub name: String,
+    pub root: PathBuf,
+    pub repository: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoveDestination {
+    pub environment: Id,
+    pub label: String,
+    pub unavailable: Option<String>,
+    pub projects: Vec<MoveProject>,
+    pub matched: Option<Id>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum LinkRequest {
+    ReadThread(ThreadRead),
+    /// Only handled by the same-user socket. Never accepted over WebSocket or MCP.
+    Access(AccessRequest),
+    Name(Option<String>),
+    MoveOptions(Id),
+    MoveThread {
+        thread: Id,
+        revision: u64,
+        environment: Id,
+        project: Option<Id>,
+    },
+    ResolveMove(Id),
     Refresh,
     Enable(bool),
     Connect {
         address: String,
         code: String,
         permission: Option<Permission>,
+        #[serde(default)]
+        remember: bool,
     },
     Forget(Id),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum AccessRequest {
+    Pair {
+        label: String,
+        seconds: u64,
+        scopes: Vec<crate::transport::pairing::Scope>,
+        allow_reconnect: bool,
+    },
+    ListPairings,
+    RevokePairing(Id),
+    ListSessions,
+    RevokeSession(Id),
+}
+
+/// Public management data only. The ID is generated independently from the
+/// one-time code and any access granted after redemption.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessRecord {
+    pub id: Id,
+    pub label: String,
+    pub kind: String,
+    pub scopes: Vec<String>,
+    pub connected: Option<bool>,
+    pub expires_at: Option<String>,
+}
+
+/// Small, point-in-time fields for CLI listings. Do not broadcast these
+/// or load every conversation's history into the desktop snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadActivity {
+    pub item_count: i64,
+    pub agent_origin: bool,
+    pub waiting: bool,
 }
 
 // Removal is conditional on the project and conversations the user saw when
@@ -1732,6 +2270,60 @@ pub struct ProjectRemoval {
 }
 
 impl Snapshot {
+    pub fn active_history_sources(&self) -> BTreeMap<String, Id> {
+        let settings = &self.options.preferences;
+        let enabled = |key: &str, default| settings.get(key).map_or(default, |v| v == "true");
+        self.usage_history
+            .iter()
+            .flatten()
+            .filter(|(name, _)| {
+                enabled(&format!("usage.show.{name}"), false)
+                    && enabled(
+                        &format!("agent.{name}"),
+                        !enabled("agents.configured", false),
+                    )
+                    && self
+                        .providers
+                        .iter()
+                        .any(|p| p.name == **name && p.driver_name() == p.name)
+            })
+            .map(|(name, revision)| (name.clone(), *revision))
+            .collect()
+    }
+
+    /// Activating a hidden driver is a first-time setup only. A disabled or
+    /// previously used account must keep its own identity and launcher.
+    pub fn can_activate(&self, p: &Provider) -> bool {
+        let prefs = &self.options.preferences;
+        let name = &p.name;
+        p.unconfigured
+            && !p.custom
+            && !matches!(name.as_str(), "Codex" | "Claude")
+            && prefs.get("agents.configured").is_some_and(|v| v == "true")
+            && ![
+                "agent",
+                "provider-label",
+                "provider-color",
+                "provider-modified",
+            ]
+            .iter()
+            .any(|prefix| prefs.contains_key(&format!("{prefix}.{name}")))
+            && self.options.selection.provider != *name
+            && !self.threads.iter().any(|t| {
+                t.selection.provider == *name
+                    || t.sessions.contains_key(name)
+                    || t.usage_by_provider.contains_key(name)
+                    || t.queue.iter().any(|q| q.selection.provider == *name)
+                    || t.tasks
+                        .iter()
+                        .any(|task| task.prompt.selection.provider == *name)
+            })
+            && !self
+                .stash
+                .iter()
+                .any(|s| s.prompt.selection.provider == *name)
+    }
+
     pub fn project_removal(&self, id: Id) -> Option<ProjectRemoval> {
         let (name, path) = if id.is_nil() {
             let name = self
@@ -1781,6 +2373,14 @@ pub enum Request {
     RemoveUnusedWorktree(Id),
     Snapshot,
     AddProject(PathBuf),
+    /// Only repair a still-missing path. A project id updates all conversations
+    /// using its root. A detached checkout is local to the named thread.
+    RecoverWorkspace {
+        thread: Id,
+        previous: PathBuf,
+        project: Option<Id>,
+        path: String,
+    },
     ProjectSources,
     ScanHistory(Vec<String>),
     ImportHistory {
@@ -1808,6 +2408,9 @@ pub enum Request {
     Repository(Id, PathBuf, WorkspaceAction),
     /// Browse another registered project without changing the conversation checkout.
     ProjectFile(Id, Id, WorkspaceAction),
+    /// An editor on a read-only desktop has a draft ID, no server thread
+    /// and no authority to choose the filesystem root.
+    ViewProject(Id, Id, WorkspaceAction),
     /// In-process desktop navigation only. Never accept a filesystem root
     /// from a serialized command (including a local socket or paired viewer).
     #[serde(skip)]
@@ -1839,8 +2442,12 @@ pub enum Request {
     RemoveProjectAndThreads(Vec<ProjectRemoval>),
     New {
         id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         project: Option<Id>,
         selection: Selection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<ThreadGroup>,
         #[serde(default)]
         planned_worktree: Option<WorktreePlan>,
         /// Start an empty conversation in an existing project checkout.
@@ -1848,6 +2455,12 @@ pub enum Request {
         checkout_from: Option<Id>,
     },
     Edit(Id, Edit),
+    PlaceThreads(Vec<ThreadPlacement>),
+    SetThreadGroup {
+        /// Membership as seen when the menu was opened. Check the whole batch before writing.
+        threads: Vec<(Id, Option<ThreadGroup>)>,
+        group: Option<ThreadGroup>,
+    },
     Fork(Id, Id, Option<Id>),
     SideChat(
         Id,
@@ -1856,18 +2469,52 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")] String,
     ),
     History(Id),
+    InspectThread(Id),
+    ThreadActivity(Id),
+    /// Validate a CLI send against the model and permissions just displayed.
+    PostMessage {
+        thread: Id,
+        selection: Selection,
+        text: String,
+    },
+    ReadTranscript(Id),
+    PrepareTriage,
+    StageAttachment(FileUpload),
+    CancelUpload(Id),
+    ReadAttachment(StagedFile, usize),
+    AttachTranscript {
+        destination: Id,
+        source: String,
+        transcript: Box<ThreadTranscript>,
+    },
     Search(String),
     SearchMessages(String),
     Send(Id, Prompt),
     SubmitDraft(Id, Prompt),
     SubmitInWorktree(Id, Box<WorktreeRequest>, Prompt),
+    SubmitModels(Id, Box<ModelBatch>),
     CancelWorktree(Id, Id),
     Redirect(Id, Id, Prompt),
     Steer(Id, Id, String),
     SteerQueued(Id, Id, Id),
     Interrupt(Id),
     Answer(Id, Id, String),
+    AnswerWithFiles {
+        thread: Id,
+        question: Id,
+        text: String,
+        files: Vec<StagedFile>,
+    },
     Settings(Options),
+    SetUsageHistory {
+        provider: String,
+        allowed: bool,
+    },
+    ReadUsageHistory,
+    SetModelPrices {
+        previous: Option<String>,
+        prices: crate::usage_rates::Prices,
+    },
     SetActions {
         key: String,
         previous: Option<String>,
@@ -1901,6 +2548,8 @@ pub enum Request {
         value: Option<String>,
     },
     AddAgent {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        activate_builtin: bool,
         name: String,
         executable: String,
         arguments: Vec<String>,
@@ -1922,12 +2571,38 @@ pub enum Request {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Question {
+    /// Monotonic provider deadline. Only meaningful on the originating server.
+    #[serde(skip)]
+    pub(crate) deadline: Option<tokio::time::Instant>,
     #[serde(default)]
     pub turn: Id,
     pub id: Id,
     pub thread: Id,
     pub prompt: String,
     pub choices: Vec<String>,
+    /// Absent when a client is talking to an earlier server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<QuestionInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum QuestionInput {
+    Choice,
+    Private,
+    Text(QuestionForm),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestionForm {
+    pub remaining: usize,
+    pub allow_empty: bool,
+    pub multiple: bool,
+    pub header: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub initial: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub descriptions: Vec<String>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -1957,6 +2632,14 @@ pub struct MessageMatch {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
+    ThreadPage(ThreadPage),
+    PairingUrl(String, AccessRecord),
+    AccessList(Vec<AccessRecord>),
+    MoveOptions {
+        thread: Id,
+        scratch: bool,
+        destinations: Vec<MoveDestination>,
+    },
     Workflows(Box<WorkflowPage>),
     WorkflowFile {
         file: String,
@@ -1983,6 +2666,10 @@ pub enum Event {
     Snapshot(Snapshot),
     Resync(Snapshot, Vec<Question>),
     Accepted(Id),
+    /// Failed indexes refer to the original selection order.
+    SubmittedModels {
+        failed: Vec<(usize, String)>,
+    },
     QueuedBehindQuestion(Id, Question),
     TurnEnded(Id, Option<String>),
     PromptSuggestion(Id, Option<PromptSuggestion>),
@@ -2020,10 +2707,29 @@ pub enum Event {
     Thread(Box<Thread>),
     Removed(Id),
     History(Id, Vec<Message>),
+    ThreadState(Box<Thread>, Option<Box<Question>>),
+    ThreadActivity(BTreeMap<Id, ThreadActivity>),
+    UsageHistory(UsageHistory),
+    Posted {
+        environment: Id,
+        message: Id,
+        queued: bool,
+    },
+    Transcript(Box<ThreadTranscript>),
+    TriageReady(PathBuf),
+    AttachmentStaged(Id, PathBuf),
+    AttachmentChunk {
+        size: usize,
+        base64: String,
+        #[serde(default)]
+        modified: Option<std::time::SystemTime>,
+    },
+    TranscriptAttached(Id, PathBuf),
     Message(Message),
     Delta(Id, Id, usize, String),
     Question(Question),
     Answered(Id, Id),
+    QuestionExpired(Id, Id),
     Search(String, Vec<Id>),
     MessageMatches(String, Vec<MessageMatch>),
     Workspace(Id, WorkspaceResult),

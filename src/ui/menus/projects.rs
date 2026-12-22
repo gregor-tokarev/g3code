@@ -1,6 +1,8 @@
 use super::*;
 use std::{cell::Cell, rc::Rc};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+mod environments;
+pub(in crate::ui) use environments::ScopeProject;
 
 #[derive(Default)]
 pub(in crate::ui) struct DraftProjectPicker {
@@ -12,6 +14,11 @@ pub(in crate::ui) struct DraftProjectPicker {
     // Preserve number shortcuts while a project is being pinned. Project IDs
     // are scoped to a server, including when two servers share a database copy.
     other_projects: Vec<(EntityId, Vec<Option<Id>>)>,
+    picker_order: HashMap<Id, usize>,
+    palette_numbers: Vec<(Option<EntityId>, Id)>,
+    scope: Vec<ScopeProject>,
+    scope_keys: HashMap<Id, Id>,
+    environments: environments::Filter,
 }
 
 struct PickerGroup<'a> {
@@ -180,10 +187,10 @@ fn compact_parent_path(path: &std::path::Path, peers: &[&std::path::Path]) -> St
 
 fn row_target(item: &Item) -> Option<Id> {
     match &item.action {
-        Act::New(id)
-        | Act::HostProject(_, id)
-        | Act::Filter(id)
-        | Act::Request(Request::Edit(_, Edit::Move(id))) => *id,
+        Act::New(id) | Act::HostProject(_, id) | Act::Request(Request::Edit(_, Edit::Move(id))) => {
+            *id
+        }
+        Act::Filter(Some(p)) => Some(p.id),
         _ => None,
     }
 }
@@ -191,6 +198,7 @@ fn row_target(item: &Item) -> Option<Id> {
 fn row_host(item: &Item) -> Option<EntityId> {
     match item.action {
         Act::HostProject(host, _) => Some(host),
+        Act::Filter(Some(p)) => p.host,
         _ => None,
     }
 }
@@ -203,10 +211,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn in_project_scope(&self, project: Option<Id>) -> bool {
-        self.project_filter.is_empty()
-            || self
-                .project_filter
-                .contains(&self.project_group_id(project.unwrap_or_default()))
+        self.in_owner_scope(self, project)
     }
 
     pub(in crate::ui) fn scope_trigger(
@@ -220,7 +225,7 @@ impl Workspace {
         } else {
             self.sidebar_space(window)
         };
-        let under_pointer = Bounds::new(point(px(width - 93.), px(62.)), size(px(28.), px(28.)))
+        let under_pointer = Bounds::new(point(px(width - 65.), px(62.)), size(px(28.), px(28.)))
             .contains(&window.mouse_position());
         let hot = under_pointer && (self.menu == Some(Menu::FilterProjects) || self.menu.is_none());
         let fill = self.scheme_color(
@@ -263,77 +268,104 @@ impl Workspace {
                     }
                 }))
         };
-        if self.project_filter.is_empty() {
-            let label = self.localized("Filter threads by project").to_owned();
-            let button = trigger_button("folder")
-                .aria_label(label.clone())
-                .group("folder")
-                .child(
-                    icon("folder")
-                        .text_color(if hot { self.fg() } else { self.dim() })
-                        .group_hover("folder", |s| s.text_color(self.fg())),
-                );
-            return self.with_hint(button, "folder", label, false, cx);
-        }
-        let projects = if self.project_filter.len() == 1 {
-            self.project_filter.clone()
+        let selected = if self.project_filter.is_empty() {
+            Vec::new()
         } else {
-            self.scope_project_ids()
-                .into_iter()
-                .filter(|id| self.project_filter.contains(id))
-                .collect::<Vec<_>>()
-        };
-        let label = format!(
-            "{}: {}",
-            self.localized("Filter threads by project"),
+            let mut projects = self.visible_scope_projects(cx);
+            projects.retain(|p| self.project_filter.contains(&p.key));
             projects
-                .iter()
-                .map(|id| self.group_label(*id))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let button = trigger_button("scope-folder")
-            .gap_0()
+        };
+        let others = self.other_hosts(cx);
+        let owner = |p: &ScopeProject| {
+            p.host
+                .and_then(|id| {
+                    others
+                        .iter()
+                        .find(|(h, _)| *h == id)
+                        .map(|(_, owner)| *owner)
+                })
+                .unwrap_or(self)
+        };
+        let mut label = self.localized("Projects").to_owned();
+        if !selected.is_empty() {
+            label.push_str(": ");
+            label.push_str(
+                &selected
+                    .iter()
+                    .map(|p| owner(p).group_label(p.id))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        let filter = self.environment_filter_label(cx);
+        if let Some(environment) = &filter {
+            label.push_str(" · ");
+            label.push_str(environment);
+        }
+        let key = if self.project_filter.is_empty() {
+            "folder"
+        } else {
+            "scope-folder"
+        };
+        let button = trigger_button(key)
             .aria_label(label.clone())
-            .children(projects.iter().take(2).enumerate().map(|(i, id)| {
-                self.project_badge_at(Some(*id), if projects.len() == 1 { 16. } else { 14. })
+            .relative()
+            .group(key)
+            .gap_0()
+            .when(selected.is_empty(), |s| {
+                s.child(
+                    icon("list-filter")
+                        .text_color(if hot { self.fg() } else { self.dim() })
+                        .group_hover(key, |s| s.text_color(self.fg())),
+                )
+            })
+            .children(selected.iter().take(2).enumerate().map(|(i, p)| {
+                owner(p)
+                    .project_badge_at(Some(p.id), if selected.len() == 1 { 16. } else { 14. })
                     .when(i == 1, |s| s.ml(px(-4.)))
-            }));
-        self.with_hint(button, "scope-folder", label, false, cx)
+            }))
+            .when(filter.is_some(), |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(2.))
+                        .size(px(10.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(self.bg())
+                        .bg(self.scheme_color("warning", rgb(0xffb900))),
+                )
+            });
+        self.with_hint(button, key, label, false, cx)
     }
 
     pub(in crate::ui) fn save_project_filter(&mut self) {
-        const KEY: &str = "sidebar.project-filter";
-        if self.project_filter.is_empty() {
-            if self.state.options.preferences.remove(KEY).is_some() {
-                self.save_settings();
-            }
-        } else if let Ok(json) = serde_json::to_string(&self.project_filter)
-            && self.state.options.preferences.get(KEY).map(String::as_str) != Some(json.as_str())
-        {
-            self.state.options.preferences.insert(KEY.into(), json);
-            self.save_settings();
+        if let Err(e) = self.device_sidebar.save_filter(&self.project_filter) {
+            self.toast = Some(format!("Could not remember sidebar filters. {e}"));
         }
+        self.settled_page = None;
     }
 
     pub(in crate::ui) fn reconcile_project_scope(&mut self) {
-        if !self.loaded
-            && self.project_filter.is_empty()
-            && let Some(raw) = self
-                .state
-                .options
-                .preferences
-                .get("sidebar.project-filter")
-            && let Ok(saved) = serde_json::from_str::<Vec<Id>>(raw)
-        {
-            self.project_filter = saved;
-        }
         self.normalize_project_filters();
-        if self.project_filter.is_empty() {
-            return;
+        if !self.loaded {
+            // Older clients kept a list of the local server's project UUIDs.
+            self.project_filter = self.device_sidebar.filter().unwrap_or_else(|| {
+                let projects = self.scope_project_ids();
+                self.state
+                    .options
+                    .preferences
+                    .get("sidebar.project-filter")
+                    .and_then(|raw| serde_json::from_str::<Vec<Id>>(raw).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| self.project_group_id(id))
+                    .filter(|id| projects.contains(id))
+                    .map(|id| self.scope_key(id))
+                    .collect()
+            });
         }
-        let projects = self.scope_project_ids();
-        self.project_filter.retain(|id| projects.contains(id));
     }
 
     pub(in crate::ui) fn scope_project_ids(&self) -> Vec<Id> {
@@ -342,14 +374,8 @@ impl Workspace {
         if !self.has_scratch_project() || self.project_archived(scratch) {
             return projects.into_iter().map(|p| p.id).collect();
         }
-        let order = self.preference(
-            "project-order",
-            if self.state.options.sort_projects_by_name {
-                "Alphabetical"
-            } else {
-                "Last user message"
-            },
-        );
+        let order = self.project_order();
+        let ranks = (order == "Manual").then(|| self.device_sidebar.manual_ranks());
         let mut latest = HashMap::new();
         let mut created = self
             .preference("scratch-project.created", "")
@@ -383,7 +409,15 @@ impl Workspace {
                 }
                 match order {
                     "Alphabetical" => "no project" < p.name.to_lowercase().as_str(),
-                    "Manual" => created < p.updated,
+                    "Manual" => {
+                        let ranks = ranks.as_ref().unwrap();
+                        match (ranks.get(&scratch), ranks.get(&self.scope_key(p.id))) {
+                            (Some(a), Some(b)) => a < b,
+                            (Some(_), None) => true,
+                            (None, Some(_)) => false,
+                            (None, None) => created < p.updated,
+                        }
+                    }
                     "Created at" => created >= p.updated,
                     _ => activity(scratch, created) >= activity(p.id, p.updated),
                 }
@@ -398,9 +432,10 @@ impl Workspace {
         match self.project_filter.as_slice() {
             [] => 1,
             [id] => self
-                .picker_projects
+                .draft_picker
+                .scope
                 .iter()
-                .position(|p| *p == Some(*id))
+                .position(|p| p.key == *id)
                 .map_or(1, |i| i + 2),
             _ => usize::MAX,
         }
@@ -422,7 +457,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn project_scope_items(&self, query: &str) -> Vec<Item> {
+    pub(super) fn project_scope_items(&self, query: &str, cx: &App) -> Vec<Item> {
         let q = search_text(query.trim());
         let mut items = Vec::new();
         if q.is_empty() {
@@ -439,21 +474,28 @@ impl Workspace {
                 action: Act::Filter(None),
             });
         }
-        let by_id = self
-            .state
-            .projects
-            .iter()
-            .map(|p| (p.id, p))
-            .collect::<HashMap<_, _>>();
+        let others = self.other_hosts(cx);
         let mut rows = Vec::new();
-        for &id in self.picker_projects.iter().flatten() {
+        for &project in &self.draft_picker.scope {
+            let id = project.id;
+            let owner = if let Some(host) = project.host {
+                let Some(&(_, owner)) = others.iter().find(|(h, _)| *h == host) else {
+                    continue;
+                };
+                owner
+            } else {
+                self
+            };
+            if !owner.sidebar_visible() {
+                continue;
+            }
             let (name, terms) = if id.is_nil() {
-                (self.scratch_project_name(), "without project none".into())
-            } else if by_id.contains_key(&id) {
+                (owner.scratch_project_name(), "without project none".into())
+            } else if owner.state.projects.iter().any(|p| p.id == id) {
                 let mut terms = String::new();
                 if !q.is_empty() {
-                    for member in self.project_members(id) {
-                        if let Some(p) = by_id.get(&member) {
+                    for member in owner.project_members(id) {
+                        if let Some(p) = owner.state.projects.iter().find(|p| p.id == member) {
                             terms.push_str(&format!(
                                 "{} {} ",
                                 p.name,
@@ -462,7 +504,7 @@ impl Workspace {
                         }
                     }
                 }
-                (self.group_label(id), terms)
+                (owner.group_label(id), terms)
             } else {
                 continue;
             };
@@ -484,7 +526,7 @@ impl Workspace {
                     icon: "project-target",
                     title: name.to_owned(),
                     hint: String::new(),
-                    action: Act::Filter(Some(id)),
+                    action: Act::Filter(Some(project)),
                 },
             ));
         }
@@ -569,8 +611,40 @@ impl Workspace {
         }
         self.picker_projects = ids;
         self.draft_picker.other_projects.clear();
-        if matches!(menu, Menu::Projects | Menu::NewThread) {
-            for (host, owner) in self.other_hosts(cx) {
+        self.draft_picker.picker_order.clear();
+        if matches!(menu, Menu::Projects | Menu::NewThread | Menu::Palette) {
+            let others = self.other_hosts(cx);
+            if !others.is_empty() {
+                let current_key =
+                    preferred.map(|project| self.scope_key(project.unwrap_or_default()));
+                let mut order = self.ordered_scope_projects(&others, false);
+                order.sort_by_key(|(p, _, pinned)| {
+                    (current_key != Some(p.key), !pinned, !p.id.is_nil())
+                });
+                // "No project" can be offered before the first scratch thread
+                // exists. In that case it has no project-filter row yet.
+                let at = order
+                    .iter()
+                    .take_while(|(p, _, pinned)| current_key == Some(p.key) || *pinned)
+                    .count();
+                let mut keys: Vec<_> = order.into_iter().map(|(p, _, _)| p.key).collect();
+                if self.picker_projects.contains(&None) && !keys.contains(&Id::nil()) {
+                    keys.insert(
+                        if current_key == Some(Id::nil()) {
+                            0
+                        } else {
+                            at
+                        },
+                        Id::nil(),
+                    );
+                }
+                self.draft_picker.picker_order = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, key)| (key, i))
+                    .collect();
+            }
+            for (host, owner) in others {
                 let ids = owner
                     .active_projects()
                     .into_iter()
@@ -578,6 +652,14 @@ impl Workspace {
                     .collect();
                 self.draft_picker.other_projects.push((host, ids));
             }
+        }
+        if menu == Menu::Palette {
+            self.draft_picker.palette_numbers = self
+                .picker_groups(false, cx)
+                .into_iter()
+                .filter_map(|group| Some((group.host, group.project?.id)))
+                .take(9)
+                .collect();
         }
         self.cursor = if menu == Menu::Projects {
             self.draft_picker_cursor("")
@@ -671,6 +753,18 @@ impl Workspace {
                 }
             }
         }
+        if !self.draft_picker.picker_order.is_empty() {
+            groups.sort_by_key(|group| {
+                let key = group
+                    .owner
+                    .scope_key(group.project.map(|p| p.id).unwrap_or_default());
+                self.draft_picker
+                    .picker_order
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
         groups
     }
 
@@ -679,6 +773,7 @@ impl Workspace {
         let current = self.current();
         let q = search_text(query.trim());
         let mut rows = Vec::new();
+        let owners = self.search_hosts(cx);
         for PickerGroup {
             owner,
             host,
@@ -717,7 +812,13 @@ impl Workspace {
                 } else {
                     format!("{location} · {path}")
                 };
-                (owner.group_label(project.id).to_owned(), hint, terms)
+                (
+                    owner
+                        .group_label_on(project.id, owners.iter().copied())
+                        .to_owned(),
+                    hint,
+                    terms,
+                )
             } else {
                 (
                     self.scratch_project_name().into(),
@@ -782,6 +883,20 @@ impl Workspace {
             .get(&format!("thread.jump.{n}"))
             .cloned()
             .unwrap_or_else(|| format!("Mod+{n}"))
+    }
+
+    pub(super) fn palette_project_binding(&self, item: &Item) -> Option<String> {
+        if item.icon != "palette-new" {
+            return None;
+        }
+        let target = (row_host(item), row_target(item)?);
+        let index = self
+            .draft_picker
+            .palette_numbers
+            .iter()
+            .position(|p| *p == target)?;
+        let binding = self.jump_binding(index + 1);
+        (!binding.is_empty()).then_some(binding)
     }
 
     pub(in crate::ui) fn draft_project_key(
@@ -933,6 +1048,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.menu == Some(Menu::FilterProjects) && self.environment_filter_key(k, window, cx) {
+            return true;
+        }
         if self.menu != Some(Menu::FilterProjects) && self.query_menu_key(&k.key, window, cx) {
             return true;
         }
@@ -970,12 +1088,12 @@ impl Workspace {
                 self.focus_project_trigger(window, cx);
                 return true;
             }
-            let Some(id) = items.get(self.cursor).and_then(row_target) else {
+            let Some(Act::Filter(Some(project))) = items.get(self.cursor).map(|i| &i.action) else {
                 return false;
             };
             let mods = k.modifiers;
             if key == pin {
-                self.toggle_project_pin(id);
+                self.toggle_picker_pin(project.host, project.id, cx);
                 cx.notify();
                 return true;
             }
@@ -983,11 +1101,11 @@ impl Workspace {
                 return false;
             }
             if mods.shift && k.key == "enter" {
-                self.toggle_project_scope(id, window, cx);
+                self.toggle_project_scope(project.key, window, cx);
                 return true;
             }
             if matches!(k.key.as_str(), "menu" | "contextmenu") || (mods.shift && k.key == "f10") {
-                self.act(Act::ProjectSettings(Some(id)), window, cx);
+                self.act(project.settings(), window, cx);
                 return true;
             }
             return false;
@@ -1039,14 +1157,19 @@ impl Workspace {
         false
     }
 
-    fn can_pin_project(&self) -> bool {
+    pub(in crate::ui) fn can_pin_project(&self) -> bool {
         self.state
             .client_scopes
             .as_ref()
             .is_none_or(|scopes| scopes.contains(&g3_server::transport::pairing::Scope::Settings))
     }
 
-    fn toggle_picker_pin(&mut self, host: Option<EntityId>, id: Id, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn toggle_picker_pin(
+        &mut self,
+        host: Option<EntityId>,
+        id: Id,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(host) = host {
             if let Some(owner) = self.other_host(host, cx) {
                 owner.update(cx, |other, cx| {
@@ -1061,11 +1184,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn project_pin_button(&self, id: Id, cx: &Context<Self>) -> Stateful<Div> {
-        self.picker_pin_button(None, self, id, cx)
-    }
-
-    fn picker_pin_button(
+    pub(super) fn picker_pin_button(
         &self,
         host: Option<EntityId>,
         owner: &Self,
@@ -1074,6 +1193,23 @@ impl Workspace {
     ) -> Stateful<Div> {
         let pinned = owner.project_pinned(id);
         let name = owner.project_name(Some(id));
+        self.palette_pin_button(
+            format!("pin-project-{host:?}-{id}"),
+            &name,
+            pinned,
+            cx,
+            move |this, cx| this.toggle_picker_pin(host, id, cx),
+        )
+    }
+
+    pub(super) fn palette_pin_button(
+        &self,
+        key: String,
+        name: &str,
+        pinned: bool,
+        cx: &Context<Self>,
+        toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         let action = format!("{} {name}", if pinned { "Unpin" } else { "Pin" });
         let binding = self
             .state
@@ -1088,7 +1224,7 @@ impl Workspace {
         };
         const FILLED_PIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 17v5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
         row()
-            .id(format!("pin-project-{host:?}-{id}"))
+            .id(key)
             .group("project-pin")
             .relative()
             .size(px(24.))
@@ -1127,7 +1263,7 @@ impl Workspace {
             })
             .on_click(cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
-                this.toggle_picker_pin(host, id, cx);
+                toggle(this, cx);
                 this.query.update(cx, |q, cx| q.focus(w, cx));
                 cx.notify();
             }))
@@ -1155,6 +1291,15 @@ impl Workspace {
     ) -> AnyElement {
         let scope = menu == Menu::FilterProjects;
         let compact = scope || menu == Menu::Projects;
+        let environments = scope
+            .then(|| self.environment_filter(max_height, narrow, cx))
+            .flatten();
+        let badges = if scope {
+            self.scope_badges(cx)
+        } else {
+            HashMap::new()
+        };
+        let max_height = (max_height - environments.as_ref().map_or(0., |(_, h)| *h)).max(0.);
         let mut list = col()
             .id("project-results")
             .max_h(px(max_height))
@@ -1193,15 +1338,24 @@ impl Workspace {
         let mut duplicate_peers: HashMap<String, Vec<(Option<EntityId>, &std::path::Path)>> =
             HashMap::new();
         if scope {
-            for &id in self.picker_projects.iter().flatten() {
+            for target in &self.draft_picker.scope {
+                let id = target.id;
+                let owner = if let Some(host) = target.host {
+                    let Some(&(_, owner)) = others.iter().find(|(h, _)| *h == host) else {
+                        continue;
+                    };
+                    owner
+                } else {
+                    self
+                };
                 if id.is_nil() {
                     continue;
                 }
-                if let Some(p) = self.state.projects.iter().find(|p| p.id == id) {
+                if let Some(p) = owner.state.projects.iter().find(|p| p.id == id) {
                     duplicate_peers
-                        .entry(search_text(self.group_label(id)))
+                        .entry(search_text(owner.group_label(id)))
                         .or_default()
-                        .push((None, p.path.as_path()));
+                        .push((target.host, p.path.as_path()));
                 }
             }
         } else if menu == Menu::Projects {
@@ -1217,6 +1371,11 @@ impl Workspace {
         for (i, item) in items.into_iter().enumerate() {
             let id = row_target(&item);
             let host = row_host(&item);
+            let scope_target = if let Act::Filter(target) = &item.action {
+                *target
+            } else {
+                None
+            };
             let owner = if let Some(host) = host {
                 let Some((_, owner)) = others.iter().find(|(id, _)| *id == host) else {
                     continue;
@@ -1348,16 +1507,16 @@ impl Workspace {
             if item.icon == "folder-plus" {
                 row = row.child(icon("folder-plus").text_color(self.dim()));
             } else if scope {
-                let selected = id.map_or_else(
-                    || self.project_filter.is_empty(),
-                    |id| self.project_filter.contains(&id),
+                let selected = scope_target.map_or_else(
+                    || self.project_filter.is_empty() || self.draft_picker.scope.is_empty(),
+                    |p| self.project_filter.contains(&p.key),
                 );
                 row = row.child(
                     div()
                         .size(px(16.))
                         .relative()
                         .flex_none()
-                        .when_some(id, |r, id| r.child(self.project_badge_at(Some(id), 16.)))
+                        .when_some(id, |r, id| r.child(owner.project_badge_at(Some(id), 16.)))
                         .when(id.is_none(), |r| {
                             r.child(icon("folder").text_color(self.dim()))
                         })
@@ -1401,16 +1560,34 @@ impl Workspace {
                 .min_w_0()
                 .when(scope && focused && id.is_some(), |s| s.ml(px(8.)))
                 .child(
-                    div()
-                        .line_height(px(20.))
-                        .when(menu == Menu::Projects, |s| {
-                            s.whitespace_normal()
-                                .line_clamp(2)
-                                .text_ellipsis()
-                                .max_h(px(40.))
-                        })
-                        .when(menu != Menu::Projects, |s| s.truncate())
-                        .child(title.clone()),
+                    super::row()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .line_height(px(20.))
+                                .when(menu == Menu::Projects, |s| {
+                                    s.whitespace_normal()
+                                        .line_clamp(2)
+                                        .text_ellipsis()
+                                        .max_h(px(40.))
+                                })
+                                .when(menu != Menu::Projects, |s| s.truncate())
+                                .child(title.clone()),
+                        )
+                        .when_some(
+                            scope_target.and_then(|p| badges.get(&p.key)),
+                            |r, (glyph, hint)| {
+                                let key = format!("scope-machine-{i}");
+                                let badge = div()
+                                    .id(key.clone())
+                                    .aria_label(hint.clone())
+                                    .flex_none()
+                                    .child(icon(glyph).size(px(14.)).text_color(self.dim()));
+                                r.child(self.with_hint(badge, key, hint.clone(), true, cx))
+                            },
+                        ),
                 )
                 .when(detail, |s| {
                     let current = host.is_none() && self.current().is_some_and(|t| t.project == id);
@@ -1451,30 +1628,26 @@ impl Workspace {
                 row.child(name)
             };
             if let Some(id) = id {
-                if scope {
+                if let Some(project) = scope_target {
                     row = row.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.act(Act::ProjectSettings(Some(id)), w, cx);
+                            this.act(project.settings(), w, cx);
                         }),
                     );
                     if focused {
-                        let tip = format!("Project settings for {}", self.project_name(Some(id)));
+                        let tip = format!("Project settings for {}", owner.project_name(Some(id)));
                         row = row.gap(px(0.)).child(
-                            self.button(
-                                format!("scope-settings-{id}"),
-                                Act::ProjectSettings(Some(id)),
-                                cx,
-                            )
-                            .aria_label(tip.clone())
-                            .size(px(24.))
-                            .p_0()
-                            .rounded(px(6.))
-                            .tooltip(move |w, cx| {
-                                kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                            })
-                            .child(icon("settings").size(px(14.)).text_color(self.dim())),
+                            self.button(format!("scope-settings-{id}"), project.settings(), cx)
+                                .aria_label(tip.clone())
+                                .size(px(24.))
+                                .p_0()
+                                .rounded(px(6.))
+                                .tooltip(move |w, cx| {
+                                    kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                                })
+                                .child(icon("settings").size(px(14.)).text_color(self.dim())),
                         );
                     }
                 }
@@ -1501,20 +1674,17 @@ impl Workspace {
                     self.binding("chat.newWithoutProject").to_owned()
                 };
                 if !binding.is_empty() {
-                    let label = shortcuts::label(&binding);
-                    row = row.child(
-                        super::row()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(self.dim())
-                            .font_weight(FontWeight::NORMAL)
-                            .gap(px(1.2))
-                            .pr(px(1.))
-                            .children(label.chars().map(|ch| div().child(ch.to_string()))),
-                    );
+                    row = row.child(layout::shortcut_caps(&binding).text_color(self.dim()));
                 }
             }
             list = list.child(entry.child(row));
+        }
+        if let Some((footer, _)) = environments {
+            return col()
+                .min_h_0()
+                .child(self.menu_results(list, false, cx))
+                .child(footer)
+                .into_any_element();
         }
         if menu != Menu::Projects {
             return self.menu_results(list, !compact, cx).into_any_element();

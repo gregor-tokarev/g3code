@@ -5,6 +5,9 @@ pub(super) enum Row {
     Thread(Id),
     Host(EntityId, Id),
     Shelf(&'static str),
+    Folder(Folder),
+    FolderMore(Folder),
+    Group(Section, Id),
     More,
 }
 
@@ -18,6 +21,14 @@ impl Row {
             Some(id)
         } else {
             None
+        }
+    }
+
+    pub(super) fn thread_key(self) -> Option<selection::ThreadKey> {
+        match self {
+            Self::Thread(id) => Some((None, id)),
+            Self::Host(host, id) => Some((Some(host), id)),
+            _ => None,
         }
     }
 
@@ -46,9 +57,19 @@ pub(in crate::ui) struct SidebarRows {
     // Aggregate once per render, including when the child has no visible card.
     pub(super) subagents: HashMap<Row, (usize, Option<Id>)>,
     handles: HashMap<Row, FocusHandle>,
-    controls: HashMap<(Id, Control), FocusHandle>,
+    controls: HashMap<(Row, Control), FocusHandle>,
     pub(super) order: Vec<(Row, usize)>,
     dividers: usize,
+}
+
+/// A route change may widen a project filter. Reopening the sidebar only
+/// scrolls it. Neither should compete with a user scrolling the live list.
+#[derive(Default, Hash)]
+pub(in crate::ui) struct RowReveal {
+    observed: Option<Id>,
+    navigated: bool,
+    mounted: bool,
+    pending: Option<Id>,
 }
 
 impl SidebarRows {
@@ -59,28 +80,28 @@ impl SidebarRows {
     // Tab visits each rendered button. Up and Down only visit whole rows.
     pub(super) fn button(
         &mut self,
-        id: Id,
+        row: Row,
         kind: Control,
         view: &Workspace,
         cx: &App,
     ) -> FocusHandle {
         self.controls
-            .entry((id, kind))
+            .entry((row, kind))
             .or_insert_with(|| {
                 view.area_focus
                     .rows
-                    .control(id, kind)
+                    .control(row, kind)
                     .cloned()
                     .unwrap_or_else(|| cx.focus_handle().tab_stop(true))
             })
             .clone()
     }
 
-    pub(super) fn control(&self, id: Id, kind: Control) -> Option<&FocusHandle> {
-        self.controls.get(&(id, kind))
+    pub(super) fn control(&self, row: Row, kind: Control) -> Option<&FocusHandle> {
+        self.controls.get(&(row, kind))
     }
 
-    pub(super) fn has_control_focus(&self, id: Id, window: &Window) -> bool {
+    pub(super) fn has_control_focus(&self, row: Row, window: &Window) -> bool {
         [
             Control::Unpin,
             Control::Discard,
@@ -89,12 +110,20 @@ impl SidebarRows {
             Control::Restore,
         ]
         .into_iter()
-        .any(|kind| self.control(id, kind).is_some_and(|h| h.is_focused(window)))
+        .any(|kind| {
+            self.control(row, kind)
+                .is_some_and(|h| h.is_focused(window))
+        })
+    }
+
+    pub(super) fn has_row_focus(&self, row: Row, window: &Window) -> bool {
+        self.handles.get(&row).is_some_and(|h| h.is_focused(window))
     }
 
     pub(in crate::ui) fn focused_discard(&self, window: &Window) -> Option<Id> {
-        self.controls.iter().find_map(|(&(id, kind), h)| {
-            (kind == Control::Discard && h.is_focused(window)).then_some(id)
+        self.controls.iter().find_map(|(&(row, kind), h)| {
+            row.local_id()
+                .filter(|_| kind == Control::Discard && h.is_focused(window))
         })
     }
 
@@ -140,7 +169,11 @@ impl SidebarRows {
     pub(in crate::ui) fn focus_fingerprint(&self, window: &Window) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Some((row, _)) = self.handles.iter().find(|(_, handle)| handle.is_focused(window)) {
+        if let Some((row, _)) = self
+            .handles
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+        {
             1u8.hash(&mut h);
             row.hash(&mut h);
         } else if let Some((key, _)) = self
@@ -156,8 +189,8 @@ impl SidebarRows {
         h.finish()
     }
 
-    pub(super) fn row_top(&self, id: Id, scroll: &ScrollHandle) -> Option<Pixels> {
-        let (_, child) = self.order.iter().find(|(row, _)| *row == Row::Thread(id))?;
+    pub(super) fn row_top(&self, target: Row, scroll: &ScrollHandle) -> Option<Pixels> {
+        let (_, child) = self.order.iter().find(|(row, _)| *row == target)?;
         Some(scroll.bounds_for_item(*child)?.top() + scroll.offset().y)
     }
 
@@ -177,6 +210,74 @@ impl SidebarRows {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn prepare_row_reveal(&mut self, visible: bool, window: &Window, cx: &App) {
+        let route = self
+            .selected
+            .filter(|_| self.inbox.is_none() && self.workflows.is_none());
+        let reveal = &mut self.area_focus.row_reveal;
+        if route != reveal.observed {
+            reveal.observed = route;
+            reveal.navigated = true;
+            reveal.pending = None;
+        }
+        if !visible || self.settings.is_some() {
+            reveal.mounted = false;
+            return;
+        }
+        if self.thread_search.active(cx) || self.thread_search.show_history(window) {
+            return;
+        }
+        if reveal.mounted && !reveal.navigated {
+            return;
+        }
+        reveal.mounted = true;
+        let navigated = std::mem::take(&mut reveal.navigated);
+        // An unsent draft already has an id. Its first send names it in
+        // place and must not pull the sidebar away from the user's position.
+        let Some(id) = route else { return };
+        let Some(thread) = self.state.threads.iter().find(|t| t.id == id) else {
+            reveal.navigated = navigated;
+            reveal.mounted = false;
+            return;
+        };
+        if thread.unsent || thread.section == Section::Archived || !self.sidebar_visible() {
+            return;
+        }
+        if !self.in_project_scope(thread.project) {
+            if !navigated {
+                return;
+            }
+            self.project_filter.clear();
+            self.thread_selection.clear();
+            self.save_project_filter();
+        }
+        self.area_focus.row_reveal.pending = Some(id);
+    }
+
+    pub(in crate::ui) fn reveal_selected_row(&mut self, rows: &SidebarRows) {
+        if let Some(id) = self.area_focus.row_reveal.pending.take()
+            && let Some((_, child)) = rows.order.iter().find(|(row, _)| *row == Row::Thread(id))
+        {
+            self.area_focus.row_scroll.scroll_to_item(*child);
+        }
+    }
+
+    pub(in crate::ui) fn focus_sidebar_thread(
+        &self,
+        host: Option<EntityId>,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.area_focus.rows.handles.get(&Row::thread(host, id))
+            && row.is_rendered(window)
+        {
+            row.focus(window, cx);
+        } else {
+            self.focus_composer(window, cx);
+        }
+    }
+
     pub(in crate::ui) fn focus_thread_title(
         &self,
         id: Id,
@@ -186,12 +287,8 @@ impl Workspace {
     ) {
         if header && self.selected == Some(id) {
             self.area_focus.navigation["title"].focus(window, cx);
-        } else if let Some(row) = self.area_focus.rows.handles.get(&Row::Thread(id))
-            && row.is_rendered(window)
-        {
-            row.focus(window, cx);
         } else {
-            self.focus_composer(window, cx);
+            self.focus_sidebar_thread(None, id, window, cx);
         }
     }
 
@@ -201,11 +298,7 @@ impl Workspace {
             .settings_row
             .as_ref()
             .is_some_and(|(t, h)| *t == id && h.is_focused(window))
-            || focus
-                .rows
-                .handles
-                .get(&Row::Thread(id))
-                .is_some_and(|h| h.is_focused(window))
+            || focus.rows.has_row_focus(Row::Thread(id), window)
     }
 
     pub(super) fn thread_focus_visible(&self, id: Id, window: &Window) -> bool {
@@ -309,26 +402,68 @@ impl Workspace {
                     self.act(Act::Fold(name.into()), window, cx);
                 }
             }
-            ("enter" | "space", Row::Host(host, id)) => {
-                self.act(Act::HostThread(host, id), window, cx)
+            ("left" | "right" | "space" | "enter", Row::Folder(folder)) => {
+                if matches!(key, "space" | "enter") || (key == "left") == folder.expanded(self) {
+                    self.toggle_project_folder(folder, cx);
+                }
             }
-            ("enter" | "space", Row::More) => self.expand_settled(cx),
-            ("f2", Row::Thread(id)) => self.act(Act::Rename(id, false), window, cx),
-            ("menu" | "contextmenu" | "f10", Row::Thread(id))
+            ("enter" | "space", Row::FolderMore(folder)) => self.toggle_folder_preview(folder, cx),
+            ("menu" | "contextmenu" | "f10", Row::Folder(folder))
                 if key != "f10" || k.modifiers.shift =>
             {
                 let Some(bounds) = scroll.bounds_for_item(rows.order[index].1) else {
                     return false;
                 };
                 let corner = bounds.bottom_left() + scroll.offset();
-                if pointer_row == Some(id) {
+                self.act(Act::Menu(Menu::Folder(folder)), window, cx);
+                self.menu_anchor = corner;
+            }
+            ("left" | "right" | "space" | "enter", Row::Group(section, id)) => {
+                if matches!(key, "space" | "enter")
+                    || (key == "right") == self.device_sidebar.collapsed(section, id)
+                {
+                    self.toggle_thread_group(section, id, cx);
+                }
+            }
+            ("menu" | "contextmenu" | "f10", Row::Group(section, id))
+                if key != "f10" || k.modifiers.shift =>
+            {
+                let Some(bounds) = scroll.bounds_for_item(rows.order[index].1) else {
+                    return false;
+                };
+                let corner = bounds.bottom_left() + scroll.offset();
+                self.open_group_menu(section, id, window, cx);
+                self.menu_anchor = corner;
+            }
+            ("enter" | "space", Row::Host(host, id)) => {
+                self.act(Act::HostThread(host, id), window, cx)
+            }
+            ("enter" | "space", Row::More) => self.expand_settled(cx),
+            ("f2", Row::Host(host, id)) => {
+                self.act(Act::Rename(id, false).on_host(Some(host)), window, cx)
+            }
+            ("f2", Row::Thread(id)) => self.act(Act::Rename(id, false), window, cx),
+            ("menu" | "contextmenu" | "f10", Row::Thread(id) | Row::Host(_, id))
+                if key != "f10" || k.modifiers.shift =>
+            {
+                let Some(bounds) = scroll.bounds_for_item(rows.order[index].1) else {
+                    return false;
+                };
+                let corner = bounds.bottom_left() + scroll.offset();
+                let host = if let Row::Host(host, _) = row {
+                    Some(host)
+                } else {
+                    None
+                };
+                if host.is_none() && pointer_row == Some(id) {
                     self.desktop_menu.focused_hint = None;
                 }
-                self.thread_selection.keyboard_row = Some(id);
-                self.act(Act::Menu(Menu::Thread(id)), window, cx);
-                self.focus_thread_title(id, false, window, cx);
+                self.thread_selection.keyboard_row = row.local_id();
+                let menu = host.map_or(Menu::Thread(id), |host| Menu::HostThread(host, id));
+                self.act(Act::Menu(menu), window, cx);
+                self.focus_sidebar_thread(host, id, window, cx);
                 self.menu_anchor = corner;
-                self.focus_first_thread_option(id, cx);
+                self.focus_first_thread_option(menu, cx);
             }
             _ => return false,
         }

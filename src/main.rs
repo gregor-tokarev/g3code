@@ -4,11 +4,23 @@ mod client;
 mod gtk_folder;
 mod ui;
 mod updater;
+mod usage;
 
 use anyhow::Result;
 use clap::Parser;
 
 fn main() -> Result<()> {
+    let result = start();
+    if let Err(error) = &result
+        && error.is::<cli::NeedsInput>()
+    {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+    result
+}
+
+fn start() -> Result<()> {
     #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
         return g3_server::run_pty_holder();
@@ -18,9 +30,27 @@ fn main() -> Result<()> {
         return gtk_folder::run_dialog();
     }
     let args = cli::Args::parse();
+    if args.connect.is_some() && matches!(args.command, Some(cli::Command::Usage(_))) {
+        anyhow::bail!("Read usage on the host without --connect or G3_URL.");
+    }
+    if args.connect.is_some()
+        && matches!(
+            args.command,
+            Some(cli::Command::Pair(_) | cli::Command::Auth(_))
+        )
+    {
+        anyhow::bail!("Manage access on the host without --connect or G3_URL.");
+    }
     // SAFETY: still on the sole startup thread, before Tokio, the server,
     // and GPUI spawn any worker threads.
     unsafe { g3_server::hydrate_process_env() };
+    if let Some(cli::Command::Triage(triage)) = &args.command {
+        anyhow::ensure!(
+            args.connect.is_none(),
+            "Run triage on the affected machine without --connect or G3_URL."
+        );
+        return triage.run(&args.base_dir.unwrap_or(g3_server::data_dir()?));
+    }
     #[cfg(target_os = "linux")]
     if args.command.is_none() {
         // GPUI's WGPU backend applies additional contrast to grayscale glyphs.
@@ -57,8 +87,24 @@ fn main() -> Result<()> {
         {
             return runtime.block_on(cli::run(client, command));
         }
+        if matches!(
+            args.command,
+            Some(
+                cli::Command::Pair(_)
+                    | cli::Command::Auth(_)
+                    | cli::Command::Usage(_)
+                    | cli::Command::Environment { .. }
+            )
+        ) {
+            anyhow::bail!("Start G3 Code or g3-server on this machine first.");
+        }
         if matches!(args.command, Some(cli::Command::Workflow { .. })) {
             anyhow::bail!("Open G3 Code on this machine or use --connect with a running server.");
+        }
+        if matches!(args.command, Some(cli::Command::Thread(_))) {
+            anyhow::bail!(
+                "Start G3 Code or g3-server first, or use --connect with a running host."
+            );
         }
     }
     if args.command.is_none() && args.connect.is_none() {

@@ -160,7 +160,7 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
     let mut cache_expires = None;
     let mut evaluated_goal = false;
     let mut background = std::collections::HashSet::new();
-    let mut pull_requests = std::collections::HashMap::<String, String>::new();
+    let mut tools = activity::ToolCalls::default();
     loop {
         let v = session.next().await?;
         match s(&v["type"]) {
@@ -244,6 +244,7 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
                 {
                     let mut input = req["input"].clone();
                     let mut answers = json!({});
+                    let mut remaining = 100;
                     for question in input["questions"]
                         .as_array()
                         .context("Missing Claude questions")?
@@ -251,21 +252,7 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
                         let text = question["question"]
                             .as_str()
                             .context("Invalid Claude question")?;
-                        let mut prompt = text.to_string();
-                        let mut options = Vec::new();
-                        for option in question["options"].as_array().into_iter().flatten() {
-                            if let Some(label) = option["label"].as_str() {
-                                options.push(label.to_string());
-                                if let Some(detail) = option["description"].as_str() {
-                                    prompt.push_str(&format!("\n{label} — {detail}"));
-                                }
-                            }
-                        }
-                        if question["multiSelect"] == true {
-                            prompt
-                                .push_str("\nUse Reply for multiple answers separated by commas.");
-                        }
-                        answers[text] = json!(session.ask(prompt, options).await?);
+                        answers[text] = json!(session.ask_options(question, &mut remaining).await?);
                     }
                     input["answers"] = answers;
                     json!({"behavior":"allow", "updatedInput": input})
@@ -281,6 +268,14 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
                     if choice == "Allow once" {
                         json!({"behavior":"allow","updatedInput":req["input"]})
                     } else {
+                        tools
+                            .finish(
+                                session,
+                                s(&req["tool_use_id"]),
+                                ActivityStatus::Declined,
+                                &Value::Null,
+                            )
+                            .await?;
                         json!({"behavior":"deny","message":"Declined by user"})
                     }
                 } else {
@@ -305,11 +300,15 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
             "user" => {
                 track_check(session, &v).await?;
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
-                    if block["type"] == "tool_result"
-                        && let Some(command) = pull_requests.remove(s(&block["tool_use_id"]))
-                        && block["is_error"] != true
-                    {
-                        session.created_pulls(&command, s(&block["content"])).await;
+                    if block["type"] == "tool_result" {
+                        let status = if block["is_error"] == true {
+                            ActivityStatus::Failed
+                        } else {
+                            ActivityStatus::Completed
+                        };
+                        tools
+                            .finish(session, s(&block["tool_use_id"]), status, &block["content"])
+                            .await?;
                     }
                 }
             }
@@ -339,18 +338,9 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
                     match s(&block["type"]) {
                         "text" => text.push_str(s(&block["text"])),
                         "tool_use" => {
-                            if block["name"] == "Bash"
-                                && pull_creations(s(&block["input"]["command"])) > 0
-                                && let Some(id) = block["id"].as_str()
-                            {
-                                pull_requests.insert(
-                                    id.to_owned(),
-                                    s(&block["input"]["command"]).to_owned(),
-                                );
-                            }
-                            session
-                                .activity(&format!("{}\n{}", s(&block["name"]), block["input"]))
-                                .await?
+                            tools
+                                .start(session, s(&block["id"]), s(&block["name"]), &block["input"])
+                                .await?;
                         }
                         _ => {}
                     }
@@ -421,8 +411,12 @@ pub(super) async fn run(session: &mut Session, ask_resume: bool) -> Result<()> {
                         usage: Usage {
                             input: n(&u["input_tokens"]),
                             output: n(&u["output_tokens"]),
+                            reasoning: n(&u["output_tokens_details"]["thinking_tokens"])
+                                .min(n(&u["output_tokens"])),
                             cached: n(&u["cache_read_input_tokens"]),
                             cache_write: n(&u["cache_creation_input_tokens"]),
+                            cache_write_hour: n(&u["cache_creation"]["ephemeral_1h_input_tokens"])
+                                .min(n(&u["cache_creation_input_tokens"])),
                         },
                         cost_usd: v["total_cost_usd"].as_f64(),
                         context_window: (used_tokens > 0).then_some(ContextWindow {

@@ -221,6 +221,7 @@ impl Engine {
         info["threadId"] = json!(thread.id);
         info["turnId"] = json!(turn);
         let prompt = Prompt {
+            readable_threads: Vec::new(),
             agent_origin: true,
             id: turn,
             text,

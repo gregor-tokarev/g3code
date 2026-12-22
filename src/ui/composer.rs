@@ -3,6 +3,7 @@ mod goal;
 mod image;
 mod mentions;
 pub(super) use image::ImageRemoval;
+mod attachments;
 mod paste;
 mod prediction;
 pub(super) mod reference;
@@ -10,15 +11,30 @@ mod review;
 pub(super) mod rich;
 pub(super) mod skill;
 pub(super) mod thread;
+pub(super) use attachments::AttachmentTransfers;
 pub(super) mod trigger;
 pub(super) use paste::save_image;
+
+fn fits_draft(before: &str, range: &std::ops::Range<usize>, replacement: &str) -> bool {
+    const LIMIT: usize = api::MESSAGE_LIMIT;
+    if before.len() - range.len() + replacement.len() <= LIMIT {
+        return true;
+    }
+    before[..range.start]
+        .encode_utf16()
+        .chain(before[range.end..].encode_utf16())
+        .chain(replacement.encode_utf16())
+        .take(LIMIT + 1)
+        .count()
+        <= LIMIT
+}
 
 pub(super) struct Completion {
     owner: Id,
     range: std::ops::Range<usize>,
     rows: Vec<(String, String, Choice)>,
     cursor: usize,
-    prefix: char,
+    pub(super) prefix: char,
     scroll: ScrollHandle,
     hovered: bool,
     hide_scrollbar: Option<Task<()>>,
@@ -41,7 +57,8 @@ impl Completion {
 }
 enum Choice {
     Command(Act),
-    Thread(Id),
+    Thread(ThreadReference),
+    Machine(Id),
     Project(PathBuf),
     Model { driver: String, source: String },
     Path(PathBuf, bool),
@@ -114,7 +131,8 @@ impl Workspace {
                     }
                     (format!("unbound-thread:{id}"), title)
                 }
-                MessageLink::Thread(id, title) => (format!("thread:{id}"), title),
+                MessageLink::Thread(reference, title) => (thread::token_id(reference), title),
+                MessageLink::Machine(id, title) => (format!("machine:{id}"), title),
                 MessageLink::Terminal(data) => (format!("terminal:{}", span.start), data.label()),
                 MessageLink::Review(note) => (format!("review:{}", note.id), note.label()),
                 MessageLink::Side(id) => {
@@ -229,6 +247,9 @@ impl Workspace {
                 None => return,
             },
         };
+        if self.waiting_for_attachments(self.queue_owner(id), cx) {
+            return;
+        }
         if self.queue.editing(id).is_some() {
             return self.save_queue_edit(id, true, window, cx);
         }
@@ -253,6 +274,7 @@ impl Workspace {
         } else {
             self.stash_drawer.open = None;
             let prompt = api::Prompt {
+                readable_threads: Vec::new(),
                 agent_origin: false,
                 id: Id::new_v4(),
                 text: self.reply_prompt(id, &text),
@@ -295,7 +317,18 @@ impl Workspace {
         // Escape and consume the next Enter intended for the composer.
         let dismissed = self.completion_dismissed.take();
         let previous = self.completion.take();
-        let side = self.selected != Some(owner);
+        let thread_id = self.queue.thread(owner).unwrap_or(owner);
+        let queued = thread_id != owner;
+        let side = self.selected != Some(thread_id);
+        // An ordinary slash draft can still be present behind an answer.
+        // Its completion menu must not cover the question or intercept Enter.
+        if !queued && self.answer_for(thread_id).is_some() {
+            return;
+        }
+        // Suggestions are anchored above the editor, over the recovery actions.
+        if self.status.missing && !side && !queued {
+            return;
+        }
         let Some((messages, _, editor)) = self.reply_context(owner) else {
             return;
         };
@@ -319,6 +352,10 @@ impl Workspace {
         let Some((prefix, start, query)) = trigger::at(&text, selection.start) else {
             return;
         };
+        // A queue editor has no standalone thread commands of its own.
+        if queued && !matches!(prefix, '$' | ':' | '/') {
+            return;
+        }
         let range = start..selection.start;
         if dismissed == Some((owner, prefix, start)) {
             self.completion_dismissed = dismissed;
@@ -355,10 +392,10 @@ impl Workspace {
         {
             return;
         }
-        if !side {
+        if !side && !queued {
             self.resolve_unsent_provider();
         }
-        let Some(thread) = self.state.threads.iter().find(|t| t.id == owner) else {
+        let Some(thread) = self.state.threads.iter().find(|t| t.id == thread_id) else {
             return;
         };
         let model = self
@@ -369,14 +406,14 @@ impl Workspace {
         let driver = self.driver_for(&model.provider);
         let codex = ready && driver == "Codex";
         let claude = ready && driver == "Claude";
-        if ready && (prefix == '$' || prefix == '/') && changed && !same {
+        if ready && matches!(prefix, '$' | ':' | '/') && changed && !same {
             self.discover_skills(owner);
         }
-        let Some(thread) = self.state.threads.iter().find(|t| t.id == owner) else {
+        let Some(thread) = self.state.threads.iter().find(|t| t.id == thread_id) else {
             return;
         };
         let mut rows = Vec::new();
-        if prefix == '/' {
+        if prefix == '/' && !queued {
             let standalone = ready
                 && !thread.unsent
                 && !self.questions.contains_key(&thread.id)
@@ -444,7 +481,8 @@ impl Workspace {
                     Act::Settings("Usage"),
                 ),
             ] {
-                if (matches!(label, "/model" | "/plan" | "/default") || range.start == 0)
+                if (matches!(label, "/model" | "/plan" | "/default")
+                    || text[..range.start].trim().is_empty())
                     && match label {
                         "/model" => true,
                         "/plan" | "/default" => !side,
@@ -456,7 +494,9 @@ impl Workspace {
                             standalone
                                 && !thread.running
                                 && has_compactable_history
-                                && (codex || claude)
+                                && (codex
+                                    || claude
+                                    || ready && self.driver_for(&model.provider) == "Pi")
                         }
                         "/goal" => codex || claude,
                         "/feedback" => codex,
@@ -468,8 +508,29 @@ impl Workspace {
                 }
             }
         }
+        if prefix == '/'
+            && ready
+            && text[..range.start].trim().is_empty()
+            && let Some(provider) = self
+                .state
+                .providers
+                .iter()
+                .find(|p| p.name == model.provider)
+        {
+            for (name, help) in &provider.health.commands {
+                let label = format!("/{name}");
+                if rows.iter().any(|(old, _, _)| old == &label) {
+                    continue;
+                }
+                rows.push((
+                    label.clone(),
+                    help.clone(),
+                    Choice::Command(Act::Insert(label)),
+                ));
+            }
+        }
         if prefix == '@' {
-            rows = self.mention_choices(thread, &needle);
+            rows = self.mention_choices(thread, &needle, cx);
         } else if prefix == '#' {
             for pull in &thread.linked_pulls {
                 if format!("#{} {}", pull.number, pull.title)
@@ -484,7 +545,7 @@ impl Workspace {
                 }
             }
         } else {
-            let skills = if ready && (prefix == '$' || !self.state.options.hide_skills) {
+            let skills = if ready && (prefix != '/' || !self.state.options.hide_skills) {
                 self.formatted_skills(Some(owner))
             } else {
                 Vec::new()
@@ -529,11 +590,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let main = self.selected.map(|id| self.queue_owner(id));
         let Some(list) = self.completion.as_mut() else {
             return false;
         };
         let owner = list.owner;
-        if self.selected != Some(owner) && self.panel != Some(Panel::Side(owner)) {
+        if main != Some(owner) && self.panel != Some(Panel::Side(owner)) {
             return false;
         }
         let len = list.rows.len();
@@ -567,7 +629,7 @@ impl Workspace {
         let Some(list) = self.completion.take() else {
             return;
         };
-        let Some((label, _, choice)) = list.rows.get(index) else {
+        let Some((_, _, choice)) = list.rows.get(index) else {
             return;
         };
         let Some((_, _, editor)) = self.reply_context(list.owner) else {
@@ -586,7 +648,17 @@ impl Workspace {
         {
             return;
         }
-        if self.selected != Some(list.owner) && self.panel != Some(Panel::Side(list.owner)) {
+        if self.selected.map(|id| self.queue_owner(id)) != Some(list.owner)
+            && self.panel != Some(Panel::Side(list.owner))
+        {
+            return;
+        }
+        if list.prefix == ':' {
+            if let Choice::Command(Act::Insert(value)) = choice
+                && let Some(name) = value.strip_prefix('$')
+            {
+                self.expand_skill(list.owner, name, list.range, window, cx);
+            }
             return;
         }
         let mut text = state.value().to_string();
@@ -595,15 +667,28 @@ impl Workspace {
                 self.insert_reference(list.owner, path, *folder, list.range, window, cx);
                 return;
             }
-            Choice::Thread(id) => {
-                let binding = if rich::inside_code(&text, list.range.start) {
-                    ""
-                } else {
-                    "#local"
+            Choice::Thread(reference) => {
+                let Some(owner) = self.reference_host(*reference, cx) else {
+                    return;
+                };
+                let Some(target) = owner.state.threads.iter().find(|t| {
+                    t.id == reference.thread && !t.unsent && t.section != Section::Archived
+                }) else {
+                    return;
+                };
+                thread::marker(
+                    *reference,
+                    &target.title,
+                    rich::inside_code(&text, list.range.start),
+                )
+            }
+            Choice::Machine(id) => {
+                let Some(link) = self.reference_machine(*id) else {
+                    return;
                 };
                 format!(
-                    "[{}](g3-context://v1/thread/thread_{id}{binding})",
-                    thread::title(label)
+                    "[{}](g3-context://v1/environment/environment_{id})",
+                    thread::title(&link.name)
                 )
             }
             Choice::Model { source, .. } => source.clone(),
@@ -648,7 +733,7 @@ impl Workspace {
         {
             return None;
         }
-        let bounds = if self.selected == Some(list.owner) {
+        let bounds = if self.selected.map(|id| self.queue_owner(id)) == Some(list.owner) {
             if self.current()?.section == Section::Archived || self.panel_maximized() {
                 return None;
             }
@@ -693,8 +778,9 @@ impl Workspace {
                     .text_color(self.dim())
                     .child(match list.prefix {
                         '@' if self.pending_paths.is_some() => "Searching workspace files...",
-                        '$' if self.skills_pending(list.owner)
-                            && self.skills_for(Some(list.owner)).is_empty() =>
+                        '$' | ':'
+                            if self.skills_pending(list.owner)
+                                && self.skills_for(Some(list.owner)).is_empty() =>
                         {
                             "Searching workspace skills..."
                         }
@@ -733,6 +819,10 @@ impl Workspace {
             if list.prefix == '@' {
                 let glyph = match action {
                     Choice::Thread(_) => icon("messages-square")
+                        .size(px(16.))
+                        .text_color(self.dim())
+                        .into_any_element(),
+                    Choice::Machine(_) => icon("monitor")
                         .size(px(16.))
                         .text_color(self.dim())
                         .into_any_element(),
@@ -789,7 +879,7 @@ impl Workspace {
                     "System" => "settings",
                     _ => "package",
                 };
-                let badge = if list.prefix == '$' {
+                let badge = if matches!(list.prefix, '$' | ':') {
                     format!("{source} Skill")
                 } else {
                     source.to_owned()

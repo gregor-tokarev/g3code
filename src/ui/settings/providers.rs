@@ -1234,16 +1234,13 @@ impl Workspace {
                                                         .to_owned(),
                                                     ),
                                                 )
-                                                .when_some(
-                                                    p.version.as_deref(),
-                                                    |r, v| {
-                                                        r.child(
-                                                            self.provider_version(v)
-                                                                .max_w(px(96.))
-                                                                .truncate(),
-                                                        )
-                                                    },
-                                                )
+                                                .when_some(p.version.as_deref(), |r, v| {
+                                                    r.child(
+                                                        self.provider_version(v)
+                                                            .max_w(px(96.))
+                                                            .truncate(),
+                                                    )
+                                                })
                                                 .when(
                                                     enabled
                                                         && can_update
@@ -1401,12 +1398,13 @@ impl Workspace {
                 .child(
                     self.settings_row(
                         "Usage access",
-                        match p.driver_name() {
-                            "Codex" => "Reads its session history.",
-                            "Claude" => "Reads this provider’s local session history to report usage. Custom endpoints can have different pricing from Anthropic’s standard rates.",
-                            _ => "Show usage recorded for this provider.",
+                        if p.driver_name() == "Claude" {
+                            "Show usage from G3 threads and imports. Custom endpoints can have different pricing."
+                        } else {
+                            "Show usage from G3 threads and imported sessions."
                         },
                         self.settings_click("usage-provider", cx, move |this, _, _| {
+                            if !this.can_review_usage(){return;}
                             this.state
                                 .options
                                 .preferences
@@ -1419,6 +1417,7 @@ impl Workspace {
                         })
                         .aria_label("Usage access")
                         .map(|s| self.provider_button(s, "usage-provider", cx))
+                        .when(!self.can_review_usage(),|s|s.opacity(0.5).cursor_default())
                         .h(px(if self.preferences.phone { 22. } else { 18. }))
                         .child(self.toggle_track(usage)),
                     )
@@ -1426,6 +1425,32 @@ impl Workspace {
                     .border_t_1()
                     .border_color(self.settings_line()),
                 )
+                .when_some(self.state.usage_history.as_ref().filter(|_| {
+                    self.state.client_scopes.is_none() && p.driver_name()==p.name
+                        && matches!(p.name.as_str(),"Codex"|"Claude"|"Pi")
+                }), |s,sources| {
+                    let name=p.name.clone();
+                    let granted=sources.contains_key(&name);
+                    let available=self.connected_host() && (granted || (usage && enabled));
+                    let description=if granted || (enabled && usage) {
+                        "Read local session files for Usage. Keep counts for up to 92 days. Turning this off clears those counts."
+                    } else {
+                        "Enable this provider and Usage access to include counts from other local sessions."
+                    };
+                    s.child(self.settings_row(
+                        "Include other sessions",description,
+                        self.settings_click("usage-history-provider", cx, move |this,_,_| {
+                            if available {
+                                this.request(Request::SetUsageHistory {provider:name.clone(),allowed:!granted});
+                            }
+                        })
+                        .aria_label("Include other sessions")
+                        .map(|s| self.provider_button(s,"usage-history-provider",cx))
+                        .when(!available,|s|s.opacity(0.5).cursor_default())
+                        .h(px(if self.preferences.phone {22.}else{18.}))
+                        .child(self.toggle_track(granted))
+                    ).px_0().border_t_1().border_color(self.settings_line()))
+                })
                 .child(self.settings_title("Setup").mt(px(30.)).mb(px(16.)));
             detail = detail.child(self.process_preferences(p, window, cx));
             detail = detail.child(self.provider_models(p, &filter, window, cx));

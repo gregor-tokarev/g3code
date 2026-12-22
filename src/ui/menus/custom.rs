@@ -31,6 +31,8 @@ enum Focus {
 }
 
 pub(in crate::ui) struct CustomSnooze {
+    pub(in crate::ui) host: Option<EntityId>,
+    pub(in crate::ui) group: bool,
     pub(in crate::ui) origin: Option<sidebar::SnoozeOrigin>,
     pub(in crate::ui) preset_times: Vec<(String, String, Option<i64>)>,
     twenty_four: bool,
@@ -52,6 +54,8 @@ impl Default for CustomSnooze {
         let initial = now + Duration::hours(1);
         let (pm, hour) = initial.hour12();
         Self {
+            host: None,
+            group: false,
             origin: None,
             preset_times: Vec::new(),
             twenty_four: false,
@@ -342,14 +346,18 @@ impl Workspace {
             cx.notify();
             return;
         };
-        self.act(
-            Act::Request(Request::Edit(
-                id,
-                Edit::Organize(Section::Snoozed, Some(wake)),
-            )),
-            window,
-            cx,
-        );
+        let edit = Edit::Organize(Section::Snoozed, Some(wake));
+        let action = if state.group {
+            GroupAction::Organize(edit).into()
+        } else if self
+            .thread_selection
+            .is_bulk_menu(Menu::Field(Field::Wake(id)))
+        {
+            Act::ApplySelection(sidebar::selection::Operation::Snooze(Some(wake)))
+        } else {
+            Act::Request(Request::Edit(id, edit)).on_host(state.host)
+        };
+        self.act(action, window, cx);
     }
 
     fn step_duration(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1099,7 +1107,11 @@ impl Workspace {
                     .when(!selected, |r| {
                         r.hover(|s| s.bg(rgb(if light { 0xeeeeee } else { 0x555555 })))
                     })
-                    .child(part_label(i, Some(value), self.custom_snooze.twenty_four)),
+                    .child(part_label(
+                        i,
+                        Some(value),
+                        self.custom_snooze.twenty_four,
+                    )),
                 );
             }
             clock = clock.child(column);

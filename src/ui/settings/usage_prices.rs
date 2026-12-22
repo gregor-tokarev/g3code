@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use crate::usage::{Price, Prices};
 
 mod view;
 
@@ -13,7 +13,8 @@ const HEADERS: [&str; 6] = [
 ];
 
 pub(super) struct Editor {
-    pub hide_environment: bool,
+    pub targets: Vec<Destination>,
+    saved: HashSet<Id>,
     pub apply: FocusHandle,
     dialog: FocusHandle,
     add: FocusHandle,
@@ -23,31 +24,31 @@ pub(super) struct Editor {
     horizontal: ScrollHandle,
     vertical: ScrollHandle,
     rows: Vec<Row>,
-    pending: Option<(u64, String)>,
-    pub(super) status: Option<Result<(), String>>,
+    pending: Option<Id>,
+    status: Option<Result<String, String>>,
+}
+
+pub(super) struct Destination {
+    pub id: Id,
+    pub label: String,
+    pub disabled: Option<&'static str>,
+    pub selected: bool,
+    original: Prices,
+    expected: Option<String>,
 }
 
 struct Row {
+    mixed: [bool; 6],
+    edited_mixed: bool,
     fields: [Entity<InputState>; 6],
     original: Option<[String; 6]>,
     removed: bool,
     reset: FocusHandle,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-pub(super) struct Price {
-    pub target: String,
-    pub rates: Option<[f64; 4]>,
-    // Older profiles saved the input rate for both blank cache fields.
-    // Only new rows can distinguish those from explicitly entered rates.
-    #[serde(default)]
-    implicit_cache: [bool; 2],
-}
-pub(super) type Prices = BTreeMap<String, Price>;
-
 #[derive(Default)]
 struct Changes {
-    prices: Prices,
+    tables: HashMap<Id, Prices>,
     dirty: bool,
     waiting: bool,
     errors: HashMap<usize, String>,
@@ -85,11 +86,17 @@ fn valid_edit(value: &str) -> bool {
 }
 
 impl Row {
-    fn new(values: Option<[String; 6]>, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    fn new(
+        values: Option<[String; 6]>,
+        mixed: [bool; 6],
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
         let mapped = values.as_ref().is_some_and(|r| !r[1].is_empty());
         let fields = std::array::from_fn(|i| {
             let text = values.as_ref().map(|r| r[i].clone()).unwrap_or_default();
             let hint = match i {
+                _ if mixed[i] => "Mixed",
                 0 => HEADERS[0],
                 1 if values.is_some() => "None",
                 1 => "Optional",
@@ -116,20 +123,46 @@ impl Row {
                     true
                 })
             });
-            cx.subscribe(&field, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(editor) = &mut this.preferences.usage.prices
-                {
-                    editor.status = None;
-                    cx.notify();
-                }
-            })
+            cx.subscribe_in(
+                &field,
+                window,
+                move |this, input, event: &InputEvent, w, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(editor) = &mut this.preferences.usage.prices
+                    {
+                        // A mixed cell starts empty. After typing and deleting
+                        // the value, an empty cell explicitly clears it on all
+                        // selected machines.
+                        if let Some(row) =
+                            editor.rows.iter_mut().find(|row| row.fields[i] == *input)
+                            && std::mem::take(&mut row.mixed[i])
+                        {
+                            row.edited_mixed = true;
+                            input.update(cx, |state, cx| {
+                                state.set_placeholder(
+                                    match i {
+                                        1 => "None",
+                                        2 | 3 => "0.00",
+                                        _ => "Input rate",
+                                    },
+                                    w,
+                                    cx,
+                                )
+                            });
+                        }
+                        editor.status = None;
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
             field
         });
         Self {
             fields,
             original: values,
+            mixed,
+            edited_mixed: false,
             removed: false,
             reset: cx.focus_handle(),
         }
@@ -143,11 +176,36 @@ impl Row {
 
     fn changed(&self, values: &[String; 6]) -> bool {
         self.removed
+            || self.edited_mixed
             || self.original.as_ref().map_or_else(
                 || values.iter().any(|v| !v.trim().is_empty()),
                 |original| values != original,
             )
     }
+}
+
+fn columns(model: String, price: Option<&Price>) -> [String; 6] {
+    let Some(price) = price else {
+        return [
+            model,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+    };
+    let [input, output, mut read, mut write] = price
+        .rates
+        .map(|r| r.map(|v| v.to_string()))
+        .unwrap_or_default();
+    if price.implicit_cache[0] {
+        read.clear();
+    }
+    if price.implicit_cache[1] {
+        write.clear();
+    }
+    [model, price.target.clone(), input, output, read, write]
 }
 
 impl Editor {
@@ -156,21 +214,77 @@ impl Editor {
     }
 
     pub(super) fn destination_locked(&self, cx: &App) -> bool {
-        self.locked() || self.rows.iter().any(|r| r.changed(&r.values(cx)))
+        self.locked()
+            || self.rows.iter().any(|r| {
+                let values = r.values(cx);
+                r.changed(&values)
+                    && (r.original.is_some() || values[1..].iter().any(|v| !v.trim().is_empty()))
+            })
     }
 
-    fn changes(&self, machine: &str, cx: &App) -> Changes {
-        let mut result = Changes::default();
+    fn changes(&self, cx: &App) -> Changes {
+        let mut all = Changes::default();
         let drafts: Vec<_> = self.rows.iter().map(|r| r.values(cx)).collect();
-        for (index, (row, fields)) in self.rows.iter().zip(&drafts).enumerate() {
-            let changed = row.changed(fields);
-            result.dirty |= changed;
-            if row.removed || (!changed && row.original.is_none()) {
+        all.dirty = self.rows.iter().zip(&drafts).any(|(r, f)| r.changed(f));
+        for host in self.targets.iter().filter(|h| h.selected) {
+            if host.disabled.is_some() {
+                all.waiting = true;
+                continue;
+            }
+            let fields = self
+                .rows
+                .iter()
+                .zip(&drafts)
+                .map(|(row, fields)| {
+                    let mut fields = fields.clone();
+                    if let Some(original) = &row.original {
+                        let previous =
+                            columns(original[0].clone(), host.original.get(&original[0]));
+                        for i in 1..6 {
+                            if row.mixed[i] {
+                                fields[i] = previous[i].clone();
+                            }
+                        }
+                    }
+                    fields
+                })
+                .collect::<Vec<_>>();
+            let prices = self.changes_for(host, &fields, &mut all);
+            if prices != host.original {
+                all.tables.insert(host.id, prices);
+            }
+        }
+        if all.tables.is_empty() {
+            all.waiting = true;
+        }
+        all
+    }
+
+    fn changes_for(
+        &self,
+        host: &Destination,
+        drafts: &[[String; 6]],
+        result: &mut Changes,
+    ) -> Prices {
+        let machine = &host.label;
+        let mut prices = Prices::new();
+        for (index, (row, fields)) in self.rows.iter().zip(drafts).enumerate() {
+            if row.removed || (row.original.is_none() && !row.changed(fields)) {
+                continue;
+            }
+            if let Some(original) = row.original.as_ref()
+                && !host.original.contains_key(&original[0])
+                && fields[1..].iter().all(|s| s.is_empty())
+            {
                 continue;
             }
             let [model, target, input, output, read, write] = fields.each_ref().map(|s| s.trim());
             let mut fail = |msg: String| {
-                result.errors.insert(index, msg);
+                let errors = result.errors.entry(index).or_default();
+                if !errors.is_empty() {
+                    errors.push(' ');
+                }
+                errors.push_str(&msg);
             };
             if model.is_empty() {
                 fail("Enter a model ID.".into());
@@ -183,8 +297,15 @@ impl Editor {
                 fail("This model already has a row. Edit its prices there.".into());
             } else if target == model {
                 fail("Map to a different model.".into());
+            } else if row.mixed[1]
+                && !target.is_empty()
+                && [input, output, read, write].iter().any(|s| !s.is_empty())
+            {
+                fail(format!(
+                    "{machine} maps this model. Clear its mapping or remove it from Apply to."
+                ));
             } else if !target.is_empty() {
-                result.prices.insert(
+                prices.insert(
                     model.into(),
                     Price {
                         target: target.into(),
@@ -193,7 +314,8 @@ impl Editor {
                     },
                 );
             } else if [input, output, read, write].iter().all(|s| s.is_empty())
-                && row.original.as_ref().is_none_or(|r| !r[1].is_empty())
+                && (row.original.is_none()
+                    || host.original.get(model).is_none_or(|p| p.rates.is_none()))
             {
                 // A model name by itself cannot be saved yet. Clearing an
                 // existing mapping without entering prices restores automatic pricing.
@@ -210,7 +332,7 @@ impl Editor {
                 ]
                 .map(rate);
                 if let [Some(a), Some(b), Some(c), Some(d)] = rates {
-                    result.prices.insert(
+                    prices.insert(
                         model.into(),
                         Price {
                             target: String::new(),
@@ -229,7 +351,7 @@ impl Editor {
             }
             let mut model = fields[0].trim();
             let mut seen = HashSet::new();
-            while let Some(price) = result.prices.get(model).filter(|p| !p.target.is_empty()) {
+            while let Some(price) = prices.get(model).filter(|p| !p.target.is_empty()) {
                 if !seen.insert(model) {
                     result.errors.insert(
                         index,
@@ -240,40 +362,66 @@ impl Editor {
                 model = &price.target;
             }
         }
-        result
-    }
-
-    fn rows(prices: Prices, window: &mut Window, cx: &mut Context<Workspace>) -> Vec<Row> {
         prices
-            .into_iter()
-            .map(|(model, price)| {
-                let [input, output, mut read, mut write] = price
-                    .rates
-                    .map(|rates| rates.map(|v| v.to_string()))
-                    .unwrap_or_default();
-                if price.implicit_cache[0] {
-                    read.clear();
-                }
-                if price.implicit_cache[1] {
-                    write.clear();
-                }
-                Row::new(
-                    Some([model, price.target, input, output, read, write]),
-                    window,
-                    cx,
-                )
-            })
-            .collect()
     }
 
-    fn tab(&self, window: &mut Window, cx: &mut App, machine: &str) {
-        let changes = self.changes(machine, cx);
+    pub(super) fn no_targets(&self) -> bool {
+        !self.targets.iter().any(|h| h.selected)
+    }
+
+    fn rebuild(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
+        // Set price can open the editor before a destination is chosen.
+        // Keep the prefilled ID across target changes until it has rates.
+        let new_rows = std::mem::take(&mut self.rows)
+            .into_iter()
+            .filter(|r| r.original.is_none())
+            .collect::<Vec<_>>();
+        let selected = self
+            .targets
+            .iter()
+            .filter(|d| d.selected)
+            .collect::<Vec<_>>();
+        let models = selected
+            .iter()
+            .flat_map(|h| h.original.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        self.rows = models
+            .into_iter()
+            .map(|model| {
+                let mut shared = columns(model.clone(), selected[0].original.get(model));
+                let mut mixed = [false; 6];
+                for target in &selected[1..] {
+                    let next = columns(model.clone(), target.original.get(model));
+                    let rates =
+                        |t: &Destination| t.original.get(model).is_some_and(|p| p.rates.is_some());
+                    for i in 1..6 {
+                        if next[i] != shared[i] || (i >= 2 && rates(target) != rates(selected[0])) {
+                            mixed[i] = true;
+                            shared[i].clear();
+                        }
+                    }
+                }
+                Row::new(Some(shared), mixed, window, cx)
+            })
+            .collect();
+        for row in new_rows {
+            let id = row.fields[0].read(cx).value();
+            if !selected.iter().any(|h| h.original.contains_key(id.trim())) {
+                self.rows.push(row);
+            }
+        }
+        self.saved.clear();
+        self.status = None;
+    }
+
+    fn tab(&self, window: &mut Window, cx: &mut App) {
+        let changes = self.changes(cx);
         let mut stops = Vec::new();
         if !self.destination_locked(cx) {
             stops.push((&self.apply, None));
         }
         let mut fields = Vec::new();
-        if !self.hide_environment && !self.locked() {
+        if !self.no_targets() && !self.locked() {
             stops.push((&self.add, Some((0, 6))));
             for (i, row) in self.rows.iter().enumerate() {
                 if !row.removed {
@@ -294,7 +442,7 @@ impl Editor {
         if changes.dirty && self.pending.is_none() {
             stops.push((&self.discard, None));
         }
-        if changes.valid() && !self.hide_environment && self.pending.is_none() {
+        if changes.valid() && !self.no_targets() && self.pending.is_none() {
             stops.push((&self.save, None));
         }
         stops.push((&self.close, None));
@@ -354,14 +502,110 @@ impl Editor {
 }
 
 impl Workspace {
+    pub(super) fn set_usage_price(&mut self, model: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.usage.model = None;
+        self.edit_prices(w, cx);
+        let Some(edit) = &mut self.preferences.usage.prices else {
+            return;
+        };
+        if edit
+            .rows
+            .iter()
+            .any(|r| r.original.as_ref().is_some_and(|r| r[0] == model))
+        {
+            return;
+        }
+        let row = Row::new(None, [false; 6], w, cx);
+        row.fields[0].update(cx, |s, cx| s.set_value(model.to_string(), w, cx));
+        if !edit.no_targets() {
+            row.fields[2].read(cx).focus_handle(cx).focus(w, cx);
+        }
+        edit.rows.push(row);
+        let scroll = edit.vertical.clone();
+        w.on_next_frame(move |w, _| {
+            scroll.scroll_to_bottom();
+            w.refresh();
+        });
+    }
+
     pub(super) fn usage_prices(&self) -> Prices {
         serde_json::from_str(self.preference("usage.prices", "{}")).unwrap_or_default()
     }
 
+    pub(super) fn choose_price_target(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self
+            .preferences
+            .usage
+            .prices
+            .as_mut()
+            .filter(|e| !e.destination_locked(cx))
+        else {
+            return;
+        };
+        if index == 0 {
+            let select = edit
+                .targets
+                .iter()
+                .any(|t| t.disabled.is_none() && !t.selected);
+            for target in &mut edit.targets {
+                target.selected = select && target.disabled.is_none();
+            }
+        } else if let Some(host) = edit
+            .targets
+            .get_mut(index - 1)
+            .filter(|t| t.disabled.is_none())
+        {
+            host.selected = !host.selected;
+        }
+        edit.rebuild(window, cx);
+    }
+
     pub(super) fn edit_prices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = Editor {
-            hide_environment: self.preferences.usage.hide_environment,
-            rows: Editor::rows(self.usage_prices(), window, cx),
+        use g3_server::transport::pairing::Scope;
+        let view = &self.preferences.usage;
+        let targets = self
+            .usage_hosts(cx)
+            .into_iter()
+            .map(|host| {
+                let expected = host
+                    .view
+                    .and_then(|h| h.state.options.preferences.get("usage.prices").cloned());
+                let parsed = serde_json::from_str::<Prices>(expected.as_deref().unwrap_or("{}"));
+                let disabled = match host.view {
+                    None => Some("Offline"),
+                    Some(h)
+                        if !h.has_scope(Scope::Settings) || !h.has_scope(Scope::Diagnostics) =>
+                    {
+                        Some("Read only")
+                    }
+                    Some(h) if !h.state.model_prices => Some("Update required"),
+                    _ if parsed.is_err() => Some("Invalid prices"),
+                    _ => None,
+                };
+                let selected = disabled.is_none()
+                    && view.prices.as_ref().map_or_else(
+                        || !view.hidden_environments.contains(&host.id),
+                        |p| p.targets.iter().any(|t| t.id == host.id && t.selected),
+                    );
+                Destination {
+                    id: host.id,
+                    label: host.name,
+                    selected,
+                    disabled,
+                    original: parsed.unwrap_or_default(),
+                    expected,
+                }
+            })
+            .collect();
+        let mut editor = Editor {
+            targets,
+            saved: HashSet::new(),
+            rows: Vec::new(),
             apply: cx.focus_handle(),
             dialog: cx.focus_handle(),
             add: cx.focus_handle(),
@@ -373,6 +617,7 @@ impl Workspace {
             pending: None,
             status: None,
         };
+        editor.rebuild(window, cx);
         if let Some(previous) = &self.preferences.usage.prices {
             // Saving or discarding replaces the table in the open dialog.
             // Keep its scroll position and restart Tab at the first control.
@@ -396,11 +641,11 @@ impl Workspace {
         };
         match key {
             "escape" => self.close_prices(window, cx),
-            "tab" => edit.tab(window, cx, self.machine()),
+            "tab" => edit.tab(window, cx),
             "enter" | "space" | "up" | "down"
                 if edit.apply.is_focused(window) && !edit.destination_locked(cx) =>
             {
-                self.open_price_filter(key == "up");
+                self.open_price_filter(key == "up", cx);
             }
             _ => return false,
         }
@@ -421,60 +666,112 @@ impl Workspace {
         }
     }
 
-    fn save_prices(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = &self.preferences.usage.prices else {
+    fn save_prices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use g3_server::transport::pairing::Scope;
+        let Some(edit) = self.preferences.usage.prices.as_ref() else {
             return;
         };
-        let changes = edit.changes(self.machine(), cx);
-        if !changes.valid() || edit.hide_environment || edit.pending.is_some() {
+        let mut changes = edit.changes(cx);
+        if !changes.valid() || edit.no_targets() || edit.pending.is_some() {
             return;
         }
-        let mut options = self.server_settings();
-        let value = serde_json::to_string(&changes.prices).expect("validated price table");
-        options
-            .preferences
-            .insert("usage.prices".into(), value.clone());
+        let mut batch = Vec::new();
+        for target in edit
+            .targets
+            .iter()
+            .filter(|t| t.selected && !edit.saved.contains(&t.id))
+        {
+            let Some(prices) = changes.tables.remove(&target.id) else {
+                continue;
+            };
+            let view = if self.state.environment_id == target.id {
+                Some(cx.weak_entity())
+            } else {
+                self.other_hosts(cx)
+                    .into_iter()
+                    .find(|(_, h)| h.state.environment_id == target.id)
+                    .and_then(|(id, _)| self.other_host(id, cx))
+                    .map(|h| h.downgrade())
+            };
+            batch.push((
+                target.id,
+                target.label.clone(),
+                view,
+                target.expected.clone(),
+                prices,
+            ));
+        }
+        let key = Id::new_v4();
         let edit = self.preferences.usage.prices.as_mut().unwrap();
-        match self.client.send(Request::Settings(options)) {
-            Ok(serial) => {
-                edit.pending = Some((serial, value));
-                edit.status = None;
+        edit.pending = Some(key);
+        edit.status = None;
+        cx.spawn_in(window, async move |owner, cx| {
+            let mut failures = Vec::new();
+            let mut saved = Vec::new();
+            for (id, name, view, previous, prices) in batch {
+                let Some(view) = view else {
+                    failures.push(format!("{name} is offline."));
+                    continue;
+                };
+                let expected = previous.clone();
+                let stored = serde_json::to_string(&prices).expect("model prices");
+                let result = Self::call_host(&view, cx, |host| {
+                    anyhow::ensure!(
+                        host.connected_host() && host.state.environment_id == id,
+                        "Disconnected."
+                    );
+                    anyhow::ensure!(
+                        host.has_scope(Scope::Settings)
+                            && host.has_scope(Scope::Diagnostics)
+                            && host.state.model_prices,
+                        "Cannot edit prices."
+                    );
+                    Ok(Request::SetModelPrices { previous, prices })
+                })
+                .await;
+                match result {
+                    Ok(api::Event::Ok) => {
+                        saved.push(id);
+                        let _ = view.update(cx, |ws, cx| {
+                            let prefs = &mut ws.state.options.preferences;
+                            if prefs.get("usage.prices") == expected.as_ref() {
+                                prefs.insert("usage.prices".into(), stored);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(e) => failures.push(format!("{name} · {e}")),
+                    _ => failures.push(format!("{name} did not confirm the save.")),
+                }
             }
-            Err(e) => edit.status = Some(Err(e.to_string())),
-        }
-    }
-
-    pub(in crate::ui) fn prices_response(
-        &mut self,
-        serial: Option<u64>,
-        event: &api::Event,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(edit) = &mut self.preferences.usage.prices else {
-            return false;
-        };
-        let Some((_, value)) = edit
-            .pending
-            .take_if(|(s, _)| Some(*s) == serial || matches!(event, api::Event::Disconnected(_)))
-        else {
-            return false;
-        };
-        match event {
-            api::Event::Ok => {
-                self.state
-                    .options
+            let _ = owner.update_in(cx, |ws, w, cx| {
+                let Some(edit) = ws
                     .preferences
-                    .insert("usage.prices".into(), value);
-                self.edit_prices(window, cx);
-                self.preferences.usage.prices.as_mut().unwrap().status = Some(Ok(()));
-            }
-            api::Event::Error(e) | api::Event::Disconnected(e) => {
-                edit.status = Some(Err(e.clone()))
-            }
-            _ => edit.status = Some(Err("The environment did not confirm this change.".into())),
-        }
-        cx.notify();
-        serial.is_some()
+                    .usage
+                    .prices
+                    .as_mut()
+                    .filter(|e| e.pending == Some(key))
+                else {
+                    return;
+                };
+                edit.pending = None;
+                if failures.is_empty() {
+                    let destinations = edit
+                        .targets
+                        .iter()
+                        .filter(|t| saved.contains(&t.id) || edit.saved.contains(&t.id))
+                        .map(|t| t.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ws.edit_prices(w, cx);
+                    ws.preferences.usage.prices.as_mut().unwrap().status = Some(Ok(destinations));
+                } else {
+                    edit.saved.extend(saved);
+                    edit.status = Some(Err(failures.join(" ")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

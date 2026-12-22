@@ -690,7 +690,7 @@ impl Workspace {
                                             .text_size(px(12.))
                                             .line_height(px(19.5))
                                             .whitespace_nowrap()
-                                            .child(data.text.clone()),
+                                            .child(broadcast::label(data.text.clone(), cx)),
                                     )
                                     .child(
                                         Scrollbar::vertical(scroll)

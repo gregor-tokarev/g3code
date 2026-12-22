@@ -113,73 +113,22 @@ impl Workspace {
         let result = find
             .result
             .filter(|_| !find.input.read(cx).value().is_empty());
-        let disabled = result.is_none_or(|(_, n)| n == 0);
-        let mut bar = row()
-            .absolute()
-            .occlude()
-            .top(px(52.))
-            .right(px(12.))
-            .w(px(352.))
-            .max_w(relative(0.94))
-            .h(px(40.))
-            .gap(px(4.))
-            .rounded(px(8.))
-            .px(px(6.))
-            .border_1()
-            .border_color(self.over())
-            .bg(self.surface())
-            .shadow_lg()
-            .child(
-                Input::new(&find.input)
-                    .appearance(false)
-                    .bordered(false)
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(14.)),
-            )
-            .child(
-                div()
-                    .min_w(px(40.))
-                    .text_center()
-                    .text_size(px(12.))
-                    .text_color(if disabled && result.is_some() {
-                        rgb(0xf55353)
+        Some(
+            self.surface_find_bar(
+                &find.input,
+                "Find in page",
+                result.map(|(active, total)| (active as usize, total as usize)),
+                |this, step, window, cx| {
+                    if step == 0 {
+                        this.close_preview_find(window, cx)
                     } else {
-                        self.dim()
-                    })
-                    .child(result.map_or_else(String::new, |(a, n)| format!("{a}/{n}"))),
-            );
-        let over = self.over();
-        for (i, (name, label, step)) in [
-            ("chevron-up", "Previous match", -1),
-            ("chevron-down", "Next match", 1),
-            ("x", "Close", 0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            bar = bar.child(
-                row()
-                    .id(("preview-find", i))
-                    .aria_label(label)
-                    .size(px(24.))
-                    .justify_center()
-                    .rounded(px(5.))
-                    .when(disabled && step != 0, |s| s.opacity(0.5))
-                    .when(!disabled || step == 0, |s| {
-                        s.cursor_pointer()
-                            .hover(move |s| s.bg(over))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if step == 0 {
-                                    this.close_preview_find(window, cx)
-                                } else {
-                                    this.panel_state.browser.step_find(step, cx)
-                                }
-                            }))
-                    })
-                    .child(icon(name).size(px(14.))),
-            );
-        }
-        Some(bar)
+                        this.panel_state.browser.step_find(step, cx)
+                    }
+                },
+                cx,
+            )
+            .top(px(52.))
+            .right(px(12.)),
+        )
     }
 }

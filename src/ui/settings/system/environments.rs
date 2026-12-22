@@ -1,6 +1,8 @@
 use super::*;
 use crate::client::Endpoint;
+use g3_server::transport::credentials::Receipt;
 use g3_server::transport::pairing::Scope;
+mod saved;
 use std::{
     path::Path,
     sync::{Arc, LazyLock},
@@ -8,10 +10,12 @@ use std::{
 };
 mod desktop;
 pub(in crate::ui) use desktop::Desktop;
+mod balancing;
 mod dialog;
 mod links;
 mod local;
 mod map;
+mod routing;
 
 #[derive(Default)]
 pub(in crate::ui::settings) struct EnvironmentState {
@@ -21,6 +25,7 @@ pub(in crate::ui::settings) struct EnvironmentState {
     focus: std::cell::OnceCell<EnvironmentFocus>,
     last_control: std::cell::RefCell<Option<FocusHandle>>,
     refreshed: bool,
+    forwarded_links: HashMap<u64, WeakEntity<Workspace>>,
     map: map::Map,
     dialog: Option<dialog::Form>,
     error: Option<String>,
@@ -99,9 +104,28 @@ impl EnvironmentState {
 struct SavedRoute {
     endpoint: Endpoint,
     name: String,
+    // Old clients stored a copy of the hardware hostname or a user alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_name: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    revoked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned: Option<bool>,
+}
+
+enum RouteName {
+    Reported(String, Id),
+    Custom(String),
 }
 
 struct Machine {
+    environment: Option<Id>,
     endpoint: Option<Endpoint>,
     name: String,
     connected: bool,
@@ -111,6 +135,7 @@ struct Machine {
     glyph: &'static str,
     view: Option<EntityId>,
     connecting: bool,
+    disabled: bool,
 }
 
 impl Machine {
@@ -120,7 +145,9 @@ impl Machine {
             .map_or_else(|| "This machine".into(), Endpoint::label)
     }
     fn status(&self) -> &'static str {
-        if self.connecting {
+        if self.disabled {
+            "Off"
+        } else if self.connecting {
             "Connecting…"
         } else if self.connected {
             "Connected"
@@ -136,7 +163,7 @@ struct OpenRoute {
 }
 
 // Connections belong to this desktop, never to a remote server's preferences.
-// Only host names, SSH options and display names survive closing the application.
+// A saved direct route can reference a grant in the system credential store.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum PendingSwitchRequest {
     Draft {
@@ -158,6 +185,9 @@ pub(super) struct PendingHostSwitch {
 struct Routes {
     path: PathBuf,
     saved: Vec<SavedRoute>,
+    // A source can permit reconnection within this app session without
+    // the desktop opting into persistent storage.
+    sessions: HashMap<Endpoint, (Receipt, String)>,
     open: Vec<OpenRoute>,
     foreground: Entity<Workspace>,
     pending_switch: Option<PendingHostSwitch>,
@@ -182,6 +212,7 @@ impl Routes {
         Self {
             path,
             saved: loaded.unwrap_or_default(),
+            sessions: Default::default(),
             open: Vec::new(),
             foreground,
             pending_switch: None,
@@ -191,22 +222,45 @@ impl Routes {
         }
     }
 
-    fn save(&mut self, endpoint: &Endpoint, name: Option<String>) -> anyhow::Result<()> {
+    fn save(&mut self, endpoint: &Endpoint, name: Option<RouteName>) -> anyhow::Result<()> {
         if let Some(e) = self.load_error.as_ref() {
             anyhow::bail!("{e}")
         }
         let mut routes = self.saved.clone();
         if let Some(name) = name {
+            let (name, custom_name, environment) = match name {
+                RouteName::Reported(s, id) => (s, Some(false), (!id.is_nil()).then_some(id)),
+                RouteName::Custom(s) => (s, Some(true), None),
+            };
             if let Some(old) = routes.iter_mut().find(|r| &r.endpoint == endpoint) {
-                old.name = name;
+                if custom_name == Some(true) || old.custom_name == Some(false) {
+                    old.name = name;
+                    old.custom_name = custom_name;
+                }
+                if custom_name == Some(false) {
+                    old.environment = environment;
+                }
             } else {
                 routes.push(SavedRoute {
                     endpoint: endpoint.clone(),
                     name,
+                    custom_name,
+                    environment,
+                    receipt: None,
+                    revoked: false,
+                    disabled: false,
+                    pinned: None,
                 });
             }
         } else {
             routes.retain(|r| &r.endpoint != endpoint);
+        }
+        self.persist(routes)
+    }
+
+    fn persist(&mut self, routes: Vec<SavedRoute>) -> anyhow::Result<()> {
+        if let Some(error) = &self.load_error {
+            anyhow::bail!("{error}");
         }
         if let Some(parent) = self.path.parent() {
             let mut dir = std::fs::DirBuilder::new();
@@ -337,6 +391,15 @@ impl Workspace {
             .child(retry)
     }
 
+    pub(in crate::ui::settings) fn saved_usage_environments(&self, cx: &App) -> Vec<(Id, String)> {
+        cx.global::<Routes>()
+            .saved
+            .iter()
+            .filter(|r| !r.disabled)
+            .filter_map(|r| r.environment.map(|id| (id, r.name.clone())))
+            .collect()
+    }
+
     fn machines(&self, cx: &App) -> Vec<Machine> {
         let routes = cx.global::<Routes>();
         let mut machines = Vec::new();
@@ -348,7 +411,7 @@ impl Workspace {
             let open = routes.open.iter().find(|r| &r.endpoint == endpoint);
             let live = if current {
                 Some((
-                    self.machine().to_owned(),
+                    self.desktop_host_name(cx),
                     !self.disconnected,
                     self.state.server_version.clone(),
                     self.pref_on("environment.pinned", false),
@@ -358,7 +421,7 @@ impl Workspace {
                 open.map(|r| {
                     let view = r.workspace.read(cx);
                     (
-                        view.machine().to_owned(),
+                        view.desktop_host_name(cx),
                         !view.disconnected,
                         view.state.server_version.clone(),
                         view.pref_on("environment.pinned", false),
@@ -370,13 +433,21 @@ impl Workspace {
                 .saved
                 .iter()
                 .find(|r| Some(&r.endpoint) == endpoint.as_ref());
-            let Some(name) = saved
-                .map(|r| r.name.clone())
-                .or_else(|| live.as_ref().map(|(name, ..)| name.clone()))
+            let Some(name) = live
+                .as_ref()
+                .map(|(name, ..)| name.clone())
+                .or_else(|| saved.map(|r| r.name.clone()))
             else {
                 return;
             };
             machines.push(Machine {
+                environment: if current {
+                    Some(self.state.environment_id)
+                } else {
+                    open.map(|r| r.workspace.read(cx).state.environment_id)
+                }
+                .filter(|id| !id.is_nil())
+                .or_else(|| saved.and_then(|route| route.environment)),
                 endpoint: endpoint.clone(),
                 name,
                 current,
@@ -384,7 +455,10 @@ impl Workspace {
                 connecting: endpoint
                     .as_ref()
                     .is_some_and(|e| routes.connecting.contains(e)),
-                pinned: live.as_ref().is_some_and(|(_, _, _, pin, _)| *pin),
+                pinned: saved
+                    .and_then(|s| s.pinned)
+                    .unwrap_or_else(|| live.as_ref().is_some_and(|(_, _, _, pin, _)| *pin)),
+                disabled: saved.is_some_and(|s| s.disabled),
                 glyph: live.as_ref().map_or("server", |(_, _, _, _, glyph)| *glyph),
                 connected: live.as_ref().is_some_and(|(_, on, ..)| *on),
                 version: live.map(|(_, _, version, ..)| version).unwrap_or_default(),
@@ -421,6 +495,9 @@ impl Workspace {
         if cx.global::<Routes>().connecting.contains(endpoint) {
             return;
         }
+        if self.try_resume_route(endpoint, window, cx) {
+            return;
+        }
         self.add_environment(Some(endpoint), window, cx);
         if matches!(endpoint, Endpoint::Ssh { .. }) {
             self.submit_environment(window, cx);
@@ -441,7 +518,7 @@ impl Workspace {
             }
             return row();
         };
-        let mut controls = row().gap(px(8.));
+        let mut controls = row().gap(px(6.));
         if cx
             .global::<Routes>()
             .saved
@@ -451,6 +528,7 @@ impl Workspace {
             let rename = endpoint.clone();
             let forget = endpoint.clone();
             let name = machine.name.clone();
+            controls = controls.child(self.saved_controls(machine, &endpoint, cx));
             controls = controls
                 .child(
                     self.settings_click("rename-environment", cx, move |this, w, cx| {
@@ -466,6 +544,9 @@ impl Workspace {
                     .px(px(8.))
                     .child("Forget"),
                 );
+        }
+        if machine.disabled {
+            return controls;
         }
         controls.child(
             self.settings_button("open-environment", cx, move |this, w, cx| {
@@ -636,12 +717,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
-        if self.links_on()
-            && !self.preferences.environment.refreshed
-            && !self.state.links.is_empty()
+        if !self.preferences.environment.refreshed
+            && let Some(owner) = self.map_owner(cx).filter(|o| !o.state.links.is_empty())
         {
+            let source = owner.host_id;
             self.preferences.environment.refreshed = true;
-            self.request(Request::Link(api::LinkRequest::Refresh));
+            self.request_link(source, api::LinkRequest::Refresh, cx);
         }
         let machines = self.machines(cx);
         let local = machines.iter().any(|m| m.endpoint.is_none() && m.connected);
@@ -832,8 +913,11 @@ impl Workspace {
                     .h(px(if self.preferences.phone {22.} else {18.})).rounded_full().child(local_track))]),
             col().flex_none().gap(px(10.)).child(head).when_some(error,|s,e|s.child(small().text_color(rgb(0xf85454)).child(e))).child(body)
         ];
-        if list && self.links_on() {
+        if list && self.map_owner(cx).is_some() {
             sections.push(self.link_list(cx));
+        }
+        if machines.len() >= 2 && !self.client.chooser {
+            sections.push(self.load_settings(&machines, cx));
         }
         self.remember_environment_focus();
         sections

@@ -14,6 +14,8 @@ pub(crate) struct Runtime {
     pub compact: Option<u32>,
     pub ask_resume: bool,
     pub suggest: bool,
+    /// Original slash input plus whether the discovery cache knew this command.
+    pub pi_command: Option<(String, bool)>,
 }
 
 fn expand(value: &str) -> Result<String> {
@@ -88,6 +90,7 @@ impl Runtime {
             compact,
             ask_resume: true,
             suggest: false,
+            pi_command: None,
         })
     }
     pub fn save(db: &Store, p: &Provider, key: String, value: String) -> Result<()> {

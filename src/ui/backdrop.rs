@@ -130,7 +130,10 @@ impl Layer {
             let [b, g, r, _] = pixel.0.map(usize::from);
             pixel.0 = colors[(77 * r + 150 * g + 29 * b + 128) >> 8];
         }
-        self.set_image(Some(Arc::new(RenderImage::new([Frame::new(pixels)]))), window);
+        self.set_image(
+            Some(Arc::new(RenderImage::new([Frame::new(pixels)]))),
+            window,
+        );
     }
 }
 
@@ -259,7 +262,13 @@ impl Backdrop {
     }
 
     #[cfg(target_os = "macos")]
-    fn store_cached(&mut self, key: u64, radius: f32, image: Arc<RenderImage>, window: &mut Window) {
+    fn store_cached(
+        &mut self,
+        key: u64,
+        radius: f32,
+        image: Arc<RenderImage>,
+        window: &mut Window,
+    ) {
         if let Some(old) = self.cached.replace(CachedBackdrop {
             key,
             radius_bits: radius.to_bits(),
@@ -654,6 +663,7 @@ impl Workspace {
                     | Menu::DeviceSetup
                     | Menu::NewThread
                     | Menu::AddProject
+                    | Menu::ProjectHosts
                     | Menu::Themes
                     | Menu::Appearance
                     | Menu::PaletteThread(..)
@@ -670,6 +680,7 @@ impl Workspace {
                     | Menu::ConfirmPush
                     | Menu::ConfirmScript(_)
                     | Menu::Move(_)
+                    | Menu::Transfer(_)
             )
         );
         // A default-ref prompt keeps the floating details card behind it.
@@ -681,6 +692,7 @@ impl Workspace {
         let main = self.settings.is_some()
             || modal_menu
             || self.removing_image.is_some()
+            || self.attachment_transfers.previewing()
             || self.inbox.as_ref().is_some_and(|i| i.saving)
             || self
                 .workflows
@@ -720,11 +732,9 @@ impl Workspace {
                     } else if index == 0 && self.backdrop.launcher_background.image.is_some() {
                         self.backdrop.launcher_background.image.take()
                     } else if index == 0 && self.backdrop.picker.open && !keep_completions {
-                        self.backdrop
-                            .picker
-                            .image
-                            .clone()
-                            .or_else(|| base_key.and_then(|key| self.backdrop.cached_image(key, 1.)))
+                        self.backdrop.picker.image.clone().or_else(|| {
+                            base_key.and_then(|key| self.backdrop.cached_image(key, 1.))
+                        })
                     } else if index == 0
                         && let Some(key) = base_key
                     {
@@ -759,14 +769,7 @@ impl Workspace {
                         self.backdrop.drawer.set_image(Some(image), window);
                     } else {
                         self.backdrop.drawer.clear(window);
-                        self.schedule_macos_blur(
-                            BlurTarget::Drawer,
-                            base_key,
-                            3.,
-                            1.,
-                            window,
-                            cx,
-                        );
+                        self.schedule_macos_blur(BlurTarget::Drawer, base_key, 3., 1., window, cx);
                     }
                 } else {
                     self.backdrop.drawer.clear(window);
@@ -792,8 +795,7 @@ impl Workspace {
                     || self.thread_hint.visible()
                     || self.floating_details(window)
                     || self.skill_preview.is_some()
-                    || self.model_preview.is_some()
-                    || self.thread_search.history_open());
+                    || self.model_preview.is_some());
         if self.backdrop.picker.open != picker {
             self.backdrop.launcher_background.reset(window);
             self.backdrop.picker.open = picker;

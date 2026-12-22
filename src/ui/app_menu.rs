@@ -10,6 +10,8 @@ enum Command {
     Settings,
     Updates,
     Quit,
+    #[cfg(target_os = "macos")]
+    CloseWindow,
     PasteText,
     Scale(i8),
     #[cfg(not(target_os = "macos"))]
@@ -69,7 +71,7 @@ pub(super) fn init(cx: &mut App) {
             Item::action("Quit G3 Code", Quit),
         ]),
         #[cfg(target_os = "macos")]
-        AppMenu::new("File").items([Item::action("Close Window", Quit)]),
+        AppMenu::new("File").items([Item::action("Close Window", CloseWindow)]),
         #[cfg(not(target_os = "macos"))]
         AppMenu::new("File").items([settings(), Item::separator(), Item::action("Quit", Quit)]),
         AppMenu::new("Edit").items([
@@ -132,6 +134,12 @@ pub(super) fn focused(window: &Window) -> bool {
 pub(super) fn bind_window(handle: AnyWindowHandle, cx: &mut App) {
     cx.on_action(move |&command: &Command, cx| {
         cx.defer(move |cx| {
+            let (handle, view) = cx
+                .active_window()
+                .and_then(|active| {
+                    settings::Desktop::thread_window(active, cx).map(|view| (active, view))
+                })
+                .unwrap_or_else(|| (handle, settings::Desktop::foreground(cx)));
             let _ = handle.update(cx, |_, window, cx| {
                 if !window.is_window_active()
                     && matches!(
@@ -141,7 +149,7 @@ pub(super) fn bind_window(handle: AnyWindowHandle, cx: &mut App) {
                 {
                     window.activate_window();
                 }
-                settings::Desktop::foreground(cx).update(cx, |view, cx| {
+                view.update(cx, |view, cx| {
                     view.app_menu_command(command, window, cx);
                 });
             });
@@ -170,6 +178,12 @@ impl Workspace {
                 }
             }
             Quit => self.act(Act::Quit, window, cx),
+            #[cfg(target_os = "macos")]
+            CloseWindow => {
+                if self.can_close(window, cx) {
+                    window.remove_window();
+                }
+            }
             Scale(delta) => self.adjust_ui_scale(delta, window, cx),
             #[cfg(not(target_os = "macos"))]
             FullScreen => window.toggle_fullscreen(),
@@ -198,7 +212,8 @@ impl Workspace {
                             .and_then(|i| i.text())
                             .filter(|s| !s.is_empty())
                     {
-                        input.update(cx, |state, cx| state.replace(text, window, cx));
+                        let text = composer::thread::unbound(&text);
+                        input.update(cx, |state, cx| state.replace(text.as_ref(), window, cx));
                     }
                 } else {
                     window.dispatch_action(Box::new(Paste), cx);

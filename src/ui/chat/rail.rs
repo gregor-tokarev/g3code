@@ -29,6 +29,34 @@ pub(super) fn summary(text: &str) -> String {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn navigate_turn(
+        &mut self,
+        next: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let side = self.side_input_focused(window, cx)
+            || self.area_focus.side_transcript.contains_focused(window, cx);
+        let (messages, scroll) = if side {
+            let Some(Panel::Side(id)) = self.panel else {
+                return;
+            };
+            let Some((messages, scroll, _)) = self.reply_context(id) else {
+                return;
+            };
+            (messages, scroll)
+        } else {
+            (self.messages.as_slice(), &self.timeline)
+        };
+        let prompts = self.prompt_rows(messages, side);
+        let current = current_index(&prompts, scroll);
+        if let Some(row) = adjacent_prompt(&prompts, scroll, current, next) {
+            jump(scroll, row);
+            self.hint = None;
+            cx.notify();
+        }
+    }
+
     fn prompt_rows(&self, messages: &[Message], side: bool) -> Vec<(usize, usize, Id)> {
         let mut prompts = Vec::new();
         // A side timeline begins with the "Context from" row.
@@ -374,18 +402,12 @@ impl Workspace {
             );
         }
         let mut next_button = None;
-        for (previous, name, icon_name, target) in [
-            (true, "Previous turn", "chevron-up", current.checked_sub(1)),
-            (
-                false,
-                "Next turn",
-                "chevron-down",
-                (current + 1 < count && scroll.max_offset().y + scroll.offset().y > px(1.))
-                    .then_some(current + 1),
-            ),
+        for (previous, name, icon_name) in [
+            (true, "Previous turn", "chevron-up"),
+            (false, "Next turn", "chevron-down"),
         ] {
+            let target = adjacent_prompt(&prompts, scroll, current, !previous);
             let scroll = scroll.clone();
-            let target = target.map(|i| prompts[i].0);
             let trigger = match (side, previous) {
                 (true, true) => "side-turn-prev",
                 (true, false) => "side-turn-next",
@@ -461,6 +483,20 @@ impl Workspace {
             })
             .child(container.child(rail).children(next_button))
     }
+}
+
+fn adjacent_prompt(
+    prompts: &[(usize, usize, Id)],
+    scroll: &ScrollHandle,
+    current: usize,
+    next: bool,
+) -> Option<usize> {
+    let target = if next {
+        (scroll.max_offset().y + scroll.offset().y > px(1.)).then_some(current + 1)?
+    } else {
+        current.checked_sub(1)?
+    };
+    prompts.get(target).map(|p| p.0)
 }
 
 fn current_index(prompts: &[(usize, usize, Id)], scroll: &ScrollHandle) -> usize {

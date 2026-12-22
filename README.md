@@ -4,7 +4,7 @@
 
 An independent, unofficial Rust desktop client and local server for coding agents, based on [T3 Code](https://github.com/pingdotgg/t3code). The desktop uses GPUI Kit. The server and desktop communicate in process or over an authenticated WebSocket. Both use the same Rust engine.
 
-**This is a partial port.** It has its own storage and wire protocol. Existing T3 clients, accounts, and server databases cannot be used interchangeably with G3. See [the manual review of all 672 original screenshot pairs](docs/visual-review/README.md), [coverage and verification](docs/coverage.md) and [measurements](benchmarks/README.md).
+**This is a partial port.** It has its own storage and wire protocol. Existing T3 clients, accounts, and server databases cannot be used interchangeably with G3. See [the December desktop comparison](docs/visual-review/desktop-parity.md), [the manual review of all 672 original screenshot pairs](docs/visual-review/README.md), [coverage and verification](docs/coverage.md) and [measurements](benchmarks/README.md).
 
 ## Start on Linux or macOS
 
@@ -33,21 +33,30 @@ Release artifacts are built by the [release workflow](.github/workflows/release.
 | Open or hide terminal / new terminal with terminal focus | Ctrl+J / Ctrl+N |
 | Toggle browser preview | Ctrl+Shift+J |
 | Model / effort / permissions | Ctrl+Shift+M / E / A |
+| Decrease / increase effort | Ctrl+Shift+, / Ctrl+Shift+. |
+| Next / previous thread | Ctrl+Tab / Ctrl+Shift+Tab |
+| Split terminal / split vertically | Ctrl+D / Ctrl+Shift+D in a terminal |
 | Insert newline / recall previous prompt | Shift+Enter / Up in an empty composer |
 | Stash or restore draft / save open document | Ctrl+S |
 | Rename thread | F2 |
 | Settle or reopen thread | Ctrl+Shift+S |
-| Workspace mode in a Git draft | Ctrl+Shift+L |
+| Workspace mode / branch / previous worktree | Ctrl+Shift+X / Ctrl+Shift+G / Ctrl+Shift+L |
 
-Use Cmd for the main shortcut modifier on macOS. Change shortcuts under Settings → Keybindings. Click a binding to record new keys and save the change. The action menu also offers Unassign and Reset to default. With a local desktop, **Open keybindings.json** opens the overrides in the system editor. The desktop reloads saved changes and flags invalid entries.
+Use Cmd for the main shortcut modifier on macOS. Thread switching with Tab and the effort shortcuts above still use Control. Bind **Recent Threads** in Settings to switch in visit order. Change shortcuts under Settings → Keybindings. Click a binding to record new keys and save the change. The action menu also offers Unassign and Reset to default. With a local desktop, **Open keybindings.json** opens the overrides in the system editor. The desktop reloads saved changes and flags invalid entries.
 
 On macOS, press **Cmd+Q** once to quit. On Linux, hold **Ctrl+Q**. Change this under **Settings → General → Confirmations → Quit shortcut**. A saved choice takes precedence over the default. G3 still warns about unsaved files and agents that could be interrupted.
 
-Click **Search** in the sidebar to filter conversations by title, thread ID, project, known branch, linked pull request or message text. Select an excerpt to open the conversation with Find on that message. Press Escape to clear a search. With the field empty, the history button recalls up to ten recent queries. **Clear search history** removes the saved list on this desktop. **Ctrl+K** opens the separate command palette. In Settings, **Ctrl+F** selects the search field.
+If you have an unfinished answer, **Save answers and quit** adds edited text and completed attachments to the conversation’s draft. It leaves out private inputs, approvals, selected options and unchanged suggestions. Finish any upload first. Check the draft before sending it when you return.
 
-Right-click a conversation and choose **Copy** to copy its ID or link. Paste a link into another draft in the same G3 workspace to insert a thread reference. The reference identifies the thread by title and ID. It does not transfer the conversation history or grant access to the workspace. The macOS bundle registers the `g3code://` URL scheme (`CFBundleURLTypes`) and the Linux packages register `x-scheme-handler/g3code`, so opening `g3code://threads/<uuid>` focuses the desktop and jumps straight to that conversation. You can also pass a link directly on the command line: `g3code 'g3code://threads/<uuid>'`.
+Click **Search** in the sidebar to filter conversations by title, thread ID, project, known branch, linked pull request or message text. Select an excerpt to open the conversation with Find on that message. Press Escape to clear a search. With the field empty, the history button recalls up to ten recent queries. **Clear search history** removes the saved list on this desktop. **Ctrl+K** opens the command palette. Search across connected machines, including message text, or paste a conversation link. Opening a result reveals the conversation even if the old project filter hid it. In Settings, **Ctrl+F** selects the search field.
+
+Right-click a conversation and choose **Copy** for its ID or link. Open `g3code://threads/<uuid>` to jump to the thread, or run `g3code 'g3code://threads/<uuid>'`. A shared prompt link such as `g3code://new?prompt=Review%20the%20README` opens a draft for review. Nothing is sent automatically.
+
+Use **@**, paste a thread link or drag a thread into another draft to reference it. Click the reference to read the conversation alongside the draft. **Sending the draft can give the agent access to the referenced messages.** Agents with the thread reader can request pages of conversation text for references in the prompt. Access across machines also requires a permitted link. Dropping a conversation from another machine can copy its visible transcript to the destination as a JSONL attachment, up to 8 MiB. Check the destination before sharing.
 
 In the sidebar, Ctrl-click or Command-click selects individual conversation cards and Shift-click selects a range. Right-click the selection for group actions. Drag a card to reorder it or move it between sections. Press Escape during a drag to cancel. The sidebar keeps a reopened draft’s original preview while you type. Leaving the draft updates its preview.
+
+Under **Settings → Labs**, **Thread groups** lets you name, pin, reorder, snooze and settle related conversations. **Thread pop-out windows** lets you open a thread in its own window and bring it back. **Broadcast mode** masks detected addresses, keys and prices on screen. It can miss sensitive content. Copied and sent text stays unchanged.
 
 Use **Ctrl+N** to choose a project when several are available. Type a name to narrow the list. Click the pin or use Ctrl+Shift+P to keep a project near the top. The project name above a fresh draft opens a compact menu. **Add project → Local folder** lets you browse directories, complete a path with Tab, or type an absolute path. Use **Add** to open the selected folder. **Create & Add** creates the folder first.
 
@@ -59,13 +68,17 @@ The Codex model picker reads the catalog from the installed CLI. Switching to a 
 
 SSH sessions stay in the same window when you close Settings. Saved SSH connections are tried again when G3 opens. **Open** switches to that machine. The sidebar shows conversations from connected machines. Select a thread to visit its host.
 
-For a new conversation, choose a project or **No project**. Click the machine below the unsent draft or press **Cmd+Shift+H** on Mac or **Ctrl+Shift+H** on Linux. In **Run on**, choose the other host. If it lacks the repository, use **Add project** to open or clone it there. Attached files stay on the original machine. A sent thread stays on its original host.
+For a new conversation, choose a project or **No project**. Click the machine below the unsent draft or press **Cmd+Shift+H** on Mac or **Ctrl+Shift+H** on Linux. In **Run on**, choose the other host. If it lacks the repository, use **Add project** to open or clone it there. Existing attachment paths belong to their source machine. **Settings → Environments → Load balancing** can choose a compatible host for a new draft. Set a host to **Manual only** to keep it out of automatic choices.
+
+To move an eligible conversation, choose **Continue on another machine…** and review the destination. This requires linked G3 machines. G3 transfers up to 2,000 messages and 4 MiB of text, with up to 50 MiB for the Git pack and local files. Git projects arrive in a separate worktree. Check for secrets in Git history, edits and untracked files. Scratch moves skip ignored files, `.env` files and `node_modules`. The old conversation keeps a record of the move. The destination starts a fresh agent session.
+
+To compare models on a new Git thread, Shift-click models in the picker. Sending starts work in separate worktrees. Each model can incur its own charges. Review any failures before retrying.
 
 To try delegation, enable and sign into Codex and Claude on the chosen machine. Ask Codex to run an Opus subagent and say hi. In Supervised mode approve the launch when prompted. Click the subagent card to open the child conversation beside the parent. The child receives the assigned task and cannot request a higher permission mode. Delegation supports both shared checkouts and separate Git worktrees (`isolation: "worktree"`), as well as cross-host delegation to linked G3 environments (`environmentId`). Subagent cards display the worktree branch or remote host badge.
 
 Turning off **Local environment** stops the local desktop engine. With no other host open the desktop shows the environment picker. The choice persists. Enable the switch there to reopen local projects. A CLI command can still launch an independent local engine when the desktop engine is off.
 
-**Settings → Sharing & access** shows the current connection and its permissions. Choose **Create link**, enter an optional name and select permissions. A new link replaces the last unused link. Paste the copied link into **Remote link → Host** within five minutes. Each link works once. Use it locally or through a private tunnel that forwards the same loopback port. Close the host window or revoke the client to end access. MCP configurations copied here are read-only. G3 Connect is unavailable in this build. G3 uses its own protocol and cannot pair with the upstream service.
+**Settings → Sharing & access** shows the current connection and its permissions. Choose **Create link**, enter an optional name and select permissions. A new link replaces the last unused link. Paste the copied link into **Remote link → Host** within five minutes. Each link works once. Use it locally or through a private tunnel that forwards the same loopback port. Temporary connections end when the client exits normally. For optional reconnect, the invitation must allow it and the recipient must choose **Remember in the system credential store if allowed**. This uses the macOS Keychain or Linux Secret Service. A direct desktop grant requires the same running listener and expires 30 days after its last connection. Revoke a session on its host to end access. A read-only connection keeps new drafts on the viewing desktop and cannot send messages or run a terminal. MCP configurations copied here are read-only. G3 Connect is unavailable in this build. G3 uses its own protocol and cannot pair with the upstream service.
 
 Only grant access to people you trust. Even read-only clients can see conversations and drafts. Agent, provider, Git, terminal and file operations can act with the server account’s privileges. App permissions do not sandbox a shell or a full-access agent.
 
@@ -79,13 +92,17 @@ Right-click the Thread details card or open its picker in Appearance to choose a
 
 Use **Ctrl+T → Side chat** for a separate conversation beside the current one. The first message sends a shortened transcript of the parent conversation to the selected agent when both share the same folder. The new chat starts with the parent's agent settings. Change its model, effort and permissions in its own composer. Each conversation keeps a separate draft. **Add to chat** puts a clickable conversation reference into the parent draft. Sending that draft shares a shortened text history of the side chat with the parent’s agent. Click the side chat title to open it in the main view. You can return to the parent and reopen a side chat from Thread details.
 
-By default, Enter steers an active Codex turn with a text follow-up. Ctrl+Enter queues it for the next turn. Settings → Chat lets you change that behavior. While an approval is on screen, sending text declines and redirects the request. Use Ctrl+Enter to queue without answering the approval. Check conversation history before retrying a send if the connection drops.
+For agent questions, use the answer box and review any attachments before submitting. If you stop a run or the provider exits while you type, G3 returns ordinary unfinished answers to the draft. Pi supports interactive input, editor prompts, suggested text and timed questions. When a request expires, its buttons disappear. Choosing **Set up** for an unavailable provider opens that machine’s setup page. You can go back to the draft.
+
+By default, Enter steers an active Codex turn with a text follow-up. Ctrl+Enter queues it for the next turn. Settings → Chat lets you change that behavior. When an approval offers **Decline**, sending a replacement instruction declines the request and queues the new instruction first. Use Ctrl+Enter to queue without answering the approval. Check conversation history before retrying a send if the connection drops.
 
 Search for **Response streaming** in the command palette. The desktop shows completed paragraphs and fenced code blocks by default. Choose **Wait for the full response** or **Show as it arrives** to change this. The server still streams the original text, and the desktop shows the context needed for approvals.
 
 Click a changed line in a diff or the comment icon in the file editor to add feedback to the current draft. The text includes a file name, line number and quote. You can edit it before sending. The Changes panel separates staged and unstaged edits. Expand folded lines to see surrounding code when available. Large patches may have limited context.
 
 Click **Changes** in Thread details to review the **Current turn** while it runs or the **Latest turn** after it finishes. The comparison starts with the files as they were when the turn began. Simultaneous edits to the same checkout can appear together. Use separate worktrees for independent work. Older servers can show saved turns only.
+
+Choose **Edit from here** on a prompt to rewind the conversation and put the prompt and its attachments back in the composer. **Rewind messages only** leaves the files alone. **Rewind and restore files** can overwrite later edits to affected files. It requires write access, complete checkpoints and an isolated scratch folder or a separate Git worktree on the recorded branch. Shared folders, a project’s main checkout and older Git checkpoints without a branch support message rewind only.
 
 Open the source menu in **Diff** to choose an earlier **Turn**, the full branch comparison under **Changes**, **Uncommitted** edits or individual **Commits**. Use the flask button to hide or show test files. The totals still cover every file. The folder button opens the file tree.
 
@@ -99,7 +116,7 @@ Mermaid files (`.mmd` and `.mermaid`) open as diagrams. Click the drawing to enl
 
 Under **Settings → Projects**, select a project to manage its name, icon, folders, actions and checkouts. Checkouts with the same Git remote can share a sidebar entry. Use the repository selector in the diff panel to inspect a tracked folder. Removing a checkout here deletes its conversations from the G3 database and keeps the files on disk. Review the selected checkouts and thread count before confirming.
 
-To bring in prior conversations, open **Settings → Projects → Import projects and their threads**. Review the suggested folders and change the checkboxes before continuing. Recent Git projects with at least three sessions can be preselected. Expand **Other folders** for non-Git directories. The import opens a new draft and puts imported conversations under **Settled**. Starting without an agent also imports the checked projects. Clear all selections to skip the import.
+Open **Settings → Projects** to add another project or choose **Import projects and their threads**. Discovery follows enabled Codex, Claude and Pi instances on the selected machine. It reads JSONL files and compressed Codex `.jsonl.zst` files. Review the suggested folders and change the checkboxes before continuing. Recent Git projects with at least three sessions can be preselected. Expand **Other folders** for non-Git directories. The import opens a new draft and puts imported conversations under **Settled**. Starting without an agent also imports the checked projects. Clear all selections to skip the import.
 
 For GitHub projects, install and authenticate the GitHub CLI (`gh`). The sidebar opens pull requests and issues. Filter the list or save the view. To attach a pull request to a thread, open the command palette and choose **Link pull request to thread**. Use its URL or a number for the current repository. G3 saves the metadata at link time and can refresh open requests in the background. Linking and unlinking change the G3 conversation only.
 
@@ -107,9 +124,11 @@ In a new Git draft, click **Current checkout** to choose **New worktree**. The s
 
 In the current checkout, choosing an unused remote branch creates a local tracking branch. Typing a new name offers to create and switch to it immediately. Choosing a branch that is already checked out in another worktree opens that checkout for this draft. Right-click a branch to copy its name. Right-click the machine row in Thread details to copy the path of an existing checkout.
 
-In a terminal, select text, right-click and choose **Add to chat**. Open the excerpt in the composer to review the selected lines before sending. The excerpt includes the selected output. Check it for private information.
+In a terminal, use **Ctrl+F** (**Cmd+F** on macOS) to search the retained scrollback. Select text, right-click and choose **Add to chat**. Open the excerpt in the composer to review the selected lines before sending. The excerpt includes the selected output. Check it for private information.
 
-**Ctrl+U** opens Usage. Choose a period, metric or provider. You can set custom model prices or return to automatic pricing. The estimates depend on the usage reported by agents.
+**Ctrl+U** opens Usage. Press **T** for tokens, **C** for estimated costs or **L** for available provider limits. Choose a period and filter by machine or provider. Costs use provider reports, the bundled offline rates or custom model prices. Missing prices and quotas can leave totals incomplete. Estimated API costs can differ from a subscription bill.
+
+**Include other sessions** is off by default. On the owning machine, enable it separately for each supported built-in agent to count local Codex, Claude or Pi history outside G3. This reads session files on that host and caches usage counters for up to 92 days. The usage cache excludes chat text. Turning the option off clears the extra counters. Imported conversations and G3’s own records remain. Changing the agent history folder requires a new opt-in.
 
 Place project defaults, actions and repository exclusions in `g3.json` at the checkout root. G3 reads `t3.json` only when `g3.json` is absent. It does not merge the files.
 
@@ -117,21 +136,26 @@ Set `G3CODE_TERMINAL_SHELL` to choose a shell for new terminals. G3 also accepts
 
 In **Settings → Worktrees**, choose a destination and branch prefix. Under **Advanced**, choose whether to initialize Git submodules. G3 defaults to Skip. Initialization can download other repositories. **Create worktree** previews the branch and folder before moving the current conversation. **Start from remote** uses the tracked branch or a branch with the same name on origin. It uses the local commit if that branch is absent. A connection error stops creation.
 
+Automatic cleanup keeps a retained conversation tied to its original worktree and branch. Opening the conversation leaves the folder alone. Sending a message, resuming a queue or opening a terminal can recreate a removed G3 worktree with source-control write access. The branch must still exist and be free, and the original path must be available. G3 checks the repository and stops if it cannot safely restore the checkout. A terminal can open before setup runs. The next agent launch runs any pending setup, including a retry after a failed setup.
+
 **Settings → Scheduled tasks → New task** opens an editor with its own prompt. Choose a single date, selected weekdays at a fixed time, or an interval. One-time dates use the desktop’s time zone. Repeating clock times use the server’s time zone. **Enabled** controls automatic runs. The three-dot menu lets you edit, run now or delete a task. Running a paused task manually leaves it paused.
 
 Each task belongs to a thread. It can continue that conversation, start with a fresh agent session in the same thread, or create a new thread on each run. In the last mode the schedule moves to the latest thread. New schedules use Supervised permissions. The separate **Schedule current draft** command uses the draft’s current permissions and attachments. Check which agent and permission level you have chosen before scheduling.
 
 In **Settings → Maintenance**, background activity controls how often G3 checks local providers. **Keep awake while agents work** is optional and requires an OS power management service. Under **Settings → About** (or from the sidebar update button), check for updates against release manifests, verify SHA-256 digests and macOS Team-ID signatures, and apply atomic self-updates with automatic rollback if a new build fails to start. **About → View licenses** includes searchable notices for direct dependencies and bundled assets. The mobile store links there are for the original T3 Code service.
 
-Use the paperclip for file and folder paths. In a local thread, paste an image and click its thumbnail to open or annotate it. Codex receives supported local images directly. Other agents receive paths. The desktop stores pasted images under the app data directory. It does not upload folders.
+Use the paperclip for file and folder paths. In a local thread, paste an image and click its thumbnail to open or annotate it. Codex receives supported local images directly. Other agents receive paths. Large text pastes can become text attachments. Open supported ZIP and audio attachments to inspect their contents or play them.
 
-Type `@` for files, projects, threads or models, `/` for actions and `$` for skills. Drafts and attachment paths are saved on the server. File contents are read from those paths when used. To add a local ACP agent, open Settings → Providers → Add local ACP command and use a name followed by an equals sign and the command, for example `My agent = /opt/agent/bin/agent acp`. Arguments are split with shell quoting and passed directly to the program. Keep credentials out of arguments.
+When you attach a desktop file to a remote draft, G3 uploads a copy to that machine before you send the message. Compatible hosts support streamed files up to 2 GiB. Buffered pastes and older upload paths have a 50 MiB ceiling. Folders are never uploaded as a tree. Only attach files you intend to share.
+
+Type `@` for files, projects, threads or models, `/` for actions and `$` for skills. Ordinary drafts and attachment paths are saved on the server. Read-only drafts stay on this desktop. File contents are read from those paths when used. To add a local ACP agent, open Settings → Providers → Add local ACP command and use a name followed by an equals sign and the command, for example `My agent = /opt/agent/bin/agent acp`. Arguments are split with shell quoting and passed directly to the program. Keep credentials out of arguments.
 
 ## More desktop tools
 
 - Open **Settings → Environments** to add a server using a pairing link or SSH. SSH suggestions come from local configuration and unhidden entries in the local known-hosts file. Search by alias or hostname. Selecting a suggestion starts the connection. The SSH route uses your SSH identity. No separate application password is required.
 - To let a second G3 desktop see a machine, use **Settings → Sharing & access** on the machine you want to share. Create a link, choose its permissions and paste it into the other desktop. Keep pairing links private. To grant an agent access across machines, enable **Linked environments** under Labs on both hosts and choose the access level on the map. Use **Forget** to remove the link. This uses G3’s own protocol.
-- The Changes view can show a patch for an individual turn. It compares the worktree at the start and end of the run. Concurrent edits can appear in the patch. Rewinding a prompt lets you choose **Rewind and restore files** (rolling back affected file edits and created/deleted files to the turn checkpoint in both Git and non-Git folders) or **Rewind messages only**.
+- Under **Settings → General**, configure system notifications separately from in-app banners. **Only when a thread needs you** filters system alerts. **Open thread** on a banner switches to the conversation that needs attention.
+- Under **Settings → Chat**, **Hide successful** keeps pending and failed calls visible. Search can reveal intermediate responses hidden by Zen mode.
 - Host terminals run inside detached PTY holder processes with bounded scrollback, so active shells survive `g3-server` restarts and desktop relaunches.
 - [Workflows](docs/workflows.md) explains how to run trusted TypeScript programs, inspect a run, pause for input and resume. Loading workflow modules can execute code on the host. Use a private directory with programs you trust.
 - The browser panel runs Chrome or Chromium in a separate process. On macOS, when G3 finds Chrome for Testing and no custom profile is set as the default, it opens Incognito tabs to avoid a Keychain prompt. To keep cookies and logins, choose a profile from the Browser submenu. HTML replies run in an isolated offline page. Neither shares cookies with your everyday browser.
@@ -163,7 +187,19 @@ The same port accepts MCP JSON-RPC POSTs at `/mcp` with bearer authorization. Op
 
 ```sh
 g3code --help
-g3code project /path/to/project
+g3code project add /path/to/project
+g3code status
+g3code thread list --project /path/to/project --json
+g3code thread start /path/to/project "Explain how to run this app" --wait
+g3code thread show THREAD_UUID --messages 20 --json
+g3code thread configure THREAD_UUID
+g3code thread send THREAD_UUID "Continue" --wait
+g3code usage tokens
+g3code usage cost
+g3code usage limits
+g3code auth session list
+g3code environment list
+g3code triage --print
 g3code send "Explain this folder" --project PROJECT_UUID --wait
 g3code send "Continue" --thread THREAD_UUID --wait
 g3code search "folder"
@@ -171,6 +207,8 @@ g3code show THREAD_UUID
 g3code import /path/to/session.jsonl --project PROJECT_UUID
 g3code stop THREAD_UUID
 ```
+
+The `thread` commands use a running G3 host. Use `thread start --worktree HEAD --branch my-branch` with the project and prompt to start on a new branch. With `--wait`, a question that needs input returns exit code 2. Use `thread send` for ordinary questions. Approvals and private requests require an explicit response in the desktop. `triage --print` prints the troubleshooting guide without running an agent. Use each command’s `--help` for supported options.
 
 These examples assume the distribution binaries are on PATH. The local CLI first checks for a desktop using the same data directory and user account. If the desktop owns the workspace, the CLI sends commands to its local socket. With a desktop or standalone server, omit `--wait` to return after acceptance. A CLI that starts its own engine waits for the turn. If another turn needs an answer, the CLI reports the queued message ID and exits. Answer the earlier question in its own thread. The queued message stays in place. Import reads visible text from Codex, Claude or Pi JSONL into a new conversation. It keeps the first prompt and up to 199 recent messages. The first new turn starts a fresh agent session using a shortened transcript. Review the imported context before sending. Folder discovery reads agent session files on the current server. G3 does not migrate an upstream database.
 
@@ -181,4 +219,4 @@ These examples assume the distribution binaries are on PATH. The local CLI first
 - [Server](server/src/lib.rs) owns SQLite storage, agent sessions, scheduling, PTYs and workspace operations. The [protocol](server/src/protocol.rs) describes requests and events.
 - [Benchmarks](benchmarks) measure Linux process memory and visible UI changes.
 
-The upstream reference is commit [4dc9050](https://github.com/pingdotgg/t3code/tree/4dc9050a32cbc5c67b8919e01593ed6aeee0be7b). Gregor Tokarev’s original work is licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). Upstream T3 Code retains its [MIT license](LICENSE). Inter is included under its [font license](assets/Inter-LICENSE.txt). The file icons come from the upstream desktop and mobile assets. G3 applies light and dark colors in GPUI. See the [Pierre license](assets/files/Pierre-LICENSE.md), [notice](assets/files/Pierre-NOTICE.md) and [Lucide license](assets/files/Lucide-LICENSE.txt). This project is unaffiliated with T3 Tools.
+The original port referenced commit [4dc9050](https://github.com/pingdotgg/t3code/tree/4dc9050a32cbc5c67b8919e01593ed6aeee0be7b). Gregor Tokarev’s original work is licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). Upstream T3 Code retains its [MIT license](LICENSE). Inter is included under its [font license](assets/Inter-LICENSE.txt). The file icons come from the upstream desktop and mobile assets. G3 applies light and dark colors in GPUI. See the [Pierre license](assets/files/Pierre-LICENSE.md), [notice](assets/files/Pierre-NOTICE.md) and [Lucide license](assets/files/Lucide-LICENSE.txt). The bundled model prices come from [LiteLLM](assets/files/LiteLLM-LICENSE.txt). See [desktop comparison notes](docs/visual-review/desktop-parity.md#refreshing-the-offline-catalog) for the source and refresh command. This project is unaffiliated with T3 Tools.

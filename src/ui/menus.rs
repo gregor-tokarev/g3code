@@ -14,6 +14,8 @@ mod custom;
 mod folders;
 mod layout;
 mod move_thread;
+mod transfer;
+pub(super) use transfer::TransferDialog;
 mod navigation;
 pub(super) use layout::branch_label;
 pub(super) use move_thread::MoveThread;
@@ -22,7 +24,7 @@ mod palette;
 pub(super) use palette::{PaletteQuery, PaletteSearch};
 mod picker;
 mod projects;
-pub(super) use projects::DraftProjectPicker;
+pub(super) use projects::{DraftProjectPicker, ScopeProject};
 mod search;
 pub(super) use custom::CustomSnooze;
 pub(super) use folders::{FolderBrowser, ProjectSources};
@@ -127,20 +129,21 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 impl Workspace {
-    fn format_snooze_hint(&self, hint: &str, wake: Option<i64>) -> String {
-        use chrono::{Local, TimeZone};
-        if !self.uses_24_hour_clock() {
-            return hint.to_owned();
+    pub(in crate::ui) fn menu_snooze_options(&self) -> Vec<(String, String, Option<i64>)> {
+        let saved = &self.custom_snooze.preset_times;
+        let mut options = self.snooze_options();
+        for (index, (label, hint, wake)) in options.iter_mut().enumerate() {
+            if let Some((_, shown, _)) = saved
+                .iter()
+                .find(|(name, _, time)| {
+                    name == label && time.map(|t| t / 60) == wake.map(|t| t / 60)
+                })
+                .or_else(|| saved.get(index).filter(|(name, _, _)| name == label))
+            {
+                hint.clone_from(shown);
+            }
         }
-        let Some(ts) = wake else {
-            return hint.to_owned();
-        };
-        let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
-            return hint.to_owned();
-        };
-        let with_weekday = hint.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-        dt.format(if with_weekday { "%a %H:%M" } else { "%H:%M" })
-            .to_string()
+        options
     }
 
     pub(super) fn has_palette_back(&self) -> bool {
@@ -150,6 +153,7 @@ impl Workspace {
                 Menu::Palette
                     | Menu::PaletteThread(..)
                     | Menu::AddProject
+                    | Menu::ProjectHosts
                     | Menu::NewThread
                     | Menu::Themes
                     | Menu::Appearance
@@ -164,6 +168,7 @@ impl Workspace {
                 Menu::Appearance
                     | Menu::Themes
                     | Menu::AddProject
+                    | Menu::ProjectHosts
                     | Menu::NewThread
                     | Menu::PaletteThread(..)
                     | Menu::Field(Field::Create | Field::Project | Field::Clone(_))
@@ -197,31 +202,48 @@ impl Workspace {
     }
 
     fn can_restore_files(&self, id: Id, key: Id) -> bool {
-        self.current()
-            .is_some_and(|t| t.id == id && t.rollback_turns(&self.messages, key).is_some())
+        self.current().is_some_and(|t| {
+            t.id == id
+                && !self.status.missing
+                && self.state.isolated_for_restore(t)
+                && t.rollback_turns(&self.messages, key)
+                    .is_some_and(|turns| t.rollback_matches_branch(&turns, &self.status.branch))
+        })
     }
 
     pub(super) fn rewind_description(&self, id: Id, key: Id) -> &'static str {
-        if !self.can_restore_files(id, key) {
+        if self
+            .current()
+            .is_some_and(|t| t.id == id && !self.state.isolated_for_restore(t))
+        {
+            "Rewind the chat and return this prompt and its attachments to the composer. File restore requires an isolated worktree so other conversations keep their changes."
+        } else if !self.can_restore_files(id, key) {
             "Rewind chat to before this message. Your prompt and attachments return to the composer. No file snapshot is available for this turn."
-        } else if !self.can_write_workspace() {
+        } else if !self.can_write_workspace(id) {
             "Rewind chat to before this message. Your prompt and attachments return to the composer. Restoring files requires write access."
         } else {
             "Rewind chat to before this message. Your prompt and attachments return to the composer. Restoring files overwrites later edits to affected files."
         }
     }
 
-    fn can_write_workspace(&self) -> bool {
-        self.state.client_scopes.as_ref().is_none_or(|scopes| {
-            scopes.contains(&g3_server::transport::pairing::Scope::Write)
-        })
+    pub(super) fn can_write_workspace(&self, id: Id) -> bool {
+        self.state
+            .threads
+            .iter()
+            .any(|t| t.id == id && !t.conversation_locked())
+            && self
+                .state
+                .client_scopes
+                .as_ref()
+                .is_none_or(|scopes| scopes.contains(&g3_server::transport::pairing::Scope::Write))
     }
 
     pub(super) fn disabled_result(&self, action: &Act) -> bool {
-        (matches!(self.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
-            && (!self.thread_action_enabled(action)
-                || matches!(action, Act::Panel(Panel::Linked)) && !self.has_links()
-                || matches!(action, Act::Panel(Panel::Agents)) && !self.has_subagents()))
+        matches!(action, Act::Unavailable)
+            || (matches!(self.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
+                && (!self.thread_action_enabled(action)
+                    || matches!(action, Act::Panel(Panel::Linked)) && !self.has_links()
+                    || matches!(action, Act::Panel(Panel::Agents)) && !self.has_subagents()))
             || (self.menu == Some(Menu::AddProject)
                 && matches!(action, Act::Settings("Source control & issues")))
     }
@@ -268,6 +290,7 @@ impl Workspace {
                         Menu::Palette
                             | Menu::PaletteThread(..)
                             | Menu::AddProject
+                            | Menu::ProjectHosts
                             | Menu::Files
                             | Menu::NewThread
                     )
@@ -310,11 +333,50 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(menu) = self.menu else { return false };
+        if matches!(menu, Menu::ProjectHosts | Menu::Field(Field::Create))
+            && key.modifiers.modified()
+            && shortcuts::chord(key)
+                == self
+                    .state
+                    .options
+                    .keybindings
+                    .get("thread.pin")
+                    .map_or("Mod+Shift+P", String::as_str)
+            && let Some(Act::HostAdd(id)) = self.items(cx).get(self.cursor).map(|item| &item.action)
+        {
+            self.toggle_project_host_pin(*id, cx);
+            return true;
+        }
+        if menu == Menu::Group(GroupMenu::Choose) {
+            match key.key.as_str() {
+                "enter" => {
+                    let action = if self.menu_navigated {
+                        self.items(cx).get(self.cursor).map(|i| i.action.clone())
+                    } else {
+                        self.group_submit(cx).1
+                    };
+                    if let Some(action) = action {
+                        self.act(action, window, cx);
+                    }
+                    return true;
+                }
+                "up" | "down" => {
+                    if !self.menu_navigated {
+                        self.cursor = usize::MAX;
+                    }
+                    self.move_menu_selection(key.key == "up", cx);
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if matches!(
             menu,
             Menu::Palette
                 | Menu::PaletteThread(..)
                 | Menu::AddProject
+                | Menu::ProjectHosts
                 | Menu::Field(Field::Create | Field::Clone(_))
         ) && self.palette_form_key(menu, key, window, cx)
         {
@@ -389,6 +451,7 @@ impl Workspace {
                 | Menu::Appearance
                 | Menu::PaletteThread(..)
                 | Menu::AddProject
+                | Menu::ProjectHosts
                 | Menu::Field(Field::Clone(_) | Field::Project | Field::Create)
         ) {
             if self.thread_menu_key(&key.key, window, cx) {
@@ -397,6 +460,7 @@ impl Workspace {
             if !matches!(
                 menu,
                 Menu::Thread(_)
+                    | Menu::HostThread(..)
                     | Menu::Title(_)
                     | Menu::Header(_)
                     | Menu::Snooze(_)
@@ -420,6 +484,7 @@ impl Workspace {
             menu,
             Menu::Palette
                 | Menu::AddProject
+                | Menu::ProjectHosts
                 | Menu::NewThread
                 | Menu::Themes
                 | Menu::Appearance
@@ -441,6 +506,7 @@ impl Workspace {
                 | Menu::Themes
                 | Menu::Appearance
                 | Menu::AddProject
+                | Menu::ProjectHosts
         ) {
             if key.key == "enter" {
                 let items = self.items(cx);
@@ -484,19 +550,20 @@ impl Workspace {
                 .map_or("Mod+Shift+P", String::as_str);
             if binding == chord
                 && let Some(item) = self.items(cx).get(self.cursor)
-                && let Some(id) = self.palette_project_id(item)
+                && let Some(owner) = item.palette_owner(self, cx)
+                && let Some(id) = owner.palette_project_id(item)
             {
-                self.toggle_project_pin(id);
+                self.toggle_picker_pin(item.palette_host(), id, cx);
                 cx.notify();
                 return true;
             }
-            if let Some(n) = (1..=9).find(|&n| self.jump_binding(n) == chord)
-                && let Some(&Some(id)) = self.picker_projects.get(n - 1)
-                && self.items(cx).iter().any(|item| {
-                    item.icon == "palette-new" && matches!(item.action,Act::New(Some(p)) if p==id)
+            if !chord.is_empty()
+                && (1..=9).any(|n| self.jump_binding(n) == chord)
+                && let Some(item) = self.items(cx).into_iter().find(|item| {
+                    self.palette_project_binding(item).as_deref() == Some(chord.as_str())
                 })
             {
-                self.act(Act::New(Some(id)), window, cx);
+                self.activate(item.action, window, cx);
                 return true;
             }
             if matches!(
@@ -539,6 +606,7 @@ impl Workspace {
             previous @ (Menu::Palette
             | Menu::PaletteThread(..)
             | Menu::AddProject
+            | Menu::ProjectHosts
             | Menu::Themes
             | Menu::Appearance
             | Menu::NewThread),
@@ -617,6 +685,8 @@ impl Workspace {
         if matches!(
             menu,
             Menu::Snooze(_)
+                | Menu::HostThread(..)
+                | Menu::Group(GroupMenu::Heading)
                 | Menu::Thread(_)
                 | Menu::Header(_)
                 | Menu::Title(_)
@@ -624,13 +694,10 @@ impl Workspace {
                 | Menu::PaletteThread(_, ThreadSubmenu::Snooze)
         ) {
             self.custom_snooze.origin = None;
+            self.custom_snooze.host = None;
             // The visible times stay fixed during navigation. Relative durations
             // are still resolved against the clock at the time of selection.
-            self.custom_snooze.preset_times = self
-                .snooze_options()
-                .into_iter()
-                .map(|(label, time, wake)| (label, self.format_snooze_hint(&time, wake), wake))
-                .collect();
+            self.custom_snooze.preset_times = self.snooze_options();
         }
         if let Menu::Thread(id) | Menu::Title(id) | Menu::Header(id) = menu
             && self.selected != Some(id)
@@ -650,6 +717,21 @@ impl Workspace {
         self.find_offset = 0;
         self.menu_navigated = false;
         self.cursor = 0;
+        if let Menu::Transfer(id) = menu {
+            self.begin_transfer(id, window, cx);
+            return;
+        }
+        if menu == Menu::Group(GroupMenu::Edit) {
+            self.start_group_editor(window, cx);
+        }
+        if matches!(
+            menu,
+            Menu::HostThread(..) | Menu::Folder(_) | Menu::Group(GroupMenu::Heading)
+        ) {
+            self.cursor = usize::MAX;
+            self.focus.focus(window, cx);
+            return;
+        }
         if menu.asks_confirmation() || self.default_ref_warning().is_some() {
             self.menu_navigated = window.last_input_was_keyboard();
             self.focus.focus(window, cx);
@@ -680,12 +762,17 @@ impl Workspace {
         }
         self.palette_search = Default::default();
         let mut text = match menu {
-            Menu::Palette | Menu::PaletteThread(..) => filter,
+            Menu::Palette
+            | Menu::PaletteThread(..)
+            | Menu::ProjectHosts
+            | Menu::Field(Field::Create) => filter,
             Menu::AddProject => std::mem::take(&mut self.project_sources.source_filter),
             _ => String::new(),
         };
         let search_placeholder;
         let placeholder = match menu {
+            Menu::Group(m) => self.group_placeholder(m, &mut text),
+            Menu::Folder(_) => "",
             Menu::Models => "Search models...",
             Menu::FilterProjects => "Search projects...",
             Menu::Projects => "Search projects…",
@@ -697,6 +784,7 @@ impl Workspace {
             | Menu::Appearance
             | Menu::PaletteThread(..)
             | Menu::AddProject
+            | Menu::ProjectHosts
             | Menu::NewThread => "Search...",
             Menu::Palette => "Search commands, projects, and threads…",
             Menu::FindHere if self.panel == Some(Panel::Diff) => "Find in diff…",
@@ -714,7 +802,7 @@ impl Workspace {
                 }
                 Field::Compare => "Base branch or commit to compare with HEAD",
                 Field::CommitDiff => "Commit hash",
-                Field::Promote(_) => "Project name",
+                Field::Promote(..) => "Project name",
                 Field::Wake(_) => {
                     self.custom_snooze.reset_dialog(self.uses_24_hour_clock());
                     self.query.update(cx, |q, cx| {
@@ -777,6 +865,9 @@ impl Workspace {
             Menu::ConfirmOrganize(_, Section::Archived) => "Archive this thread?",
             Menu::ConfirmOrganize(..) => "Unpin this thread?",
             Menu::ConfirmTerminal(_) => "Close this terminal and stop any running processes?",
+            Menu::ConfirmQuit { .. } if !self.disconnected && self.has_edited_answers(cx) => {
+                "Keep unfinished answers in your thread drafts? Quitting may stop running agents."
+            }
             Menu::ConfirmQuit { restart: true } => {
                 "Restarting may discard unsaved edits and stop running agents. Restart anyway?"
             }
@@ -817,7 +908,7 @@ impl Workspace {
             return;
         }
         if menu == Menu::FilterProjects {
-            self.picker_projects = self.scope_project_ids().into_iter().map(Some).collect();
+            self.begin_project_scope(cx);
             self.cursor = self.scope_cursor();
         }
         if menu == Menu::Field(Field::Project) {
@@ -848,8 +939,11 @@ impl Workspace {
         if matches!(menu, Menu::Field(Field::Clone(_) | Field::Create)) {
             self.folders = Default::default();
         }
+        let private = matches!(menu,Menu::Field(Field::Ask(thread,id)) if self.questions.get(&thread)
+            .is_some_and(|q|q.id==id && matches!(q.input,Some(QuestionInput::Private))));
         self.query.update(cx, |q, cx| {
             q.set_value(text, window, cx);
+            q.set_masked(private, window, cx);
             if menu == Menu::Field(Field::Project) {
                 q.set_scroll_offset(point(px(-1_000_000.), px(0.)), cx);
             }
@@ -859,7 +953,10 @@ impl Workspace {
             } else {
                 q.focus(window, cx);
             }
-            if menu == Menu::Field(Field::Worktree) {
+            if matches!(
+                menu,
+                Menu::Field(Field::Worktree) | Menu::Group(GroupMenu::Edit)
+            ) {
                 q.select_all(window, cx);
             }
         });
@@ -870,6 +967,7 @@ impl Workspace {
                 | Menu::Themes
                 | Menu::Appearance
                 | Menu::AddProject
+                | Menu::ProjectHosts
                 | Menu::NewThread
         ) {
             cx.defer_in(window, move |this, _, cx| {
@@ -890,7 +988,11 @@ impl Workspace {
         let Some(Menu::Field(field)) = self.menu else {
             return;
         };
-        let value = self.query.read(cx).value().trim().to_string();
+        let value = if matches!(field, Field::Ask(..)) {
+            self.query.read(cx).value().to_string()
+        } else {
+            self.query.read(cx).value().trim().to_string()
+        };
         if value.is_empty() && !matches!(field, Field::Labels(_) | Field::Wake(_)) {
             return;
         }
@@ -909,7 +1011,9 @@ impl Workspace {
                 self.state.options.ignore_whitespace,
             )),
             Field::CommitDiff => Act::Work(WorkspaceAction::ShowCommit(value)),
-            Field::Promote(id) => Act::Request(Request::Edit(id, Edit::Promote(value))),
+            Field::Promote(host, id) => {
+                Act::Request(Request::Edit(id, Edit::Promote(value))).on_host(host)
+            }
             Field::Wake(id) => return self.submit_snooze(id, &value, window, cx),
             Field::ProjectName(id) => Act::Request(Request::RenameProject(id, value)),
             Field::Schedule => {
@@ -968,6 +1072,7 @@ impl Workspace {
                     TaskAction::Create(
                         Box::new(schedule),
                         api::Prompt {
+                            readable_threads: Vec::new(),
                             agent_origin: false,
                             id: Id::new_v4(),
                             text: self.reply_prompt(id, &prompt),
@@ -1096,15 +1201,82 @@ impl Workspace {
                 .position(|h| h.current)
                 .unwrap_or_default()
         } else {
-            usize::from(self.current().is_some_and(|t| t.planned_worktree.is_some()))
+            usize::from(
+                self.current()
+                    .is_some_and(|t| self.draft_worktree_plan(t).is_some()),
+            )
         }
     }
     #[inline]
-    fn project_name_str(&self, id: Option<Id>) -> &str {
+    pub(in crate::ui) fn project_name_str(&self, id: Option<Id>) -> &str {
         id.and_then(|id| self.state.projects.iter().find(|p| p.id == id))
             .map_or("No project", |p| p.name.as_str())
     }
 
+    fn hash_palette_state(&self, h: &mut FastHash) {
+        h.usize(self.checkout_branches.len());
+        let mut branch_acc = 0u64;
+        for (path, branch) in &self.checkout_branches {
+            let mut eh = FastHash::new();
+            eh.bytes(path.as_os_str().as_encoded_bytes());
+            eh.str(branch);
+            branch_acc = branch_acc.wrapping_add(eh.0);
+        }
+        h.u64(branch_acc);
+
+        h.usize(self.state.projects.len());
+        for p in &self.state.projects {
+            h.u128(p.id.as_u128());
+            h.str(&p.name);
+            h.bytes(p.path.as_os_str().as_encoded_bytes());
+            h.i64(p.updated);
+            if let Some(repo) = &p.repository {
+                h.u8(1);
+                h.str(&repo.key);
+                h.str(&repo.label);
+                h.str(&repo.relative_path);
+            } else {
+                h.u8(0);
+            }
+        }
+
+        h.usize(self.state.threads.len());
+        for t in &self.state.threads {
+            h.u128(t.id.as_u128());
+            h.u64(t.revision);
+            h.i64(t.updated);
+            h.u8(t.section as u8);
+            h.u8(t.snoozed_from.map_or(255, |s| s as u8));
+            h.u8(u8::from(t.unsent)
+                | (u8::from(t.side_chat) << 1)
+                | (u8::from(t.running) << 2)
+                | (u8::from(t.never_settle) << 3)
+                | (u8::from(t.has_checkout_selection()) << 4)
+                | (match t.has_completed_run {
+                    None => 0,
+                    Some(false) => 1 << 5,
+                    Some(true) => 2 << 5,
+                }));
+            if let Some(proj) = t.project {
+                h.u128(proj.as_u128());
+            } else {
+                h.u64(0);
+            }
+            h.str(&t.title);
+            h.bytes(t.cwd.as_os_str().as_encoded_bytes());
+            h.usize(t.labels.len());
+            for label in &t.labels {
+                h.str(label);
+            }
+            h.usize(t.linked_pulls.len());
+            for link in &t.linked_pulls {
+                h.u64(link.number);
+                h.str(&link.title);
+                h.str(&link.head_ref_name);
+            }
+            h.i64(self.thread_search.usage.recent_use(t));
+        }
+    }
     fn palette_fingerprint(&self, cx: &App) -> u64 {
         let mut h = FastHash::new();
         if let Some(id) = self.selected {
@@ -1144,6 +1316,7 @@ impl Workspace {
             "terminal.toggle",
             "thread.settle",
             "thread.regenerateTitle",
+            "thread.popout",
             "thread.pin",
             "view.zoomIn",
             "view.zoomOut",
@@ -1180,12 +1353,10 @@ impl Workspace {
         h.str(&self.selection.model);
         h.str(&self.selection.effort);
         h.str(self.selection.permission.label());
-        h.u8(
-            u8::from(self.selection.plan)
-                | (u8::from(self.selection.fast) << 1)
-                | (u8::from(self.selection.ultrafast) << 2)
-                | (u8::from(self.selection.ultracode) << 3),
-        );
+        h.u8(u8::from(self.selection.plan)
+            | (u8::from(self.selection.fast) << 1)
+            | (u8::from(self.selection.ultrafast) << 2)
+            | (u8::from(self.selection.ultracode) << 3));
         h.usize(self.selection.model_options.len());
 
         h.usize(self.state.providers.len());
@@ -1214,85 +1385,22 @@ impl Workspace {
             h.i64(wake.unwrap_or(i64::MIN));
         }
 
-        h.usize(self.checkout_branches.len());
-        let mut branch_acc = 0u64;
-        for (path, branch) in &self.checkout_branches {
-            let mut eh = FastHash::new();
-            eh.bytes(path.as_os_str().as_encoded_bytes());
-            eh.str(branch);
-            branch_acc = branch_acc.wrapping_add(eh.0);
-        }
-        h.u64(branch_acc);
-
+        h.u64(self.device_sidebar.revision());
         let hosts = self.other_hosts(cx);
         h.usize(hosts.len());
         for (id, owner) in hosts {
             h.u64(id.as_u64());
             h.str(owner.machine_glyph());
             h.str(&owner.desktop_host_name(cx));
+            owner.hash_palette_state(&mut h);
         }
-
-        h.usize(self.state.projects.len());
-        for p in &self.state.projects {
-            h.u128(p.id.as_u128());
-            h.str(&p.name);
-            h.bytes(p.path.as_os_str().as_encoded_bytes());
-            h.i64(p.updated);
-            if let Some(repo) = &p.repository {
-                h.u8(1);
-                h.str(&repo.key);
-                h.str(&repo.label);
-                h.str(&repo.relative_path);
-            } else {
-                h.u8(0);
-            }
-        }
-
-        h.usize(self.state.threads.len());
-        for t in &self.state.threads {
-            h.u128(t.id.as_u128());
-            h.u64(t.revision);
-            h.i64(t.updated);
-            h.u8(t.section as u8);
-            h.u8(t.snoozed_from.map_or(255, |s| s as u8));
-            h.u8(
-                u8::from(t.unsent)
-                    | (u8::from(t.side_chat) << 1)
-                    | (u8::from(t.running) << 2)
-                    | (u8::from(t.never_settle) << 3)
-                    | (u8::from(t.has_checkout_selection()) << 4)
-                    | (match t.has_completed_run {
-                        None => 0,
-                        Some(false) => 1 << 5,
-                        Some(true) => 2 << 5,
-                    }),
-            );
-            if let Some(proj) = t.project {
-                h.u128(proj.as_u128());
-            } else {
-                h.u64(0);
-            }
-            h.str(&t.title);
-            h.bytes(t.cwd.as_os_str().as_encoded_bytes());
-            h.usize(t.labels.len());
-            for label in &t.labels {
-                h.str(label);
-            }
-            h.usize(t.linked_pulls.len());
-            for link in &t.linked_pulls {
-                h.u64(link.number);
-                h.str(&link.title);
-                h.str(&link.head_ref_name);
-            }
-            h.i64(self.thread_search.usage.recent_use(t));
-        }
-
+        self.hash_palette_state(&mut h);
         h.0
     }
 
     pub(super) fn items(&self, cx: &App) -> Vec<Item> {
         match self.menu {
-            Some(menu @ (Menu::AddProject | Menu::PaletteThread(..))) => {
+            Some(menu @ (Menu::AddProject | Menu::ProjectHosts | Menu::PaletteThread(..))) => {
                 self.submenu_results(menu, cx).1
             }
             Some(menu) => self.items_for(menu, cx),
@@ -1300,8 +1408,61 @@ impl Workspace {
         }
     }
     pub(super) fn items_for(&self, menu: Menu, cx: &App) -> Vec<Item> {
+        // Search results have no inline title editor. Keep Rename visible
+        // in the same position without focusing a row behind the search.
+        let search_menu = self.menu == Some(menu)
+            && matches!(menu, Menu::Thread(_) | Menu::HostThread(..))
+            && self.thread_search.active(cx);
+        if self.menu.is_some_and(|root| {
+            self.thread_selection.is_bulk_menu(root)
+                && (root == menu || matches!(menu, Menu::Snooze(_) | Menu::SelectionGroups))
+        }) {
+            return self.build_items_for(menu, String::new(), cx);
+        }
+        let context = match (self.menu, menu) {
+            (_, Menu::HostThread(host, id)) => Some((host, Menu::Thread(id))),
+            (
+                Some(Menu::HostThread(host, target)),
+                Menu::Organize(id) | Menu::CopyThread(id) | Menu::Snooze(id),
+            ) if target == id => Some((host, menu)),
+            (Some(Menu::Snooze(id)), Menu::Snooze(target)) if target == id => {
+                self.custom_snooze.host.map(|host| (host, menu))
+            }
+            _ => None,
+        };
+        if let Some((host, source)) = context {
+            let Some(view) = self.other_host(host, cx) else {
+                return vec![];
+            };
+            let owner = view.read(cx);
+            let mut entries = owner.build_items_for(source, String::new(), cx);
+            for item in &mut entries {
+                if !owner.thread_action_enabled(&item.action)
+                    || search_menu && matches!(item.action, Act::Rename(..))
+                {
+                    item.action = Act::Unavailable;
+                } else if !matches!(
+                    item.action,
+                    Act::Copy(_)
+                        | Act::Menu(Menu::CopyThread(_) | Menu::Snooze(_) | Menu::Organize(_))
+                ) {
+                    item.action =
+                        std::mem::replace(&mut item.action, Act::Unavailable).on_host(Some(host));
+                }
+            }
+            return entries;
+        }
         if menu == Menu::Palette {
             let raw_query = self.query.read(cx).value();
+            let link = raw_query.trim();
+            if prompt_links::recognizes(link) && composer::thread::link_id(link).is_none() {
+                return vec![Item {
+                    icon: "link",
+                    title: "Open prompt link".into(),
+                    hint: "Review before sending".into(),
+                    action: Act::OpenLink(link.to_owned()),
+                }];
+            }
             let bucket = now() / 15;
             let fingerprint = self.palette_fingerprint(cx);
             if let Some(hit) = PALETTE_CACHE.with(|cache| {
@@ -1330,12 +1491,27 @@ impl Workspace {
         // Context menus are also the source of the palette's thread commands.
         // Filter the resulting palette rows, never their source menu.
         let query = match menu {
-            Menu::Header(_) | Menu::CopyThread(_) | Menu::Snooze(_) | Menu::AutoSettle(_) => {
-                String::new()
-            }
+            Menu::Thread(_)
+            | Menu::Folder(_)
+            | Menu::Title(_)
+            | Menu::Header(_)
+            | Menu::CopyThread(_)
+            | Menu::Snooze(_)
+            | Menu::AutoSettle(_)
+            | Menu::Organize(_)
+            | Menu::ThreadGroups(_)
+            | Menu::SelectionGroups => String::new(),
             _ => self.query.read(cx).value().to_lowercase(),
         };
-        self.build_items_for(menu, query, cx)
+        let mut items = self.build_items_for(menu, query, cx);
+        if search_menu {
+            for item in &mut items {
+                if matches!(item.action, Act::Rename(..)) {
+                    item.action = Act::Unavailable;
+                }
+            }
+        }
+        items
     }
     fn build_items_for(&self, menu: Menu, query: String, cx: &App) -> Vec<Item> {
         use Menu as M;
@@ -1354,6 +1530,9 @@ impl Workspace {
                     "new project create project empty repository repo git init"
                 }
                 Act::Menu(M::NewThread) => "new thread project pick choose select",
+                Act::ToggleBoringSidebar => {
+                    "toggle boring sidebar group by project project folders"
+                }
                 Act::New(_) if icon == "square-pen" => "new thread chat create draft",
                 Act::New(None) => "new thread no project without project none chat",
                 Act::Menu(M::Field(Field::Project)) if menu == M::AddProject => {
@@ -1402,7 +1581,9 @@ impl Workspace {
                 Act::UiScale(_) => "scale scaling interface scale zoom ui scale",
                 _ => "",
             };
-            if matches!(menu, M::Palette | M::AddProject) && !query.trim().is_empty() {
+            if matches!(menu, M::Palette | M::AddProject | M::ProjectHosts)
+                && !query.trim().is_empty()
+            {
                 candidates.push((
                     Item {
                         icon,
@@ -1418,11 +1599,13 @@ impl Workspace {
                 || matches!(
                     menu,
                     M::Field(_)
+                        | M::Group(_)
                         | M::Attachments
                         | M::DraftWorkspace
                         | M::DraftHost
                         | M::ConfirmRewind(..)
                         | M::ConfirmOrganize(..)
+                        | M::ConfirmHost(..)
                         | M::ConfirmTerminal(_)
                         | M::ConfirmQuit { .. }
                         | M::ConfirmInstallUpdate
@@ -1455,8 +1638,20 @@ impl Workspace {
         match menu {
             M::Mcp | M::DeviceSetup => {}
             M::Attachments => {
-                add("file", "Files…", "", Act::Browse(false));
-                add("folder", "Folder…", "", Act::BrowseFolder);
+                if !self.client.remote || self.can_upload_files() {
+                    add("file", "Files…", "", Act::Browse(false));
+                }
+                if self.client.remote {
+                    add(
+                        "server",
+                        "File on server…",
+                        "",
+                        Act::Menu(M::Field(Field::Attach)),
+                    );
+                    add("folder", "Folder on server…", "", Act::BrowseFolder);
+                } else {
+                    add("folder", "Folder…", "", Act::BrowseFolder);
+                }
             }
             M::FindHere if self.panel == Some(Panel::Diff) => {
                 const PAGE: usize = 100;
@@ -1492,7 +1687,7 @@ impl Workspace {
                 }
             }
             M::FindHere => {}
-            M::FilterProjects => return self.project_scope_items(&query),
+            M::FilterProjects => return self.project_scope_items(&query, cx),
             M::Themes => {
                 for &theme in settings::THEMES {
                     add(
@@ -1518,13 +1713,29 @@ impl Workspace {
                     );
                 }
             }
+            M::ProjectHosts => {
+                for host in self.project_hosts(false, cx) {
+                    add(
+                        host.machine_glyph(),
+                        &host.desktop_host_name(cx),
+                        &host.project_host_detail(),
+                        Act::HostAdd(host.host_id),
+                    );
+                }
+                if !candidates.is_empty() {
+                    return ProjectSources::filter(candidates, &query);
+                }
+            }
             M::AddProject => {
-                add(
-                    "folder-git-2",
-                    "New project",
-                    "Start a new Git repository from a name",
-                    Act::Menu(M::Field(Field::Create)),
-                );
+                let can_create = self.can_create_projects();
+                if can_create {
+                    add(
+                        "folder-git-2",
+                        "New project",
+                        "Start a new Git repository from a name",
+                        Act::Menu(M::Field(Field::Create)),
+                    );
+                }
                 add(
                     "folder-plus",
                     "Local folder",
@@ -1533,33 +1744,31 @@ impl Workspace {
                     } else {
                         format!("Browse folders on {}", self.desktop_host_name(cx))
                     },
-                    Act::Menu(M::Field(Field::Project)),
+                    if self.can_open_projects() {
+                        Act::Menu(M::Field(Field::Project))
+                    } else {
+                        Act::Unavailable
+                    },
                 );
-                add(
-                    "link",
-                    "Git URL",
-                    "Clone from a remote URL",
-                    Act::Menu(M::Field(Field::Clone(false))),
-                );
-                if self.offer_github() {
+                if can_create {
                     add(
-                        "github",
-                        "GitHub repository",
-                        "Clone GitHub owner/repo",
-                        if self.project_sources.github_available() {
-                            Act::Menu(M::Field(Field::Clone(true)))
-                        } else {
-                            Act::Settings("Source control & issues")
-                        },
+                        "link",
+                        "Git URL",
+                        "Clone from a remote URL",
+                        Act::Menu(M::Field(Field::Clone(false))),
                     );
-                }
-                for (id, host) in self.other_hosts(cx) {
-                    add(
-                        host.machine_glyph(),
-                        &format!("Add project on {}…", host.desktop_host_name(cx)),
-                        "Choose a folder or clone a repository",
-                        Act::HostAdd(id),
-                    );
+                    if self.offer_github() {
+                        add(
+                            "github",
+                            "GitHub repository",
+                            "Clone GitHub owner/repo",
+                            if self.project_sources.github_available() {
+                                Act::Menu(M::Field(Field::Clone(true)))
+                            } else {
+                                Act::Settings("Source control & issues")
+                            },
+                        );
+                    }
                 }
                 if !candidates.is_empty() {
                     return ProjectSources::filter(candidates, &query);
@@ -1589,14 +1798,6 @@ impl Workspace {
             }
             M::Palette => {
                 let current = self.current();
-                for (id, host) in self.other_hosts(cx) {
-                    add(
-                        host.machine_glyph(),
-                        &format!("Open {}", host.desktop_host_name(cx)),
-                        "Environments",
-                        Act::HostOpen(id),
-                    );
-                }
                 for (i, data) in self.recovery.iter().enumerate() {
                     add(
                         "copy",
@@ -1644,8 +1845,11 @@ impl Workspace {
                     );
                 }
                 if let Some(t) = current
-                    && let Some(prompt) =
-                        chat::link_prompt(&api::prompt_label(&self.composer.read(cx).value()))
+                    && let Some(prompt) = prompt_links::shareable(&self.prompt_chip_labels(
+                        t,
+                        self.attachments.get(&t.id).unwrap_or(&t.draft_files),
+                        &self.composer.read(cx).value(),
+                    ))
                 {
                     add(
                         "link",
@@ -1665,17 +1869,9 @@ impl Workspace {
                         let selection = (self.has_composer_model(t, &self.selection)
                             || self.retained_unavailable_model(t))
                         .then(|| {
-                            let driver = match self.driver_for(&self.selection.provider) {
-                                "Codex" => "codex",
-                                "Claude" => "claudeAgent",
-                                "OpenCode" => "opencode",
-                                "Cursor" => "cursor",
-                                "Kiro" => "kiro",
-                                "Pi" => "pi",
-                                "Grok" => "grok",
-                                "Muse" => "muse",
-                                _ => "acpRegistry",
-                            };
+                            let driver = prompt_links::driver_name(
+                                self.driver_for(&self.selection.provider),
+                            );
                             (driver, self.selection.model.as_str())
                         });
                         add(
@@ -1723,13 +1919,17 @@ impl Workspace {
                     &shortcuts::label(self.binding("files.search")),
                     Act::Menu(M::Contents),
                 );
-                add(
-                    "folder-git-2",
-                    "New project",
-                    "",
-                    Act::Menu(M::Field(Field::Create)),
-                );
-                add("folder-plus", "Add project", "", Act::Menu(M::AddProject));
+                if !self.project_hosts(true, cx).is_empty() {
+                    add(
+                        "folder-git-2",
+                        "New project",
+                        "",
+                        Act::Menu(M::Field(Field::Create)),
+                    );
+                }
+                if self.can_add_project_anywhere(cx) {
+                    add("folder-plus", "Add project", "", Act::Menu(M::AddProject));
+                }
                 add(
                     "palette",
                     "Change theme",
@@ -1835,31 +2035,49 @@ impl Workspace {
                 // The initial palette contains the root commands and twelve
                 // recently used conversations. Other actions remain searchable.
                 if query.is_empty() {
-                    let mut recent: Vec<_> = self
-                        .state
-                        .threads
-                        .iter()
-                        .filter(|t| {
-                            !t.unsent
+                    let mut recent = Vec::new();
+                    for owner in self.search_hosts(cx) {
+                        let here = owner.host_id == self.host_id;
+                        for t in &owner.state.threads {
+                            if !t.unsent
                                 && !t.side_chat
                                 && t.section != Section::Archived
-                                && Some(t.id) != self.selected
-                        })
-                        .collect();
-                    recent.sort_by_cached_key(|t| {
-                        std::cmp::Reverse(self.thread_search.usage.recent_use(t))
-                    });
-                    for t in recent.into_iter().take(12) {
+                                && !(here && self.selected == Some(t.id))
+                            {
+                                recent.push((
+                                    std::cmp::Reverse(owner.thread_search.usage.recent_use(t)),
+                                    owner,
+                                    t,
+                                ));
+                            }
+                        }
+                    }
+                    recent.sort_by_key(|(key, _, _)| *key);
+                    for (_, owner, t) in recent.into_iter().take(12) {
                         add(
                             "message-square",
                             &t.title,
-                            self.project_name_str(t.project),
-                            Act::Open(t.id),
+                            owner.project_name_str(t.project),
+                            if owner.host_id == self.host_id {
+                                Act::Open(t.id)
+                            } else {
+                                Act::HostThread(owner.host_id, t.id)
+                            },
                         );
                     }
                     return items;
                 }
                 // Keep import available for JSONL files without a history directory.
+                if query.starts_with('>') || trimmed_query.starts_with("open ") {
+                    for (id, host) in self.other_hosts(cx) {
+                        add(
+                            host.machine_glyph(),
+                            &format!("Open {}", host.desktop_host_name(cx)),
+                            "Environments",
+                            Act::HostOpen(id),
+                        );
+                    }
+                }
                 add(
                     "import",
                     "Import conversation…",
@@ -1901,6 +2119,16 @@ impl Workspace {
                     "Toggle sidebar",
                     &shortcuts::label(self.binding("sidebar.toggle")),
                     Act::Sidebar,
+                );
+                add(
+                    "folder",
+                    if self.state.options.group_by_project {
+                        "Turn off boring sidebar"
+                    } else {
+                        "Turn on boring sidebar"
+                    },
+                    "",
+                    Act::ToggleBoringSidebar,
                 );
                 if current.is_some() {
                     add(
@@ -1951,7 +2179,7 @@ impl Workspace {
                     add("workflow", "Open workflows", "", Act::Workflows);
                 }
                 if query.starts_with('>') {
-                    return self.palette_items(candidates, &query);
+                    return self.palette_items(candidates, &query, cx);
                 }
                 if !query.is_empty() {
                     let chosen = self.appearance_mode();
@@ -1987,7 +2215,7 @@ impl Workspace {
                     }
                 }
                 if !query.trim().is_empty() {
-                    return self.palette_items(candidates, &query);
+                    return self.palette_items(candidates, &query, cx);
                 }
             }
             M::Field(field) => {
@@ -1996,7 +2224,7 @@ impl Workspace {
                     Field::Compare => "Compare branch",
                     Field::CommitDiff => "Show commit",
                     Field::ProjectName(_) => "Rename project",
-                    Field::Promote(_) => "Turn into project",
+                    Field::Promote(..) => "Turn into project",
                     Field::Wake(_) => "Snooze until",
                     Field::Schedule => "Schedule the current draft",
                     Field::Project => "Add project",
@@ -2025,17 +2253,31 @@ impl Workspace {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "server projects".into());
                     let slug = new_project_folder(title);
-                    let desc = if title.is_empty() {
+                    let hosts = self.project_hosts(true, cx);
+                    let mut desc = if title.is_empty() {
                         format!("Goes in {root}")
                     } else {
                         format!("Creates {root}/{slug}")
                     };
+                    if self.client.remote || !self.other_hosts(cx).is_empty() {
+                        desc = format!("{} · {desc}", self.desktop_host_name(cx));
+                    }
                     add(
                         "folder-git-2",
                         if title.is_empty() { name } else { title },
                         &desc,
                         Act::Submit,
                     );
+                    if hosts.len() > 1 {
+                        for host in hosts {
+                            add(
+                                host.machine_glyph(),
+                                &host.desktop_host_name(cx),
+                                &host.project_host_detail(),
+                                Act::HostAdd(host.host_id),
+                            );
+                        }
+                    }
                     if self.offer_github() && self.project_sources.github_available() {
                         let target = match (&self.project_sources.github, title.is_empty()) {
                             (Some(owner), true) => owner.clone(),
@@ -2073,19 +2315,99 @@ impl Workspace {
                     Act::ProjectSettings(self.current().map(|t| t.project.unwrap_or_default())),
                 );
             }
-            M::Thread(id) if self.thread_selection.has_targets(id) => {
-                self.selection_menu(id, &mut add);
+            M::Group(m) => self.group_menu_items(m, cx, &mut add),
+            M::Folder(folder) => self.folder_menu_items(folder, cx, &mut add),
+            M::SelectionGroups => self.selection_groups(cx, &mut add),
+            M::ThreadGroups(id) => {
+                if let Some(t) = self
+                    .state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id && t.can_group())
+                {
+                    for group in self.available_thread_groups(t, cx) {
+                        add(
+                            "list-tree",
+                            &group.name,
+                            "",
+                            GroupAction::Join(vec![(None, id)], group.clone()).into(),
+                        );
+                    }
+                    add(
+                        "plus",
+                        "New group…",
+                        "",
+                        GroupAction::Choose(vec![(None, id)]).into(),
+                    );
+                }
             }
+            M::Organize(id) => {
+                if let Some(t) = self.state.threads.iter().find(|t| t.id == id && !t.unsent) {
+                    self.thread_group_items(t, false, cx, &mut add);
+                    self.thread_project_items(t, &mut add);
+                }
+            }
+            M::Thread(id) | M::HostThread(_, id)
+                if self.is_foreground(cx) && self.thread_selection.is_bulk_menu(menu) =>
+            {
+                self.selection_menu(id, cx, &mut add);
+            }
+            M::HostThread(..) => return vec![],
             M::Thread(id) | M::Title(id) | M::Header(id) => {
                 let header = matches!(menu, M::Title(_) | M::Header(_));
-                if header {
-                    add("search", "Find in thread", "", Act::Menu(M::FindHere));
-                }
                 if let Some(t) = self.state.threads.iter().find(|t| t.id == id) {
                     let organize =
                         |section| Act::Request(Request::Edit(id, Edit::Organize(section, None)));
+                    let shortcut = |command| {
+                        if self.selected != Some(id) || !self.is_foreground(cx) {
+                            String::new()
+                        } else {
+                            settings::shortcut_label(self.binding(command))
+                        }
+                    };
+                    let detached = self.popouts.contains(id)
+                        || self
+                            .popout
+                            .as_ref()
+                            .is_some_and(|origin| origin.thread == id);
+                    let can_detach =
+                        self.can_pop_out() && !t.side_chat && t.section != Section::Archived;
+                    let transfer = self.links_on()
+                        && !self.state.environment_id.is_nil()
+                        && !t.unsent
+                        && t.can_group()
+                        && !t.conversation_locked()
+                        && !detached;
+                    if header {
+                        if detached {
+                            add(
+                                "square-arrow-down-left",
+                                "Return to main window",
+                                &shortcut("thread.popout"),
+                                Act::BringBack(id),
+                            );
+                        }
+                        add("text-search", "Find in thread", "", Act::Menu(M::FindHere));
+                        if !t.unsent && !detached && can_detach {
+                            add(
+                                "square-arrow-out-up-right",
+                                "Pop out into window",
+                                &shortcut("thread.popout"),
+                                Act::PopOut(id),
+                            );
+                        }
+                        if transfer {
+                            add(
+                                "monitor-up",
+                                "Continue on another machine…",
+                                "",
+                                Act::Menu(M::Transfer(id)),
+                            );
+                        }
+                    }
                     if !t.unsent {
-                        if t.has_checkout_selection()
+                        if header
+                            && t.has_checkout_selection()
                             && let Some(project) = t.project
                             && let Some(branch) =
                                 self.checkout_branches.get(&t.cwd).filter(|b| !b.is_empty())
@@ -2099,9 +2421,14 @@ impl Workspace {
                         }
                         let pinned = t.underlying_section() == Section::Pinned;
                         add(
-                            "pin",
-                            if pinned { "Unpin thread" } else { "Pin thread" },
-                            "",
+                            if pinned { "pin-off" } else { "pin" },
+                            match (pinned, header) {
+                                (true, true) => "Unpin thread",
+                                (true, false) => "Unpin",
+                                (false, true) => "Pin thread",
+                                (false, false) => "Pin",
+                            },
+                            &shortcut("thread.pin"),
                             if pinned && self.pref_on("confirm-unpin", false) {
                                 Act::Menu(M::ConfirmOrganize(id, Section::Active))
                             } else if pinned {
@@ -2111,89 +2438,123 @@ impl Workspace {
                             },
                         );
                         let settled = t.section == Section::Settled;
-                        add(
-                            "check",
-                            if settled {
-                                "Un-settle thread"
-                            } else {
-                                "Settle thread"
-                            },
-                            "",
-                            Act::Settle(id, !settled),
-                        );
+                        if header {
+                            add(
+                                "circle-check",
+                                if settled {
+                                    "Un-settle thread"
+                                } else {
+                                    "Settle thread"
+                                },
+                                &shortcut("thread.settle"),
+                                Act::Settle(id, !settled),
+                            );
+                        }
                         if t.section == Section::Snoozed {
                             add(
                                 "alarm-clock-off",
-                                "Wake thread",
+                                if header { "Wake thread" } else { "Wake" },
                                 "",
                                 organize(Section::Active),
                             );
                         } else {
                             add("clock", "Snooze", "›", Act::Menu(M::Snooze(id)));
                         }
-                        add("pencil", "Rename thread", "", Act::Rename(id, header));
-                        add(
-                            "refresh-cw",
-                            "Regenerate title",
-                            "",
-                            Act::Request(Request::Edit(id, Edit::RegenerateTitle)),
-                        );
-                        if !t.running && t.has_completed_run == Some(true) {
-                            add("circle", "Mark unread", "", Act::MarkUnread(id));
+                        if header {
+                            self.thread_group_items(t, true, cx, &mut add);
+                        } else {
+                            add(
+                                "check",
+                                if settled { "Un-settle" } else { "Settle" },
+                                &shortcut("thread.settle"),
+                                Act::Settle(id, !settled),
+                            );
+                            if t.can_mark_read() {
+                                if self.is_unread(id) {
+                                    add("check", "Mark read", "", Act::SetUnread(id, false));
+                                } else {
+                                    add("circle", "Mark unread", "", Act::SetUnread(id, true));
+                                }
+                            }
                         }
-                        if !t.running {
+                        if !t.conversation_locked() {
+                            add(
+                                "pencil",
+                                if header { "Rename thread" } else { "Rename…" },
+                                "",
+                                Act::Rename(id, header),
+                            );
+                            add(
+                                "refresh-cw",
+                                "Regenerate title",
+                                &shortcut("thread.regenerateTitle"),
+                                Act::Request(Request::Edit(id, Edit::RegenerateTitle)),
+                            );
+                        }
+                        if header && t.can_mark_read() {
+                            add("mail-open", "Mark unread", "", Act::SetUnread(id, true));
+                        }
+                        if header && !t.running && !t.conversation_locked() {
                             add("git-fork", "Fork thread", "", Act::Fork(id, None));
                         }
-                        add("folder", "Move to project…", "", Act::Menu(M::Move(id)));
-                        if !header {
-                            let group_id = self.project_group_id(t.project.unwrap_or_default());
-                            let scoped = self.project_filter.len() == 1
-                                && self.project_group_id(self.project_filter[0]) == group_id;
-                            let label = if scoped {
-                                "Show all projects".to_owned()
-                            } else {
-                                format!("Filter by {}", self.project_name_str(t.project))
-                            };
+                        if !header
+                            && ((self.groups_enabled() && t.can_group())
+                                || self.state.can_promote_thread(t))
+                        {
+                            add("list-tree", "Organize", "›", Act::Menu(M::Organize(id)));
+                        } else {
+                            self.thread_project_items(t, &mut add);
+                        }
+                        if header {
                             add(
-                                "funnel",
-                                &label,
-                                "",
-                                if scoped {
-                                    Act::Filter(None)
-                                } else {
-                                    Act::Filter(Some(group_id))
-                                },
+                                "timer",
+                                "Auto-settle behavior",
+                                "›",
+                                Act::Menu(M::AutoSettle(id)),
+                            );
+                        } else if detached {
+                            add(
+                                "square-arrow-down-left",
+                                "Return to main window",
+                                &shortcut("thread.popout"),
+                                Act::BringBack(id),
+                            );
+                        } else if can_detach {
+                            add(
+                                "square-arrow-out-up-right",
+                                "Pop out into window",
+                                &shortcut("thread.popout"),
+                                Act::PopOut(id),
                             );
                         }
-                        if self.state.can_promote_thread(t) {
+                        if !header && transfer {
                             add(
-                                "folder",
-                                "Turn into project",
+                                "monitor-up",
+                                "Continue on another machine…",
                                 "",
-                                Act::Menu(M::Field(Field::Promote(id))),
+                                Act::Menu(M::Transfer(id)),
                             );
                         }
                         add(
-                            "clock",
-                            "Auto-settle behavior",
-                            "›",
-                            Act::Menu(M::AutoSettle(id)),
+                            "message-square",
+                            "Copy link",
+                            "",
+                            Act::Copy(composer::thread::url(id)),
                         );
                     }
-                    if !t.unsent {
-                        add("link", "Copy link", "", Act::Copy(composer::thread::url(id)));
-                    }
                     add("copy", "Copy other", "›", Act::Menu(M::CopyThread(id)));
-                    add(
-                        "settings",
-                        "Project settings",
-                        "",
-                        Act::ProjectSettings(Some(t.project.unwrap_or_default())),
-                    );
+                    if header || t.unsent {
+                        add(
+                            "settings",
+                            "Project settings",
+                            "",
+                            Act::ProjectSettings(Some(t.project.unwrap_or_default())),
+                        );
+                    }
                     if !t.unsent {
                         add(
                             "archive",
-                            "Archive thread",
+                            if header { "Archive thread" } else { "Archive" },
                             "",
                             if self.pref_on("confirm-archive", false) {
                                 Act::Menu(M::ConfirmOrganize(id, Section::Archived))
@@ -2204,7 +2565,13 @@ impl Workspace {
                     }
                     add(
                         "trash",
-                        if t.unsent { "Discard draft" } else { "Delete" },
+                        if t.unsent {
+                            "Discard draft"
+                        } else if !header && self.pref_on("confirm-delete", true) {
+                            "Delete…"
+                        } else {
+                            "Delete"
+                        },
                         "",
                         if t.unsent {
                             Act::DiscardDraft(id)
@@ -2244,35 +2611,50 @@ impl Workspace {
                 }
             }
             M::Snooze(id) => {
-                for (index, (label, hint, wake)) in self.snooze_options().into_iter().enumerate() {
-                    let fallback = self.format_snooze_hint(&hint, wake);
-                    let shown = self
-                        .custom_snooze
-                        .preset_times
-                        .iter()
-                        .find(|(name, _, saved_wake)| {
-                            name == &label
-                                && saved_wake.map(|t| t / 60) == wake.map(|t| t / 60)
-                        })
-                        .or_else(|| {
-                            self.custom_snooze
-                                .preset_times
-                                .get(index)
-                                .filter(|(name, _, _)| name == &label)
-                        })
-                        .map_or(fallback.as_str(), |(_, time, _)| time.as_str());
+                let bulk = self
+                    .menu
+                    .is_some_and(|root| self.thread_selection.is_bulk_menu(root));
+                for (label, hint, wake) in self.menu_snooze_options() {
                     add(
                         "clock",
                         &label,
-                        shown,
-                        Act::Request(Request::Edit(id, Edit::Organize(Section::Snoozed, wake))),
+                        &hint,
+                        if bulk {
+                            Act::ApplySelection(sidebar::selection::Operation::Snooze(wake))
+                        } else {
+                            Act::Request(Request::Edit(id, Edit::Organize(Section::Snoozed, wake)))
+                        },
                     );
                 }
                 add("clock", "Custom…", "", Act::Menu(M::Field(Field::Wake(id))));
             }
-            M::Move(_) => {}
+            M::Move(_) | M::Transfer(_) => {}
+            M::ConfirmHost(host, id, confirm) => {
+                use actions::HostConfirmation::*;
+                add("x", "Cancel", "Esc", Act::Dismiss);
+                let (label, edit) = match confirm {
+                    Unpin => ("Unpin thread", Edit::Unpin),
+                    Archive => ("Archive thread", Edit::Organize(Section::Archived, None)),
+                    Delete => ("Delete thread", Edit::Delete),
+                };
+                add(
+                    "check",
+                    label,
+                    "",
+                    Act::Request(Request::Edit(id, edit)).on_host(Some(host)),
+                );
+            }
             M::ConfirmOrganize(id, section) => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
+                let request = if section == Section::Archived {
+                    Request::Edit(id, Edit::Organize(section, None))
+                } else if let Some((target, request)) = &self.thread_selection.pending_drop
+                    && *target == id
+                {
+                    request.as_ref().clone()
+                } else {
+                    Request::Edit(id, Edit::Unpin)
+                };
                 add(
                     "check",
                     if section == Section::Archived {
@@ -2281,14 +2663,7 @@ impl Workspace {
                         "Unpin thread"
                     },
                     "",
-                    Act::Request(Request::Edit(
-                        id,
-                        if section == Section::Active {
-                            Edit::Unpin
-                        } else {
-                            Edit::Organize(section, None)
-                        },
-                    )),
+                    Act::Request(request),
                 );
             }
             M::ConfirmTerminal(id) => {
@@ -2329,6 +2704,23 @@ impl Workspace {
             }
             M::ConfirmQuit { restart } => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
+                if self.has_edited_answers(cx) && !self.disconnected {
+                    let label = if self.unfinished_diff(cx)
+                        || self.docs.values().any(|d| d.dirty(cx) || d.reviewing(cx))
+                    {
+                        "Save answers and review edits"
+                    } else if restart {
+                        "Save answers and restart"
+                    } else {
+                        "Save answers and quit"
+                    };
+                    add(
+                        "save",
+                        label,
+                        "Move to drafts",
+                        Act::SaveAnswersAndQuit { restart },
+                    );
+                }
                 for (id, doc) in &self.docs {
                     if doc.dirty(cx) || doc.reviewing(cx) {
                         add(
@@ -2361,7 +2753,7 @@ impl Workspace {
             }
             M::ConfirmRewind(id, key) => {
                 add("x", "Cancel", "Esc", Act::Dismiss);
-                if self.can_write_workspace() && self.can_restore_files(id, key) {
+                if self.can_write_workspace(id) && self.can_restore_files(id, key) {
                     add(
                         "history",
                         "Rewind and restore files",
@@ -2496,20 +2888,23 @@ impl Workspace {
                         "",
                         Act::Request(Request::Edit(
                             t.id,
-                            Edit::PlanWorktree(Some(t.planned_worktree.clone().unwrap_or_else(
-                                || {
-                                    let mut plan = self.default_worktree();
-                                    if linked {
-                                        if !self.status.branch.is_empty() {
-                                            plan.start_ref = Some(self.status.branch.clone());
+                            Edit::PlanWorktree(Some(
+                                t.planned_worktree
+                                    .clone()
+                                    .or_else(|| self.parked_worktrees.get(&t.id).cloned())
+                                    .unwrap_or_else(|| {
+                                        let mut plan = self.default_worktree();
+                                        if linked {
+                                            if !self.status.branch.is_empty() {
+                                                plan.start_ref = Some(self.status.branch.clone());
+                                            }
+                                        } else if let Some(default) = self.default_worktree_base() {
+                                            plan.start_ref = Some(default.name.clone());
+                                            plan.start_remote = default.remote.clone();
                                         }
-                                    } else if let Some(default) = self.default_worktree_base() {
-                                        plan.start_ref = Some(default.name.clone());
-                                        plan.start_remote = default.remote.clone();
-                                    }
-                                    plan
-                                },
-                            ))),
+                                        plan
+                                    }),
+                            )),
                         )),
                     );
                     if let Some(path) = self.previous_worktree() {

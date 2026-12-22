@@ -146,6 +146,14 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn group_label(&self, id: Id) -> &str {
+        self.group_label_on(id, std::iter::once(self))
+    }
+
+    pub(in crate::ui) fn group_label_on<'a>(
+        &'a self,
+        id: Id,
+        owners: impl Iterator<Item = &'a Workspace>,
+    ) -> &'a str {
         let primary = self.project_group_id(id);
         let Some(first) = self.state.projects.iter().find(|p| p.id == primary) else {
             return self.scratch_project_name();
@@ -156,12 +164,15 @@ impl Workspace {
             let mut different = false;
             let mut custom = None;
             let mut conflict = false;
-            for p in self
-                .state
-                .projects
-                .iter()
-                .filter(|p| self.project_group_key(p) == Some(key))
-            {
+            let mut count = 0;
+            for p in owners.flat_map(|owner| {
+                owner
+                    .state
+                    .projects
+                    .iter()
+                    .filter(move |p| owner.project_group_key(p) == Some(key))
+            }) {
+                count += 1;
                 different |= p.name != first.name;
                 if p.path
                     .file_name()
@@ -178,7 +189,11 @@ impl Workspace {
             if !conflict && let Some(name) = custom {
                 return name;
             }
-            if different {
+            // When multiple checkouts share the repository's default folder
+            // name, include its owner to disambiguate similarly named repos.
+            if count > 1
+                && (different || repo.label.rsplit('/').next() == Some(first.name.as_str()))
+            {
                 return &repo.label;
             }
         }
@@ -186,7 +201,7 @@ impl Workspace {
     }
 
     pub(super) fn set_grouping(&mut self, selection: &str) {
-        let Some(id) = self.preferences.grouping_target.take() else {
+        let Some(ChoiceTarget::Checkout(id)) = self.preferences.choice_target.take() else {
             return;
         };
         if !RULES.contains(&selection) || self.settings_project(id).is_none() {
@@ -219,18 +234,7 @@ impl Workspace {
             }
         }
         self.normalize_project_filters();
-        self.save_settings();
-    }
-
-    pub(in crate::ui) fn normalize_project_filters(&mut self) {
-        let mut keep = Vec::new();
-        for id in &self.project_filter {
-            let group = self.project_group_id(*id);
-            if !keep.contains(&group) {
-                keep.push(group);
-            }
-        }
-        self.project_filter = keep;
+        self.save_sidebar_preferences();
     }
 
     pub(super) fn checkout_section(&self, id: Id, cx: &Context<Self>) -> Div {
@@ -251,7 +255,13 @@ impl Workspace {
             };
             let controls = row()
                 .gap(px(8.))
-                .child(self.choice_for(("checkout-rule", Some(member)), current, &RULES, width, cx))
+                .child(self.choice_for(
+                    ("checkout-rule", Some(ChoiceTarget::Checkout(member))),
+                    current,
+                    &RULES,
+                    width,
+                    cx,
+                ))
                 .when(checkouts.len() > 1, |row| {
                     row.child(self.remove_checkout_button(member, cx))
                 });

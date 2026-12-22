@@ -40,6 +40,7 @@ pub(super) async fn run(session: &mut Session, auth_method: Option<&str>) -> Res
     let mut loading = false;
     let mut can_load = false;
     let mut can_http = false;
+    let mut tools = std::collections::HashMap::<String, String>::new();
     loop {
         let v = session.next().await?;
         let p = &v["params"];
@@ -61,11 +62,35 @@ pub(super) async fn run(session: &mut Session, auth_method: Option<&str>) -> Res
                         )
                         .await?
                 }
-                "tool_call" => {
-                    part += 1;
-                    session
-                        .part(s(&u["toolCallId"]), Role::Activity, s(&u["title"]), false)
-                        .await?;
+                "tool_call" | "tool_call_update" => {
+                    let key = s(&u["toolCallId"]);
+                    if u["sessionUpdate"] == "tool_call" {
+                        part += 1;
+                    }
+                    let title = u["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| tools.get(key).map(String::as_str))
+                        .unwrap_or("Tool")
+                        .to_owned();
+                    let status = match s(&u["status"]) {
+                        "failed" | "cancelled" => ActivityStatus::Failed,
+                        "declined" => ActivityStatus::Declined,
+                        "completed" => ActivityStatus::Completed,
+                        _ if key.is_empty() => ActivityStatus::Notification,
+                        _ if u["sessionUpdate"] == "tool_call_update"
+                            && !tools.contains_key(key) =>
+                        {
+                            continue;
+                        }
+                        _ => ActivityStatus::Pending,
+                    };
+                    session.tool(key, status, &title, None).await?;
+                    if status == ActivityStatus::Pending {
+                        tools.insert(key.to_owned(), title);
+                    } else {
+                        tools.remove(key);
+                    }
                 }
                 "plan" => {
                     let lines = u["entries"]
