@@ -21,8 +21,10 @@ notarize() {
         plutil -p "$tmp/result.plist" >&2
         exit 1
     fi
-    scripts/stapler.sh staple "$2"
-    scripts/stapler.sh validate "$2"
+    if [[ $# -eq 2 ]]; then
+        scripts/stapler.sh staple "$2"
+        scripts/stapler.sh validate "$2"
+    fi
 }
 
 if [[ "$SIGN_IDENTITY" != - ]]; then
@@ -48,6 +50,22 @@ fi
 hdiutil verify "$dmg"
 mkdir -p "$tmp/tar"
 cp -p "$app/Contents/MacOS/g3code" "$app/Contents/MacOS/g3-server" "$tmp/tar/"
+# The app's main executable is sealed against its Info.plist. Give the
+# standalone copy its own signature without changing the signed app.
+sign=(--force --sign "$SIGN_IDENTITY" --identifier dev.g3code.cli)
+if [[ "$SIGN_IDENTITY" != - ]]; then
+    sign+=(--options runtime --timestamp --entitlements packaging/macos/entitlements.plist)
+fi
+codesign "${sign[@]}" "$tmp/tar/g3code"
+for exe in g3code g3-server; do
+    codesign --verify --strict "$tmp/tar/$exe"
+    "$tmp/tar/$exe" --version
+done
+if [[ "$SIGN_IDENTITY" != - ]]; then
+    # Standalone executables use online notarization tickets, with no stapling.
+    ditto -c -k --sequesterRsrc "$tmp/tar" "$tmp/cli-submit.zip"
+    notarize "$tmp/cli-submit.zip"
+fi
 for extra in "$app/Contents/Resources"/g3-server-*; do
     if [[ -f "$extra" ]]; then
         cp -p "$extra" "$tmp/tar/"
