@@ -112,6 +112,9 @@ impl Engine {
                 cwd.canonicalize()? == *cwd && !self.removing_worktrees.contains(cwd),
                 "The worktree is no longer available for actions."
             );
+            if let Some(record) = self.db.worktree_at(cwd)? {
+                record.verify_checkout()?;
+            }
             let (tx, rx) = channel();
             let wait = !settling && script.hooks.wait_for_setup;
             let terminal = Id::new_v4();

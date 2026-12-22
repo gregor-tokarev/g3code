@@ -112,6 +112,8 @@ fn mobile_qr() -> impl IntoElement {
 #[derive(Default)]
 pub(super) struct Discovery {
     pub(super) from_settings: bool,
+    // Opening one missing provider from a chat must not onboard the machine.
+    pub(super) from_chat: Option<(String, Option<Id>)>,
     pub(super) importing: Option<u64>,
     pub(super) installs: Vec<String>,
     pub(super) scroll: ScrollHandle,
@@ -250,6 +252,13 @@ impl Discovery {
 
 impl Workspace {
     pub(in crate::ui) fn review_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_projects() {
+            self.temporary_notice(
+                "Import requires file read and thread operation permissions.".into(),
+                cx,
+            );
+            return;
+        }
         self.act(Act::Welcome, window, cx);
         self.preferences.discovery = Discovery {
             from_settings: true,
@@ -311,9 +320,7 @@ impl Workspace {
         if d.from_settings || d.usage_persisted {
             return;
         }
-        if self.state.options.onboarded
-            && self.pref_on("usage.reviewed", false)
-            && !d.usage_toggled
+        if self.state.options.onboarded && self.pref_on("usage.reviewed", false) && !d.usage_toggled
         {
             return;
         }
@@ -342,6 +349,11 @@ impl Workspace {
     }
 
     fn find_projects(&mut self) {
+        if !self.can_open_projects() {
+            self.preferences.discovery.error =
+                Some("This connection cannot import session history.".into());
+            return;
+        }
         let sources = self.history_sources();
         let discovery = &mut self.preferences.discovery;
         if discovery.scanning.is_some() || discovery.importing.is_some() {
@@ -835,10 +847,9 @@ impl Workspace {
         };
         let total = items.len();
         let limit = || {
-            small()
-                .pl(px(32.))
-                .text_color(self.dim())
-                .child("Scan limit reached. Some projects or conversations may be missing.")
+            small().pl(px(32.)).text_color(self.dim()).child(
+                "Couldn’t scan all session files. Some projects or conversations may be missing.",
+            )
         };
         if total == 0 {
             if d.truncated {

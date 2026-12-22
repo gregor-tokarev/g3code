@@ -9,7 +9,16 @@ pub(in crate::ui) struct ProjectSources {
     pub(in crate::ui) github: Option<String>,
     pub(in crate::ui) github_unknown: bool,
     pub(in crate::ui) source_filter: String,
+    pub(in crate::ui) hosts: Vec<EntityId>,
+    pub(in crate::ui) notice: Option<ProjectNotice>,
     failures: Vec<ProjectFailure>,
+}
+
+pub(in crate::ui) struct ProjectNotice {
+    pub(in crate::ui) title: String,
+    pub(in crate::ui) detail: String,
+    pub(in crate::ui) success: bool,
+    _expiry: Option<Task<()>>,
 }
 
 struct ProjectFailure {
@@ -31,7 +40,11 @@ impl ProjectSources {
         for typos in [false, true] {
             for (item, aliases) in &candidates {
                 let title = settings::normalized(&item.title);
-                if let Some(score) = query.score(&title, &[aliases.to_string()], typos) {
+                let mut terms = vec![aliases.to_string()];
+                if matches!(item.action, Act::HostAdd(_)) {
+                    terms.push(settings::normalized(&item.hint));
+                }
+                if let Some(score) = query.score(&title, &terms, typos) {
                     // A title prefix wins a tie with an alias, e.g. "git"
                     // in GitHub repository and New project's "git init".
                     results.push(((score, title.starts_with(&text)), item));
@@ -68,6 +81,27 @@ impl ProjectSources {
 }
 
 impl Workspace {
+    pub(in crate::ui) fn project_submission_pending(&self) -> bool {
+        self.folders.submitting.is_some()
+    }
+
+    pub(in crate::ui) fn can_open_projects(&self) -> bool {
+        self.writable_host() && self.has_scope(g3_server::transport::pairing::Scope::Read)
+    }
+
+    pub(in crate::ui) fn can_create_projects(&self) -> bool {
+        use g3_server::transport::pairing::Scope;
+        self.can_open_projects() && self.has_scope(Scope::Write) && self.has_scope(Scope::Git)
+    }
+
+    pub(in crate::ui) fn can_add_project_anywhere(&self, cx: &App) -> bool {
+        self.can_open_projects()
+            || self
+                .other_hosts(cx)
+                .iter()
+                .any(|(_, host)| host.can_open_projects())
+    }
+
     pub(in crate::ui) fn git_action_failure(&mut self, error: &str, cx: &mut Context<Self>) {
         // Git failures stay visible for copying until dismissed.
         self.project_sources
@@ -108,8 +142,16 @@ enum PublishTarget {
     Unknown,
 }
 
+struct FolderRecovery {
+    thread: Id,
+    project: Option<Id>,
+    previous: PathBuf,
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct FolderBrowser {
+    recovery: Option<FolderRecovery>,
+    pub(in crate::ui) shared_link: Option<prompt_links::Link>,
     directory: String,
     leaf: String,
     pub(super) origin: Option<String>,
@@ -386,8 +428,7 @@ fn github_owner(owner: &str, allow_underscore: bool) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || (allow_underscore && c == b'_'))
 }
 
-const INVALID_CLONE_URL_HELP: &str =
-    "Enter an HTTPS, HTTP, SSH, or file:// Git repository URL, or a local path starting with / or ~/.";
+const INVALID_CLONE_URL_HELP: &str = "Enter an HTTPS, HTTP, SSH, or file:// Git repository URL, or a local path starting with / or ~/.";
 
 fn is_valid_clone_source(source: &str) -> bool {
     let source = source.trim();
@@ -401,9 +442,9 @@ fn is_valid_clone_source(source: &str) -> bool {
         return false;
     }
     if let Some(rest) = source.strip_prefix("git@") {
-        return rest
-            .split_once(':')
-            .is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && !path.is_empty());
+        return rest.split_once(':').is_some_and(|(host, path)| {
+            !host.is_empty() && !host.contains('/') && !path.is_empty()
+        });
     }
     let Ok(url) = url::Url::parse(source) else {
         return false;
@@ -591,6 +632,68 @@ impl Workspace {
         self.browse_path(path);
     }
 
+    fn missing_root(&self, t: &Thread) -> Option<Id> {
+        t.project.filter(|id| {
+            self.state
+                .projects
+                .iter()
+                .any(|p| p.id == *id && p.path == t.cwd)
+        })
+    }
+
+    fn can_recover_folder(&self, t: &Thread) -> bool {
+        self.selected == Some(t.id)
+            && self.status.missing
+            && self.writable_host()
+            && self.has_scope(g3_server::transport::pairing::Scope::Read)
+            && !t.running
+            && !t.side_chat
+            && t.delegation.is_none()
+            && !t.conversation_locked()
+            && t.section != Section::Archived
+    }
+
+    pub(in crate::ui) fn can_leave_missing(&self, t: &Thread) -> bool {
+        self.can_recover_folder(t) && !t.unsent && self.state.scratch_workspace_root.is_some()
+    }
+
+    pub(in crate::ui) fn replacement_folder_label(&self, t: &Thread) -> Option<&'static str> {
+        if !self.can_recover_folder(t) {
+            return None;
+        }
+        if self.missing_root(t).is_some() {
+            self.has_scope(g3_server::transport::pairing::Scope::Settings)
+                .then_some("Change project folder")
+        } else {
+            Some("Choose folder")
+        }
+    }
+
+    pub(in crate::ui) fn choose_replacement_folder(
+        &mut self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self
+            .current()
+            .filter(|t| t.id == id && self.replacement_folder_label(t).is_some())
+        else {
+            return;
+        };
+        let recovery = FolderRecovery {
+            thread: id,
+            project: self.missing_root(t),
+            previous: t.cwd.clone(),
+        };
+        self.show_menu(Menu::Field(Field::Project), window, cx);
+        self.folders.recovery = Some(recovery);
+        self.query.update(cx, |q, cx| {
+            q.set_placeholder("Choose a workspace folder", window, cx)
+        });
+        cx.notify();
+    }
+
     pub(in crate::ui) fn toggle_publish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu != Some(Menu::Field(Field::Create)) || self.folders.submitting.is_some() {
             return;
@@ -613,6 +716,10 @@ impl Workspace {
         if self.folders.submitting.is_some() {
             return;
         }
+        if !self.can_create_projects() {
+            self.temporary_notice("This environment cannot create projects.".into(), cx);
+            return;
+        }
         if !self.offer_github() {
             self.folders.publish = None;
         }
@@ -626,7 +733,19 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            Some(PublishTarget::Account(owner)) => Some(owner.clone()),
+            Some(PublishTarget::Account(owner))
+                if self.project_sources.github.as_ref() == Some(owner) =>
+            {
+                Some(owner.clone())
+            }
+            Some(PublishTarget::Account(_)) => {
+                self.folders.publish = None;
+                self.temporary_notice(
+                    "The GitHub account changed. Confirm where to publish.".into(),
+                    cx,
+                );
+                return;
+            }
             None => None,
         };
         let request = Request::CreateProject {
@@ -671,11 +790,7 @@ impl Workspace {
         let value = value.trim().to_owned();
         let url = clone_remote(&value);
         if !is_valid_clone_source(&url) {
-            self.project_notice(
-                "Invalid repository URL",
-                INVALID_CLONE_URL_HELP.into(),
-                cx,
-            );
+            self.project_notice("Invalid repository URL", INVALID_CLONE_URL_HELP.into(), cx);
             cx.notify();
             return;
         }
@@ -699,7 +814,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if path.is_empty()
+        if self.folders.recovery.is_none()
+            && path.is_empty()
             && ((self.menu == Some(Menu::Field(Field::Project)) && self.folders.origin.is_none())
                 || self.menu == Some(Menu::Palette) && self.folders.palette_query)
         {
@@ -721,6 +837,7 @@ impl Workspace {
             Some(Menu::Field(Field::Project))
                 if !anchored_path(path)
                     && self.folders.origin.is_none()
+                    && self.folders.recovery.is_none()
                     && self.back_menu.is_empty() =>
             {
                 // Editing away a path prefix in the root palette returns to
@@ -729,7 +846,9 @@ impl Workspace {
                 self.menu = Some(Menu::Palette);
             }
             Some(Menu::Field(Field::Project)) => self.browse_path(path),
-            Some(menu @ (Menu::Palette | Menu::AddProject)) if anchored_path(path) => {
+            Some(menu @ (Menu::Palette | Menu::AddProject))
+                if self.can_open_projects() && anchored_path(path) =>
+            {
                 // A path typed into the main palette changes its contents in
                 // place. Only Sources adds a Back button and a focus stop.
                 if menu == Menu::AddProject {
@@ -1055,14 +1174,25 @@ impl Workspace {
         true
     }
 
+    fn needs_writable_destination(&self) -> bool {
+        let folders = &self.folders;
+        folders.recovery.is_none()
+            && folders.loading.is_none()
+            && !self.can_create_projects()
+            && (folders.origin.is_some() || folders.needs_creation())
+    }
+
     fn can_submit_project_form(&self, menu: Menu, cx: &App) -> bool {
         self.folders.submitting.is_none()
             && match menu {
                 Menu::Field(Field::Project) => {
-                    self.folders.resolve(&self.folders.directory).is_some()
+                    !self.needs_writable_destination()
+                        && self.folders.resolve(&self.folders.directory).is_some()
                 }
                 Menu::Field(Field::Create | Field::Clone(_)) => {
-                    self.folders.lookup.is_none() && !self.query.read(cx).value().trim().is_empty()
+                    self.can_create_projects()
+                        && self.folders.lookup.is_none()
+                        && !self.query.read(cx).value().trim().is_empty()
                 }
                 _ => false,
             }
@@ -1089,6 +1219,7 @@ impl Workspace {
             Menu::Palette
             | Menu::PaletteThread(..)
             | Menu::AddProject
+            | Menu::ProjectHosts
             | Menu::Field(Field::Create) => {
                 self.menu_scroll.max_offset().y > px(1.) && (!backwards || list.is_focused(window))
             }
@@ -1150,6 +1281,9 @@ impl Workspace {
     }
 
     pub(super) fn submit_folder(&mut self, cx: &mut Context<Self>) {
+        if self.needs_writable_destination() {
+            return;
+        }
         let folders = &mut self.folders;
         if folders.loading.is_some() {
             folders.submit_on_load = true;
@@ -1166,16 +1300,48 @@ impl Workspace {
 
     fn open_project_path(&mut self, path: String, create: bool, cx: &mut Context<Self>) {
         let path = path.trim().to_owned();
+        let can_create = self.can_create_projects();
         let folders = &mut self.folders;
         if folders.submitting.is_some() {
             return;
         }
         folders.error = None;
-        match self.client.send(Request::OpenProjectFolder {
-            path,
-            create,
-            origin: folders.origin.clone(),
-        }) {
+        let req = if let Some(r) = &folders.recovery {
+            let blocked = self.state.threads.iter().any(|t| {
+                (t.id == r.thread
+                    || r.project.is_some() && t.project == r.project && t.cwd == r.previous)
+                    && (self.popouts.contains(t.id)
+                        || self
+                            .docs
+                            .get(&t.id)
+                            .is_some_and(|d| d.dirty(cx) || d.reviewing(cx) || d.saving.is_some()))
+            });
+            if blocked {
+                folders.error = Some(
+                    "Save or discard edits and bring affected threads back to this window first."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
+            Request::RecoverWorkspace {
+                thread: r.thread,
+                project: r.project,
+                previous: r.previous.clone(),
+                path,
+            }
+        } else if !can_create && (create || folders.origin.is_some()) {
+            folders.error = Some("Choose an existing folder. Creating or cloning requires file write and Git permissions.".into());
+            cx.notify();
+            return;
+        } else {
+            Request::OpenProjectFolder {
+                path,
+                create,
+                origin: folders.origin.clone(),
+            }
+        };
+        match self.client.send(req) {
             Ok(serial) => folders.submitting = Some(serial),
             Err(error) => folders.error = Some(error.to_string()),
         }
@@ -1226,19 +1392,42 @@ impl Workspace {
         }
         if folders.submitting == Some(serial) {
             folders.submitting = None;
+            if let Some(recovery) = &folders.recovery {
+                let project = recovery.project.is_some();
+                match event {
+                    api::Event::Error(error) if self.menu == Some(Menu::Field(Field::Project)) => {
+                        folders.error = Some(error.clone())
+                    }
+                    api::Event::Ok => {
+                        if self.menu == Some(Menu::Field(Field::Project)) {
+                            self.act(Act::Dismiss, window, cx);
+                        }
+                        self.temporary_notice(
+                            if project {
+                                "Project folder updated".into()
+                            } else {
+                                Self::MOVE_SUCCESS.into()
+                            },
+                            cx,
+                        );
+                    }
+                    _ => return false,
+                }
+                cx.notify();
+                return true;
+            }
             if matches!(self.menu, Some(Menu::Field(Field::Project | Field::Create))) {
                 if let api::Event::Error(error) = event {
                     if self.menu == Some(Menu::Field(Field::Create)) {
                         self.toast = Some(error.clone());
                     } else {
                         let cloning = folders.origin.is_some();
-                        let message = if cloning
-                            && error == "Enter an HTTPS or SSH Git repository URL"
-                        {
-                            INVALID_CLONE_URL_HELP.into()
-                        } else {
-                            error.clone()
-                        };
+                        let message =
+                            if cloning && error == "Enter an HTTPS or SSH Git repository URL" {
+                                INVALID_CLONE_URL_HELP.into()
+                            } else {
+                                error.clone()
+                            };
                         self.project_notice(
                             if cloning {
                                 "Clone failed"
@@ -1253,12 +1442,49 @@ impl Workspace {
                     folders.error = Some(error.clone());
                     return true;
                 }
+                let linked = folders.shared_link.take();
+                self.project_return = None;
                 self.project_sources
                     .failures
                     .retain(|failure| failure.title == "Action failed");
                 self.act(Act::Dismiss, window, cx);
-                if let api::Event::CreatedProject(_, warning) = event {
-                    self.project_warning = warning.clone();
+                if let Some(link) = linked
+                    && let api::Event::Project(project) | api::Event::CreatedProject(project, _) =
+                        event
+                {
+                    if !self.state.projects.iter().any(|p| p.id == project.id) {
+                        self.state.projects.push(project.clone());
+                        self.normalize_project_filters();
+                    }
+                    self.settings = None;
+                    self.link_in_project(project.id, link, window, cx);
+                    return true;
+                }
+                if let api::Event::CreatedProject(project, warning) = event {
+                    let notice = if let Some(warning) = warning {
+                        ProjectNotice {
+                            title: warning.title.clone(),
+                            detail: warning.detail.clone(),
+                            success: false,
+                            _expiry: None,
+                        }
+                    } else {
+                        ProjectNotice {
+                            title: format!("Created {}", project.name),
+                            detail: project.path.display().to_string(),
+                            success: true,
+                            _expiry: Some(cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(5))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.project_sources.notice = None;
+                                    cx.notify();
+                                });
+                            })),
+                        }
+                    };
+                    self.project_sources.notice = Some(notice);
                 }
             }
         }
@@ -1298,12 +1524,19 @@ impl Workspace {
             if let Ok(selection) = native.await {
                 return Ok(selection);
             }
-            let paths = weak.update(cx, |_, cx| {
+            let paths = weak.update(cx, |this, cx| {
                 cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("Add project".into()),
+                    prompt: Some(
+                        if this.folders.recovery.is_some() {
+                            "Use folder"
+                        } else {
+                            "Add project"
+                        }
+                        .into(),
+                    ),
                 })
             })?;
             Ok(paths.await??.and_then(|mut picked| picked.pop()))
@@ -1552,6 +1785,7 @@ impl Workspace {
         px(match menu {
             Menu::Field(Field::Create) if self.cursor > 0 => 152.,
             Menu::Field(Field::Create | Field::Clone(_)) => 128.,
+            _ if self.folders.recovery.is_some() => 158.,
             _ if self.folder_selected() => 120.,
             _ if self.folders.needs_creation() => 152.,
             _ => 96.,
@@ -1570,11 +1804,13 @@ impl Workspace {
         let create = !selected
             && folders.loading.is_none()
             && folders.error.is_none()
+            && self.can_create_projects()
             && folders.needs_creation();
         let label = match menu {
             Menu::Field(Field::Create) => "Create",
             Menu::Field(Field::Clone(false)) => "Continue",
             Menu::Field(Field::Clone(true)) => "Lookup",
+            _ if folders.recovery.is_some() => "Use folder",
             _ => match (folders.origin.is_some(), create) {
                 (true, true) => "Create & Clone",
                 (true, false) => "Clone",
@@ -1720,6 +1956,12 @@ impl Workspace {
             .child(
                 self.folder_group_label(if self.folders.origin.is_some() {
                     "Select where to clone"
+                } else if let Some(r) = &self.folders.recovery {
+                    if r.project.is_some() {
+                        "Change folder for all threads using the project root"
+                    } else {
+                        "Change folder for this thread only"
+                    }
                 } else {
                     "Directories"
                 })
@@ -1799,13 +2041,16 @@ impl Workspace {
                     .child("Relative paths require an active project."),
             );
         }
-        if let Some(error) = &folders.error {
+        if let Some(error) = folders.error.as_deref().or_else(|| {
+            (menu == Menu::Field(Field::Project) && self.needs_writable_destination())
+                .then_some("Choose an existing folder. Creating or cloning requires file write and Git permissions.")
+        }) {
             list = list.child(
                 div()
                     .text_color(self.dim())
                     .px(px(16.))
                     .py(px(12.))
-                    .child(error.clone()),
+                    .child(broadcast::label(error.to_owned(), cx)),
             );
         }
         if let Menu::Field(Field::Clone(github)) = menu {

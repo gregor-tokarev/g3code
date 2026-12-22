@@ -124,7 +124,7 @@ impl Workspace {
                             if let Some(edit) = &mut this.preferences.usage.prices
                                 && !edit.locked()
                             {
-                                let row = Row::new(None, w, cx);
+                                let row = Row::new(None, [false; 6], w, cx);
                                 row.fields[0].read(cx).focus_handle(cx).focus(w, cx);
                                 edit.horizontal.set_offset(Point::default());
                                 edit.rows.push(row);
@@ -307,11 +307,11 @@ impl Workspace {
             (unscale_px(viewport.width) - 32.).min(896.)
         };
         let available = width - if phone { 48. } else { 50. };
-        let changes = edit.changes(self.machine(), cx);
+        let changes = edit.changes(cx);
         let pending = edit.pending.is_some();
-        let changed = changes.dirty && !edit.hide_environment;
+        let changed = changes.dirty && !edit.no_targets();
         let failed = matches!(edit.status, Some(Err(_)));
-        let enabled = changes.valid() && !edit.hide_environment && !pending;
+        let enabled = changes.valid() && !edit.no_targets() && !pending;
         let apply = row()
             .flex_wrap()
             .gap(px(8.))
@@ -332,7 +332,12 @@ impl Workspace {
                     .text_color(self.dim())
                     .child("USD / million tokens"),
             );
-        let note = "Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.";
+        let mut note = String::from(
+            "Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.",
+        );
+        if edit.rows.iter().any(|r| r.mixed.contains(&true)) {
+            note.push_str(" Mixed cells keep each environment’s rate until you edit them.");
+        }
         let body = col()
             .id("price-body")
             .min_h_0()
@@ -344,7 +349,7 @@ impl Workspace {
             .track_scroll(&edit.vertical)
             .child(apply)
             .map(|s| {
-                if edit.hide_environment {
+                if edit.no_targets() {
                     let message = "Select an environment to see and change its model prices.";
                     return s.child(div().flex_none().text_color(self.dim()).child(message));
                 }
@@ -361,7 +366,7 @@ impl Workspace {
             .when(pending || edit.status.is_some(), |s| {
                 let status = match &edit.status {
                     Some(Err(error)) => format!("Not saved · {error}"),
-                    Some(Ok(())) => "Saved".to_owned(),
+                    Some(Ok(_)) => "Saved".to_owned(),
                     None => "Saving…".into(),
                 };
                 s.child(
@@ -371,11 +376,19 @@ impl Workspace {
                         .line_height(px(16.))
                         .gap(px(12.))
                         .text_color(self.dim())
-                        .child(div().flex_1().truncate().child(self.machine().to_owned()))
+                        .child(div().min_w_0().flex_1().truncate().child(
+                            if let Some(Ok(destinations)) = &edit.status {
+                                broadcast::label(destinations.clone(), cx)
+                            } else if edit.saved.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} saved", edit.saved.len())
+                            },
+                        ))
                         .child(
                             div()
                                 .when(failed, |s| s.text_color(rgb(0xff3344)))
-                                .child(status),
+                                .child(broadcast::label(status, cx)),
                         ),
                 )
             });
@@ -396,9 +409,6 @@ impl Workspace {
                             .is_some_and(|e| e.pending.is_none())
                         {
                             this.edit_prices(w, cx);
-                            if let Some(e) = &mut this.preferences.usage.prices {
-                                e.hide_environment = false;
-                            }
                         }
                     })
                     .track_focus(&edit.discard)
@@ -414,7 +424,7 @@ impl Workspace {
                 )
             })
             .child(
-                self.settings_control("save-prices", cx, |this, _, cx| this.save_prices(cx))
+                self.settings_control("save-prices", cx, |this, w, cx| this.save_prices(w, cx))
                     .track_focus(&edit.save)
                     .when(enabled, |s| {
                         s.focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
@@ -448,7 +458,20 @@ impl Workspace {
                     .text_color(self.dim())
                     .when(!phone, |s| s.flex_1())
                     .when(changed, |s| {
-                        s.child(format!("Changes apply to {}", self.machine()))
+                        let targets = edit
+                            .targets
+                            .iter()
+                            .filter(|h| h.selected)
+                            .map(|h| h.label.as_str())
+                            .collect::<Vec<_>>();
+                        let label = if targets.len() > 2 {
+                            format!("{} environments", targets.len())
+                        } else {
+                            targets.join(", ")
+                        };
+                        s.min_w_0()
+                            .truncate()
+                            .child(broadcast::label(format!("Changes apply to {label}"), cx))
                     }),
             )
             .child(buttons);

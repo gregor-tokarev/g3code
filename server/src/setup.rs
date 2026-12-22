@@ -4,9 +4,14 @@ use std::sync::Weak;
 use std::time::Instant;
 use tokio::sync::watch;
 
+/// All the worktrees in one multi-model send share a single Git result.
+/// This value is never supplied by a client.
+pub(super) type BatchBase = Arc<std::sync::OnceLock<Result<String, String>>>;
+
 // Retain the registration until the same prompt has either reached the agent
 // or failed. A later prompt on this thread must never inherit its cancellation.
 pub(crate) struct Setup {
+    pub(super) batch_base: Option<BatchBase>,
     server: Weak<Mutex<Engine>>,
     tx: broadcast::Sender<Event>,
     cancelled: watch::Sender<bool>,
@@ -33,6 +38,7 @@ impl Setup {
             e.setting_up.insert(thread, (prompt, cancelled.clone()));
         }
         let setup = Self {
+            batch_base: None,
             server: Arc::downgrade(&server.inner),
             tx: server.events.clone(),
             cancelled,

@@ -111,6 +111,89 @@ fn encode_within_cap(
     anyhow::bail!("Image still exceeds the 10 MB limit after resizing.")
 }
 
+// Never resize a file on a remote path. Prepare bytes explicitly selected
+// on the desktop before they leave the machine.
+pub(super) fn prepare_upload(
+    name: String,
+    bytes: Vec<u8>,
+    resize: bool,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    use anyhow::ensure;
+    ensure!(
+        bytes.len() as u64 <= MAX_DECODE_SOURCE_BYTES,
+        "Image is too large to resize."
+    );
+    let format = ::image::guess_format(&bytes)?;
+    ensure!(
+        image_format_for_extension(Path::new(&name)) == Some(format),
+        "Image data does not match the file extension."
+    );
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    let within_limit = bytes.len() as u64 <= MAX_IMAGE_BYTES;
+    if !resize || w.max(h) <= MAX_IMAGE_EDGE && within_limit {
+        ensure!(
+            within_limit,
+            "Image exceeds 10 MB. Enable Resize image attachments to scale it automatically."
+        );
+        drop(decoder);
+        return Ok((name, bytes));
+    }
+    ensure!(
+        u64::from(w) * u64::from(h) <= MAX_DECODE_PIXELS,
+        "Image resolution is too large."
+    );
+    if format == ImgFormat::Gif {
+        let mut gif = codecs::gif::GifDecoder::new(Cursor::new(&bytes))?;
+        gif.set_limits(decode_limits())?;
+        if gif.into_frames().nth(1).is_some() {
+            ensure!(within_limit, "Animated GIF exceeds 10 MB.");
+            drop(decoder);
+            return Ok((name, bytes));
+        }
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    if image.width().max(image.height()) > MAX_IMAGE_EDGE {
+        image = image.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::Lanczos3);
+    }
+    let (bytes, format) = encode_within_cap(image, format, false)?;
+    let name = Path::new(&name).with_extension(extension_for_format(format));
+    Ok((name.to_string_lossy().into_owned(), bytes))
+}
+
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits
+}
+
+pub(super) fn preview_image(bytes: &[u8]) -> anyhow::Result<Image> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    anyhow::ensure!(
+        u64::from(w) * u64::from(h) <= MAX_DECODE_PIXELS,
+        "Image resolution is too large."
+    );
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    if image.width().max(image.height()) > MAX_IMAGE_EDGE {
+        image = image.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::Triangle);
+    }
+    Ok(Image::from_bytes(
+        ImageFormat::Png,
+        encode_with_format(&image, ImgFormat::Png, 88)?,
+    ))
+}
+
 fn ensure_attachments_dir(root: &Path) -> anyhow::Result<PathBuf> {
     let dir = root.join("attachments");
     let mut folder = fs::DirBuilder::new();
@@ -296,17 +379,11 @@ impl Workspace {
         let Ok(mut reader) = reader.with_guessed_format() else {
             return Ok(path.to_path_buf());
         };
-        let Some(detected_format) = reader
-            .format()
-            .or_else(|| image_format_for_extension(path))
+        let Some(detected_format) = reader.format().or_else(|| image_format_for_extension(path))
         else {
             return Ok(path.to_path_buf());
         };
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        reader.limits(limits);
+        reader.limits(decode_limits());
         let Ok(mut decoder) = reader.into_decoder() else {
             return Ok(path.to_path_buf());
         };
@@ -345,8 +422,8 @@ impl Workspace {
         } else {
             detected_format
         };
-        let (bytes, out_format) = encode_within_cap(decoded, target_format, can_replace)
-            .map_err(|e| e.to_string())?;
+        let (bytes, out_format) =
+            encode_within_cap(decoded, target_format, can_replace).map_err(|e| e.to_string())?;
         if can_replace {
             write_atomic(&dir, path, &bytes)
                 .map_err(|e| format!("Could not save resized image: {e}"))?;
@@ -482,6 +559,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(draft) = self.answer_drafts.get(&owner) {
+            if draft.sending.is_none() {
+                if let Some(files) = self.attachments.get_mut(&owner) {
+                    files.retain(|file| file != &path);
+                }
+                draft.input.update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+            }
+            return;
+        }
         // Removing an existing queued attachment only edits the local copy.
         // Undo or Cancel can restore the saved attachment.
         if !self.queue.has_saved_attachment(owner, &path)

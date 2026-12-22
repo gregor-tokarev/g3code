@@ -71,6 +71,7 @@ impl Engine {
             }
             // The continuation and the removal of the pending request share one commit.
             let prompt = Prompt {
+                readable_threads: Vec::new(),
                 agent_origin: true,
                 id: Id::new_v4(),
                 text: "Continue where you left off.".into(),

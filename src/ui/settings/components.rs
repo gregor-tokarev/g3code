@@ -97,7 +97,9 @@ fn snooze_choice_key(key: &str) -> bool {
 // The page behind these select menus is inert until the menu closes.
 // Pickers inside a nested dialog use that dialog's own dismissal handling.
 pub(super) fn blocks_settings_page(key: &str) -> bool {
-    matches!(key, "scope" | "machine" | "checkout") || row_menu(key) || thread_choice(key)
+    matches!(key, "scope" | "machine" | "checkout" | "load-weight")
+        || row_menu(key)
+        || thread_choice(key)
 }
 
 /// A labeled group and its settings rows use common metrics on every page.
@@ -106,19 +108,20 @@ impl Workspace {
     // (including secrets) are deliberately handled by their own input engine.
     pub(super) fn settings_text(&self, label: impl Into<SharedString>) -> AnyElement {
         if self.preferences.selected_labels.is_none() {
-            return self.tr(label).into_any_element();
+            return self.screen_label(self.tr(label)).into_any_element();
         }
         self.settings_literal(self.tr(label)).into_any_element()
     }
 
     // Package names, versions and license text must stay verbatim in every locale.
     pub(super) fn settings_literal(&self, label: impl Into<SharedString>) -> StyledText {
-        let label = label.into();
+        let original = label.into();
+        let label = self.screen_label(original.clone());
         let text = StyledText::new(label.clone());
         if let Some(labels) = &self.preferences.selected_labels
             && !label.is_empty()
         {
-            labels.borrow_mut().push(label.to_string());
+            labels.borrow_mut().push(original.to_string());
             return text.with_highlights([(
                 0..label.len(),
                 HighlightStyle {
@@ -423,6 +426,11 @@ impl Workspace {
             Some("Labs") => matches!(
                 key,
                 "group"
+                    | "boring-sidebar-multiline"
+                    | "thread-groups"
+                    | "group-color-background"
+                    | "broadcast-mode"
+                    | "thread-popout-windows"
                     | "guest-connect"
                     | "linked-environments"
                     | "workflows"
@@ -495,6 +503,7 @@ impl Workspace {
                     || matches!(
                         key,
                         "toasts"
+                            | "notifications-only-when-needed"
                             | "working"
                             | "project-grouping"
                             | "confirm-unpin"
@@ -837,38 +846,41 @@ impl Workspace {
         stroke: &Keystroke,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.preferences.picker.as_ref().is_some_and(|p| {
-            p.key == "machine"
-                && self.preferences.scope_navigating
-                && p.options
-                    .get(p.index)
-                    .is_some_and(|s| s != "All environments")
-        }) && shortcuts::chord(stroke) == self.scope_pin_binding()
-            && self.can_edit_machine()
+        if let Some(index) = self
+            .preferences
+            .picker
+            .as_ref()
+            .filter(|p| p.key == "machine" && self.preferences.scope_navigating)
+            .map(|p| p.index)
+            && shortcuts::chord(stroke) == self.scope_pin_binding()
         {
-            self.toggle_machine_pin();
-            cx.notify();
-            return true;
+            return self.toggle_scope_pin(index, cx);
         }
         false
     }
 
-    fn scope_pin_button(&self, highlighted: bool, cx: &Context<Self>) -> Stateful<Div> {
-        let pinned = self.pref_on("environment.pinned", false);
-        let action = format!(
-            "{} {}",
-            if pinned { "Unpin" } else { "Pin" },
-            self.machine()
-        );
+    fn scope_pin_button(
+        &self,
+        index: usize,
+        highlighted: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let choice = &self.preferences.project_menu.machines[index];
+        let pinned = choice.pinned;
+        let action = format!("{} {}", if pinned { "Unpin" } else { "Pin" }, choice.label);
         let key = self.scope_pin_binding();
         let tip = if key.is_empty() {
             action.clone()
         } else {
             format!("{action} ({})", shortcuts::label(key))
         };
-        self.settings_click("pin-scope-machine", cx, |this, _, _| {
-            this.toggle_machine_pin()
-        })
+        self.settings_click(
+            format!("pin-scope-machine-{index}"),
+            cx,
+            move |this, _, cx| {
+                this.toggle_scope_pin(index, cx);
+            },
+        )
         .group("scope-pin")
         .relative()
         .size(px(24.))
@@ -967,15 +979,20 @@ impl Workspace {
 
     pub(super) fn choice_for(
         &self,
-        (key, checkout): (&'static str, Option<Id>),
+        (key, target): (&'static str, Option<ChoiceTarget>),
         current: &str,
         choices: &[&str],
         width: f32,
         cx: &Context<Self>,
     ) -> Div {
         let opened = self.preferences.picker.as_ref().is_some_and(|p| {
-            p.key == key && (checkout.is_none() || self.preferences.grouping_target == checkout)
+            p.key == key && (target.is_none() || self.preferences.choice_target == target)
         });
+        let control_id: SharedString = match &target {
+            Some(ChoiceTarget::Checkout(id)) => format!("{key}-{id}").into(),
+            Some(ChoiceTarget::Environment(id)) => format!("{key}-{id}").into(),
+            None => key.into(),
+        };
         let options: Vec<String> = choices.iter().map(|v| v.to_string()).collect();
         let full = self.preferences.phone
             && matches!(
@@ -1058,7 +1075,9 @@ impl Workspace {
         let current_item = current.to_string();
         let language = key == "language";
         let is_scope = matches!(key, "scope" | "machine" | "checkout");
-        let focus = if key == "acp-source" {
+        let focus = if key == "load-weight" {
+            Some(self.preferences.discovery.control(&control_id, cx))
+        } else if key == "acp-source" {
             self.preferences
                 .wizard
                 .as_ref()
@@ -1078,7 +1097,7 @@ impl Workspace {
         let metrics = std::rc::Rc::new(std::cell::Cell::<Bounds<Pixels>>::default());
         let bounds = metrics.clone();
         let toggle_picker = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            this.preferences.grouping_target = checkout;
+            this.preferences.choice_target = target.clone();
             if let Some(handle) = &trigger_focus {
                 handle.focus(window, cx);
             }
@@ -1109,8 +1128,10 @@ impl Workspace {
                         this.preferences.language_scroll.scroll_to_item(index);
                     }
                 }
-                if matches!(key, "scope" | "checkout") {
-                    if key == "scope" {
+                if matches!(key, "scope" | "checkout" | "machine") {
+                    if key == "machine" {
+                        this.open_machine_scope(cx);
+                    } else if key == "scope" {
                         this.open_project_scope(trigger, window, cx);
                     } else {
                         this.open_checkout_menu();
@@ -1157,14 +1178,11 @@ impl Workspace {
             && !(key == "scope" && scope::ProjectMenu::searchable(choices.len())))
         .then(|| toggle_picker.clone());
         let mut button = self
-            .flat_settings_button(
-                checkout.map_or_else(|| key.to_owned(), |id| format!("{key}-{id}")),
-                cx,
-                toggle_picker,
+            .flat_settings_button(control_id.clone(), cx, toggle_picker)
+            .when(
+                !general_menu(key) && !appearance_menu(key) && !is_scope,
+                |s| s.hover(|s| s.bg(self.over())),
             )
-            .when(!general_menu(key) && !appearance_menu(key) && !is_scope, |s| {
-                s.hover(|s| s.bg(self.over()))
-            })
             .w(px(width))
             .when_some(focus, |s, handle| {
                 let focused = self.preferences.nav_focus.as_ref() == Some(&handle);
@@ -1201,8 +1219,7 @@ impl Workspace {
                         .get_or_init(|| cx.focus_handle().tab_stop(true))
                         .clone()
                 } else {
-                    let id = checkout.map_or_else(|| key.into(), |id| format!("{key}-{id}").into());
-                    self.preferences.discovery.control(&id, cx)
+                    self.preferences.discovery.control(&control_id, cx)
                 };
                 s.track_focus(&handle).tab_index(0).when(
                     self.preferences.nav_focus.as_ref() == Some(&handle)
@@ -1407,11 +1424,11 @@ impl Workspace {
                 .flatten();
             let scroll_scope = is_scope && search.is_none() && {
                 let mut height = 10. + if picker.options.len() > 1 { 9. } else { 0. };
-                for (i, value) in picker.options.iter().enumerate() {
+                for i in 0..picker.options.len() {
                     height += if large { 32. } else { 28. };
                     if key == "machine" {
-                        if value != "All environments" && self.can_edit_machine() {
-                            height += 4.;
+                        if scope_menu.machines.get(i).is_some_and(|c| c.host.is_some()) {
+                            height += 16.;
                         }
                     } else if let Some(Some(id)) = self.preferences.scope_ids.get(i)
                         && scope_menu.details.contains_key(id)
@@ -1532,8 +1549,13 @@ impl Workspace {
                 }))
             };
             let follow_pointer = blocks_settings_page(key);
-            let saved = if key == "scope" {
-                let scope = self.preferences.scope.map(|id| self.project_group_id(id));
+            let saved = if key == "machine" {
+                scope_menu
+                    .machines
+                    .iter()
+                    .position(|c| self.machine_selected(c))
+            } else if key == "scope" {
+                let scope = self.project_scope_key();
                 self.preferences
                     .scope_ids
                     .iter()
@@ -1543,7 +1565,15 @@ impl Workspace {
             }
             .unwrap_or_default();
             for (i, value) in picker.options.iter().enumerate() {
-                if i == 1 && is_scope && search.is_none() {
+                if i == 1
+                    && is_scope
+                    && search.is_none()
+                    && (key != "machine"
+                        || scope_menu
+                            .machines
+                            .first()
+                            .is_some_and(|c| c.host.is_none()))
+                {
                     pop = pop.child(
                         div()
                             .flex_none()
@@ -1565,7 +1595,7 @@ impl Workspace {
                 let name = value.clone();
                 let mut item = self
                     .settings_control(format!("option-{key}-{i}"), cx, move |this, win, cx| {
-                        if matches!(key, "scope" | "checkout")
+                        if matches!(key, "scope" | "checkout" | "machine")
                             && let Some(p) = this.preferences.picker.as_mut()
                         {
                             p.index = i;
@@ -1573,7 +1603,9 @@ impl Workspace {
                         this.apply_setting(key, &name, win, cx)
                     })
                     .when(searchable, |s| s.hover(move |s| s.bg(selected_bg)))
-                    .when(!searchable && !follow_pointer, |s| s.hover(move |s| s.bg(bg)))
+                    .when(!searchable && !follow_pointer, |s| {
+                        s.hover(move |s| s.bg(bg))
+                    })
                     .when(follow_pointer, |s| {
                         s.on_hover(cx.listener(move |this, over: &bool, window, cx| {
                             let Some(picker) =
@@ -1616,8 +1648,8 @@ impl Workspace {
                         |s| s.tab_stop(false),
                     )
                     .when(
-                        key == "machine" && value != "All environments" && self.can_edit_machine(),
-                        |s| s.h(px(if large { 36. } else { 32. })),
+                        key == "machine" && scope_menu.machines.get(i).is_some_and(|c| !c.enabled),
+                        |s| s.opacity(0.55).cursor_default(),
                     )
                     .font_weight(FontWeight::NORMAL)
                     .when(
@@ -1631,11 +1663,8 @@ impl Workspace {
                             && !(is_scope
                                 && self.preferences.scope_navigating
                                 && picker.index == i)
-                            && if key == "scope" {
-                                self.preferences.scope_ids.get(i)
-                                    == Some(
-                                        &self.preferences.scope.map(|id| self.project_group_id(id)),
-                                    )
+                            && if matches!(key, "scope" | "machine") {
+                                i == saved
                             } else {
                                 current == value
                             },
@@ -1681,32 +1710,37 @@ impl Workspace {
                     if key == "scope"
                         && let Some(Some(id)) = self.preferences.scope_ids.get(i)
                     {
-                        let badge = self.project_badge(Some(*id));
+                        let badge = self
+                            .preferences
+                            .project_menu
+                            .projects
+                            .get(id)
+                            .and_then(|p| {
+                                self.scope_owner(p.host, cx)
+                                    .map(|o| o.project_badge(Some(p.id)))
+                            })
+                            .unwrap_or_else(div);
                         item = item.child(badge.when(
                             searchable && self.preferences.project_menu.details.contains_key(id),
                             |s| s.relative().bottom(px(8.)),
                         ));
                     }
-                    if key == "machine" {
-                        item = item.child(
-                            icon(if value == "All environments" {
-                                "layers"
-                            } else {
-                                self.machine_glyph()
-                            })
-                            .size(px(14.))
-                            .text_color(self.dim()),
-                        );
+                    let machine = scope_menu.machines.get(i).filter(|_| key == "machine");
+                    if let Some(c) = machine {
+                        item = item.child(icon(c.glyph).size(px(14.)).text_color(self.dim()));
                     }
-                    if matches!(key, "scope" | "checkout")
-                        && let Some(detail) = self
+                    let detail = match key {
+                        "machine" => machine.filter(|c| c.host.is_some()).map(|c| &c.detail),
+                        "scope" | "checkout" => self
                             .preferences
                             .scope_ids
                             .get(i)
                             .copied()
                             .flatten()
-                            .and_then(|id| self.preferences.project_menu.details.get(&id))
-                    {
+                            .and_then(|id| scope_menu.details.get(&id)),
+                        _ => None,
+                    };
+                    if let Some(detail) = detail {
                         item = item.h(px(if large { 48. } else { 44. })).child(
                             col()
                                 .min_w_0()
@@ -1716,7 +1750,7 @@ impl Workspace {
                                     small()
                                         .text_color(self.dim())
                                         .truncate()
-                                        .child(detail.clone()),
+                                        .child(broadcast::label(detail.clone(), cx)),
                                 ),
                         );
                     } else if matches!(
@@ -1735,8 +1769,9 @@ impl Workspace {
                 {
                     item = item.child(small().text_color(self.dim()).child(size));
                 }
-                if key == "machine" && value != "All environments" && self.can_edit_machine() {
+                if key == "machine" && scope_menu.machines.get(i).is_some_and(|c| c.can_pin) {
                     item = item.group("scope-machine").child(self.scope_pin_button(
+                        i,
                         self.preferences.scope_navigating && picker.index == i,
                         cx,
                     ));
@@ -1750,10 +1785,14 @@ impl Workspace {
                                     .scope
                                     .filter(|_| self.preferences.checkout_only),
                             ))
-                    || (matches!(key, "machine" | "send") && current == value)
+                    || (key == "machine"
+                        && scope_menu
+                            .machines
+                            .get(i)
+                            .is_some_and(|c| self.machine_selected(c)))
+                    || (key == "send" && current == value)
                     || (key == "scope"
-                        && self.preferences.scope_ids.get(i)
-                            == Some(&self.preferences.scope.map(|id| self.project_group_id(id))))
+                        && self.preferences.scope_ids.get(i) == Some(&self.project_scope_key()))
                 {
                     item = item.child(icon("check").size(px(14.)).text_color(if searchable {
                         self.dim()
@@ -1891,17 +1930,19 @@ impl Workspace {
             let Some(&scope) = self.preferences.scope_ids.get(picker.index) else {
                 return;
             };
-            let changed = self.preferences.scope.map(|id| self.project_group_id(id)) != scope;
-            self.restore_scope_focus(win, cx);
-            if changed {
-                self.flush_scoped_inputs(win, cx);
-            }
-            self.select_scope(scope);
-            // A different scope replaces the settings page in the desktop.
-            // Enter must not reopen the old trigger after that navigation.
-            if changed {
-                self.focus.focus(win, cx);
-            }
+            let project = if let Some(key) = scope {
+                let Some(&target) = self.preferences.project_menu.projects.get(&key) else {
+                    return;
+                };
+                Some(target)
+            } else {
+                None
+            };
+            self.choose_project_scope(project, win, cx);
+            return;
+        }
+        if key == "machine" {
+            self.choose_machine_scope(win, cx);
             return;
         }
         // A text field can report Blur after a different control has opened
@@ -1917,6 +1958,10 @@ impl Workspace {
         }
         if key == "checkout-rule" {
             self.set_grouping(value);
+            return;
+        }
+        if key == "load-weight" {
+            self.set_load_weight(value, cx);
             return;
         }
         if key.starts_with("cleanup-") {
@@ -1969,14 +2014,6 @@ impl Workspace {
                     .retain(|k, _| !k.starts_with("power."));
             }
             "power-profile" => saved_key = "background-activity".into(),
-            "machine" => {
-                let local = value != "All environments";
-                if self.preferences.this_machine != local {
-                    self.preferences.this_machine = local;
-                    self.focus.focus(win, cx);
-                }
-                return;
-            }
             "permissions" if !self.preferences.this_machine => {
                 self.set_shared_permission(Some(saved_value));
                 return;
@@ -2034,6 +2071,10 @@ impl Workspace {
             }
             "project-order" => self.state.options.sort_projects_by_name = value == "Alphabetical",
             "group" => self.state.options.group_by_project = on,
+            "thread-groups" if !self.state.thread_groups => {
+                self.toast = Some("Update the server to use thread groups.".into());
+                return;
+            }
             "activity" => self.state.options.hide_activity = matches!(value, "Zen" | "Hide all"),
             "browser-viewport" => self.select_viewport(value),
             "skills" => self.state.options.hide_skills = !on,
@@ -2085,10 +2126,15 @@ impl Workspace {
             .options
             .preferences
             .insert(saved_key, saved_value);
-        if key == "project-grouping" {
-            self.normalize_project_filters();
-        }
-        if device_theme::is_theme_key(key) {
+        if sidebar::device::is_display_key(key) {
+            self.save_sidebar_preferences();
+            if key == "broadcast-mode" {
+                broadcast::refresh(cx);
+            }
+            if key == "project-grouping" {
+                self.refresh_sidebar_grouping(cx);
+            }
+        } else if device_theme::is_theme_key(key) {
             self.save_device_theme();
         } else {
             self.save_settings();
@@ -2120,16 +2166,20 @@ impl Workspace {
     }
 
     pub(super) fn scope_row(&self, host: bool, cx: &Context<Self>) -> Div {
-        let entries = self.project_scopes();
-        let names = entries.iter().map(|(_, name)| *name).collect::<Vec<_>>();
+        let entries = self.settings_projects(cx);
+        let names = std::iter::once("All projects")
+            .chain(entries.iter().map(|(_, _, n)| *n))
+            .collect::<Vec<_>>();
+        let scope = self.project_scope_key();
         let current = entries
-            .into_iter()
-            .find(|(id, _)| *id == self.preferences.scope.map(|id| self.project_group_id(id)))
-            .map(|(_, name)| name)
+            .iter()
+            .find(|(p, _, _)| Some(p.key) == scope)
+            .map(|(_, _, n)| *n)
             .unwrap_or("All projects");
         let specific = host || self.preferences.this_machine;
+        let label = self.desktop_host_name(cx);
         let name = if specific {
-            self.machine()
+            label.as_str()
         } else {
             "All environments"
         };
@@ -2196,7 +2246,7 @@ impl Workspace {
                     .child(div().text_color(self.fg()).child(self.choice(
                         "machine",
                         name,
-                        &["All environments", self.machine()][usize::from(host)..],
+                        &[],
                         host_width,
                         cx,
                     ))),

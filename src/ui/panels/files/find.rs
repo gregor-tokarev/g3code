@@ -241,6 +241,14 @@ impl Workspace {
         cx.notify();
     }
     fn file_find_action(&mut self, action: Find, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Find::Toggle | Find::Replace | Find::All)
+            && !self
+                .selected
+                .and_then(|id| self.docs.get(&id))
+                .is_some_and(|doc| self.can_edit_document(doc))
+        {
+            return;
+        }
         let Some(f) = &mut self.panel_state.files.finder else {
             return;
         };
@@ -355,7 +363,8 @@ impl Workspace {
                 Find::Next
             };
             self.file_find_action(action, window, cx);
-        } else if (query || replace) && k.key == "tab" && f.expanded {
+        } else if (query || replace) && k.key == "tab" && f.expanded && self.can_edit_document(doc)
+        {
             let dest = if replace { &f.input } else { &f.replacement };
             dest.update(cx, |s, cx| s.focus(window, cx));
         } else {
@@ -471,17 +480,15 @@ impl Workspace {
                         .min_w_0(),
                 )
         };
-        let toggle = control(
-            "source-expand",
-            "Toggle replace",
-            Find::Toggle,
-            !doc.path.is_absolute(),
-        )
-        .child(glyph(if f.expanded {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        }));
+        let editable = self.can_edit_document(doc);
+        let expanded = f.expanded && editable;
+        let toggle = control("source-expand", "Toggle replace", Find::Toggle, editable).child(
+            glyph(if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            }),
+        );
         let counter = div()
             .text_color(self.dim())
             .text_size(px(12.))
@@ -524,7 +531,7 @@ impl Workspace {
                 .child(navigation)
                 .child(counter)
                 .child(div().flex_1());
-            if f.expanded {
+            if expanded {
                 bottom = bottom.child(edits);
             }
         } else {
@@ -561,7 +568,7 @@ impl Workspace {
                 .p(px(4.))
                 .when(small, |s| s.p(px(10.)))
                 .child(top)
-                .when(f.expanded, |s| s.child(replacement))
+                .when(expanded, |s| s.child(replacement))
                 .when(small, |s| s.child(bottom))
                 .child(close)
                 .into_any_element(),

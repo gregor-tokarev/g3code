@@ -1,6 +1,11 @@
 use super::*;
+mod folders;
+mod groups;
+use folders::FolderDrag;
+use groups::GroupDrag;
 
 pub(in crate::ui) struct ThreadDrag {
+    source: Row,
     pub(super) id: Id,
     pub(super) from: Section,
     start: Point<Pixels>,
@@ -14,7 +19,9 @@ pub(in crate::ui) struct ThreadDrag {
     sections: HashMap<Id, Section>,
     sweep: Option<Vec<Id>>,
     context_only: bool,
-    references: Vec<Id>,
+    references: Vec<selection::ThreadKey>,
+    groups: Option<GroupDrag>,
+    folders: Option<FolderDrag>,
     last_y: Pixels,
     over_pins: bool,
     pub(super) target: Option<Section>,
@@ -35,6 +42,8 @@ impl ThreadDrag {
         self.context.hash(&mut h);
         self.target.map(|s| std::mem::discriminant(&s)).hash(&mut h);
         self.before.hash(&mut h);
+        self.source.hash(&mut h);
+        self.folder_target().hash(&mut h);
         if let Some(sweep) = &self.sweep {
             true.hash(&mut h);
             sweep.len().hash(&mut h);
@@ -89,6 +98,14 @@ impl ThreadDrag {
         self.context =
             self.context_only || point.x > self.list.right() || point.x < self.list.left();
         if self.context {
+            return;
+        }
+        if let Some(folders) = &mut self.folders {
+            folders.update(&self.positions, y);
+            return;
+        }
+        if let Some(groups) = &mut self.groups {
+            self.target = groups.update(&self.positions, y);
             return;
         }
         let header = |name| {
@@ -190,6 +207,21 @@ impl ThreadDrag {
         !self.context && self.sweep.is_none()
     }
 
+    pub(super) fn reserve_slot(&self) -> bool {
+        self.moving() && self.groups.is_none() && self.folders.is_none()
+    }
+
+    fn heading(&self) -> bool {
+        matches!(self.source, Row::Group(..) | Row::Folder(_))
+    }
+
+    pub(super) fn folder_target(&self) -> Option<Folder> {
+        if self.context {
+            return None;
+        }
+        self.folders.as_ref()?.target
+    }
+
     pub(super) fn swept(&self, id: Id) -> bool {
         self.sweep.as_ref().is_some_and(|rows| rows.contains(&id))
     }
@@ -209,37 +241,76 @@ impl Workspace {
     }
 
     pub(super) fn press_thread(&mut self, id: Id, event: &MouseDownEvent, sweep: bool, cx: &App) {
+        self.begin_sidebar_drag(Row::Thread(id), event, sweep, cx);
+    }
+
+    pub(in crate::ui) fn press_host_thread(
+        &mut self,
+        host: EntityId,
+        id: Id,
+        event: &MouseDownEvent,
+        cx: &App,
+    ) {
+        self.begin_sidebar_drag(Row::Host(host, id), event, false, cx);
+    }
+
+    fn drag_source<'a>(&'a self, row: Row, cx: &'a App) -> Option<(&'a Workspace, &'a Thread)> {
+        let (host, id) = row.thread_key()?;
+        let owner = if let Some(host) = host {
+            self.other_hosts(cx)
+                .into_iter()
+                .find(|(h, _)| *h == host)?
+                .1
+        } else {
+            self
+        };
+        let thread =
+            owner.state.threads.iter().find(|t| {
+                t.id == id && !t.unsent && !t.side_chat && t.section != Section::Archived
+            })?;
+        Some((owner, thread))
+    }
+
+    pub(super) fn press_group(
+        &mut self,
+        section: Section,
+        id: Id,
+        event: &MouseDownEvent,
+        cx: &App,
+    ) {
+        self.begin_sidebar_drag(Row::Group(section, id), event, false, cx);
+    }
+
+    pub(super) fn press_folder(&mut self, folder: Folder, event: &MouseDownEvent, cx: &App) {
+        if self.project_order() == "Manual" {
+            self.begin_sidebar_drag(Row::Folder(folder), event, false, cx);
+        }
+    }
+
+    fn begin_sidebar_drag(&mut self, source: Row, event: &MouseDownEvent, sweep: bool, cx: &App) {
         self.thread_drag = None;
         self.thread_selection.pointer_focus = None;
         self.thread_selection.keyboard_row = None;
         if self.renaming.is_some() || self.menu.is_some() || event.modifiers.modified() {
             return;
         }
-        let Some(thread) = self.state.threads.iter().find(|t| t.id == id && !t.unsent) else {
-            return;
+        let (id, from) = match source {
+            Row::Thread(id) | Row::Host(_, id) => {
+                let Some((_, t)) = self.drag_source(source, cx) else {
+                    return;
+                };
+                (id, t.section)
+            }
+            Row::Group(section @ (Section::Active | Section::Pinned), id) => (id, section),
+            Row::Folder(key) => (key.id(), Section::Active),
+            _ => return,
         };
-        let search = self.thread_search.active(cx);
-        let scroll = if search {
+        let context_only = self.thread_search.active(cx);
+        let scroll = if context_only {
             &self.thread_search.scroll
         } else {
             &self.area_focus.row_scroll
         };
-        let working = |t: &Thread| {
-            t.section == Section::Active
-                && (t.running || self.setting_up.contains_key(&t.id))
-                && !self.questions.contains_key(&t.id)
-                && !self.state.options.hide_working
-                && !self.state.options.group_by_project
-        };
-        let context_only =
-            search || !sweep && (self.state.options.group_by_project || working(thread));
-        let sections = self
-            .state
-            .threads
-            .iter()
-            .filter(|row| !row.unsent && working(row) == working(thread))
-            .map(|row| (row.id, row.section))
-            .collect();
         let positions: Vec<_> = self
             .area_focus
             .rows
@@ -253,23 +324,26 @@ impl Workspace {
             .collect();
         let initial = if context_only {
             scroll.bounds()
-        } else if let Some((_, b)) = positions.iter().find(|(row, _)| *row == Row::Thread(id)) {
+        } else if let Some((_, b)) = positions.iter().find(|(row, _)| *row == source) {
             *b
         } else {
             return;
         };
         self.thread_drag = Some(ThreadDrag {
+            source,
             id,
-            from: thread.section,
+            from,
             start: event.position,
             point: event.position,
             initial,
             context_only,
-            references: self.thread_selection.context_threads(id),
-            sections,
+            references: Vec::new(),
+            groups: None,
+            folders: None,
+            sections: HashMap::new(),
             sweep: sweep.then(|| vec![id]),
             last_y: event.position.y,
-            over_pins: thread.section == Section::Pinned,
+            over_pins: from == Section::Pinned,
             list: scroll.bounds(),
             start_offset: scroll.offset().y,
             positions,
@@ -281,13 +355,68 @@ impl Workspace {
         });
     }
 
+    // Capturing ranks and visibility can require sorting every connected shelf.
+    // A plain click never needs that data.
+    fn prepare_drag(&self, d: &mut ThreadDrag, cx: &App) -> bool {
+        if let Some(key) = d.source.thread_key() {
+            let Some((owner, thread)) = self
+                .drag_source(d.source, cx)
+                .filter(|(_, t)| t.section == d.from)
+            else {
+                return false;
+            };
+            let working = |t: &Thread| {
+                t.section == Section::Active
+                    && !(owner.groups_enabled() && t.can_group() && t.group.is_some())
+                    && (t.running || owner.setting_up.contains_key(&t.id))
+                    && !owner.questions.contains_key(&t.id)
+                    && !self.state.options.hide_working
+                    && !self.state.options.group_by_project
+            };
+            let source_working = working(thread);
+            d.context_only |= d.sweep.is_none() && source_working
+                || key.0.is_some() && !self.state.options.group_by_project;
+            d.references = self.thread_selection.context_threads(key);
+            if d.context_only {
+                return true;
+            }
+            d.sections = self
+                .state
+                .threads
+                .iter()
+                .filter(|t| !t.unsent && working(t) == source_working)
+                .map(|t| (t.id, t.section))
+                .collect();
+            if d.sweep.is_some() {
+                return true;
+            }
+            if self.state.options.group_by_project {
+                d.folders = FolderDrag::capture(self, d.source, cx);
+                return d.folders.is_some();
+            }
+            if thread.can_group() && self.groups_enabled() {
+                d.groups = GroupDrag::capture(self, d.source, cx);
+            }
+        } else if matches!(d.source, Row::Folder(_)) {
+            d.folders = FolderDrag::capture(self, d.source, cx);
+            return d.folders.is_some();
+        } else {
+            let Some(groups) = GroupDrag::capture(self, d.source, cx) else {
+                return false;
+            };
+            d.references = groups.references();
+            d.groups = Some(groups);
+        }
+        true
+    }
+
     pub(in crate::ui) fn move_thread_drag(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(d) = &mut self.thread_drag else {
+        let Some(d) = self.thread_drag.as_ref() else {
             return false;
         };
         if !event.dragging() {
@@ -298,7 +427,15 @@ impl Workspace {
         if d.cancelled || !d.dragging && (event.position - d.start).magnitude() < 6. {
             return true;
         }
-        d.dragging = true;
+        if !d.dragging {
+            let mut drag = self.thread_drag.take().unwrap();
+            if !self.prepare_drag(&mut drag, cx) {
+                return false;
+            }
+            drag.dragging = true;
+            self.thread_drag = Some(drag);
+        }
+        let d = self.thread_drag.as_mut().unwrap();
         let scroll = &self.area_focus.row_scroll;
         if !d.context_only && event.position.x < d.list.right() && event.position.x >= d.list.left()
         {
@@ -316,7 +453,7 @@ impl Workspace {
             scroll.set_offset(point(scroll.offset().x, d.start_offset));
         }
         d.update(scroll, event.position);
-        let focus = !d.context_only && d.sweep.is_none();
+        let focus = !d.context_only && d.sweep.is_none() && matches!(d.source, Row::Thread(_));
         let id = d.id;
         self.hint = None;
         self.thread_hint.clear();
@@ -339,7 +476,7 @@ impl Workspace {
         let id = d.id;
         if d.context_only && self.thread_search.active(cx) {
             self.thread_search.cancel_filter(window, cx);
-        } else if !d.context_only && d.sweep.is_none() {
+        } else if !d.context_only && d.sweep.is_none() && matches!(d.source, Row::Thread(_)) {
             self.thread_selection.pointer_row = Some(id);
             self.thread_selection.keyboard_row = Some(id);
             self.focus_thread_title(id, false, window, cx);
@@ -365,11 +502,10 @@ impl Workspace {
         if d.cancelled
             || self.settings.is_some()
             || self.menu.is_some()
-            || !self
-                .state
-                .threads
-                .iter()
-                .any(|t| t.id == d.id && t.section == d.from && !t.unsent)
+            || !d.heading()
+                && self
+                    .drag_source(d.source, cx)
+                    .is_none_or(|(_, t)| t.section != d.from)
         {
             return;
         }
@@ -401,18 +537,46 @@ impl Workspace {
         if d.context {
             if (event.position.x < d.list.left() || event.position.x > d.list.right())
                 && self.accepts_thread_context(event.position)
+                && !d.references.is_empty()
             {
                 self.drop_context_threads(d.references, event.position, window, cx);
             }
             return;
         }
-        if !self.visible_sidebar_threads().iter().any(|t| t.id == d.id) {
+        if let Some(folder) = d.folders {
+            folder.finish(self, d.source, window, cx);
+            return;
+        }
+        if !d.heading() && !self.visible_sidebar_threads().iter().any(|t| t.id == d.id) {
             return;
         }
         let Some(section) = d.target else {
             return;
         };
         let id = d.id;
+        if let Some(groups) = d.groups
+            && section != Section::Settled
+        {
+            let Some(placements) = groups.placements() else {
+                self.toast =
+                    Some("That position is unavailable. Drag the thread to another spot.".into());
+                return;
+            };
+            if placements.is_empty() {
+                return;
+            }
+            if !groups.heading()
+                && d.from == Section::Pinned
+                && section == Section::Active
+                && self.pref_on("confirm-unpin", false)
+            {
+                let req = Request::PlaceThreads(placements.into_iter().map(|(_, p)| p).collect());
+                self.confirm_unpin_drop(id, req, window, cx);
+            } else {
+                self.drop_group_rows(placements, cx);
+            }
+            return;
+        }
         if section == d.from {
             let next = d
                 .positions
@@ -439,7 +603,19 @@ impl Workspace {
             && d.from == Section::Pinned
             && self.pref_on("confirm-unpin", false)
         {
-            self.act(Act::Menu(Menu::ConfirmOrganize(id, section)), window, cx);
+            self.confirm_unpin_drop(
+                id,
+                Request::Edit(
+                    id,
+                    Edit::Place {
+                        from: d.from,
+                        section,
+                        before: d.before,
+                    },
+                ),
+                window,
+                cx,
+            );
         } else {
             self.submit_organization(
                 id,
@@ -450,6 +626,20 @@ impl Workspace {
                 },
                 false,
             );
+        }
+    }
+
+    fn confirm_unpin_drop(
+        &mut self,
+        id: Id,
+        request: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = Menu::ConfirmOrganize(id, Section::Active);
+        self.act(Act::Menu(menu), window, cx);
+        if self.menu == Some(menu) {
+            self.thread_selection.pending_drop = Some((id, Box::new(request)));
         }
     }
 
@@ -483,10 +673,16 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let d = self.dragging_thread()?;
-        let thread = self.state.threads.iter().find(|t| t.id == d.id)?;
-        if d.context {
+        let thread = self.drag_source(d.source, cx).map(|(_, thread)| thread);
+        let title = if let Some(folder) = &d.folders {
+            folder.title.clone()
+        } else if d.heading() {
+            d.groups.as_ref()?.group()?.name.clone()
+        } else {
+            thread?.title.clone()
+        };
+        if d.context || d.folders.is_some() {
             let count = d.references.len();
-            let title = thread.title.clone();
             return Some(
                 row()
                     .absolute()
@@ -508,7 +704,15 @@ impl Workspace {
                     .rounded(px(8.))
                     .bg(self.surface())
                     .shadow_lg()
-                    .child(icon("messages-square").size(px(16.)).text_color(self.dim()))
+                    .child(
+                        icon(if matches!(d.source, Row::Folder(_)) {
+                            "folder"
+                        } else {
+                            "messages-square"
+                        })
+                        .size(px(16.))
+                        .text_color(self.dim()),
+                    )
                     .child(div().min_w_0().truncate().child(title))
                     .when(count > 1, |r| {
                         r.child(
@@ -528,6 +732,73 @@ impl Workspace {
         if d.sweep.is_some() {
             return None;
         }
+        if let Some(groups) = &d.groups {
+            let marker = groups.marker();
+            let group = marker.and_then(|(_, g)| g);
+            let accent = self.scheme_color("accent", rgb(0x346bf1));
+            let mut overlay = div().absolute().inset_0();
+            if let Some((line, _)) = marker {
+                let y = line - d.start_offset + self.area_focus.row_scroll.offset().y;
+                if y >= d.list.top() && y <= d.list.bottom() {
+                    overlay = overlay.child(
+                        div()
+                            .absolute()
+                            .left(d.list.left() + px(if group.is_some() { 28. } else { 8. }))
+                            .top(y - px(1.))
+                            .w(d.list.size.width - px(if group.is_some() { 36. } else { 16. }))
+                            .h(px(2.))
+                            .bg(accent),
+                    );
+                }
+            }
+            let label = group
+                .map(|g| g.name.clone())
+                .or_else(|| d.verb().map(|(_, s)| s.to_owned()));
+            let top = (d.point.y + px(10.))
+                .clamp(d.list.top(), (d.list.bottom() - px(56.)).max(d.list.top()));
+            return Some(
+                overlay.child(
+                    col()
+                        .absolute()
+                        .left(d.list.left() + px(12.))
+                        .top(top)
+                        .w(d.list.size.width - px(24.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(2.))
+                        .bg(self.surface())
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if d.target.is_some() {
+                            accent
+                        } else {
+                            self.edge()
+                        })
+                        .shadow_lg()
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .when(d.heading(), |r| {
+                                    r.child(self.group_icon(
+                                        groups.group().and_then(|g| g.icon.as_ref()),
+                                        16.,
+                                    ))
+                                })
+                                .child(div().truncate().child(title)),
+                        )
+                        .when_some(label, |r, text| {
+                            r.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(accent)
+                                    .child(text),
+                            )
+                        }),
+                ),
+            );
+        }
+        let thread = thread?;
         let bounds = d.initial;
         let min = d.list.top() + px(if d.from == Section::Pinned { 0. } else { 24. });
         let top = (bounds.top() + (d.point.y - d.start.y))

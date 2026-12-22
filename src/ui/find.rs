@@ -2,6 +2,72 @@ use super::*;
 use kit::base::text::{CaretAffinity, RangeHighlight, TextViewState};
 use regex::RegexBuilder;
 use std::ops::Range;
+use unicode_normalization::UnicodeNormalization;
+
+// Thread and terminal Find treat quotes and whitespace as the reader sees
+// them. Match both spellings of accented letters without losing byte offsets
+// in the original text (used for Markdown highlights and terminal cells).
+pub(super) struct Matcher(regex::Regex);
+
+impl Matcher {
+    pub(super) fn new(query: &str) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        let mut pattern = String::new();
+        let mut space = false;
+        for ch in query.nfc() {
+            if ch.is_whitespace() {
+                if !space {
+                    pattern.push_str(r"\s+");
+                }
+                space = true;
+                continue;
+            }
+            space = false;
+            match ch {
+                '\'' | '‘' | '’' => pattern.push_str("['‘’]"),
+                '"' | '“' | '”' => pattern.push_str("[\"“”]"),
+                'i' | 'I' | 'İ' => pattern.push_str("(?:I\u{307}|[iİ])"),
+                _ => {
+                    let literal = ch.to_string();
+                    let decomposed: String = literal.nfd().collect();
+                    if literal == decomposed {
+                        pattern.push_str(&regex::escape(&literal));
+                    } else {
+                        pattern.push_str(&format!(
+                            "(?:{}|{})",
+                            regex::escape(&decomposed),
+                            regex::escape(&literal)
+                        ));
+                    }
+                }
+            }
+        }
+        RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .build()
+            .ok()
+            .map(Self)
+    }
+
+    pub(super) fn find_iter<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> impl Iterator<Item = regex::Match<'a>> + 'a {
+        self.0.find_iter(text).filter(|hit| {
+            let Some(next) = text[hit.end()..].chars().next() else {
+                return true;
+            };
+            next < '\u{300}'
+                || hit
+                    .as_str()
+                    .chars()
+                    .next_back()
+                    .is_none_or(|last| unicode_normalization::char::compose(last, next).is_none())
+        })
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct FindMark {
@@ -163,16 +229,13 @@ fn paint_mark_overlay(
                 {
                     let rendered = view.rendered_text();
                     let word = if needs_unmarked_repaint {
-                        rendered
-                            .source()
-                            .get(span.clone())
-                            .filter(|raw| {
-                                !raw.contains('\n')
-                                    && rendered
-                                        .range_for_source(span.clone())
-                                        .and_then(|r| rendered.as_str().get(r))
-                                        == Some(*raw)
-                            })
+                        rendered.source().get(span.clone()).filter(|raw| {
+                            !raw.contains('\n')
+                                && rendered
+                                    .range_for_source(span.clone())
+                                    .and_then(|r| rendered.as_str().get(r))
+                                    == Some(*raw)
+                        })
                     } else {
                         rendered
                             .source()
@@ -509,8 +572,7 @@ impl SearchBody {
 
 fn math_spans(source: &str, math_enabled: bool) -> Vec<Range<usize>> {
     use markdown::mdast::Node;
-    if !math_enabled
-        || !(source.contains('$') || source.contains(r"\(") || source.contains(r"\["))
+    if !math_enabled || !(source.contains('$') || source.contains(r"\(") || source.contains(r"\["))
     {
         return Vec::new();
     }
@@ -805,12 +867,7 @@ impl Workspace {
         let mut hits = Vec::new();
         let mut first_in_view = None;
         let top = self.timeline.top_item();
-        let pattern = regex::escape(query)
-            .replace(['\'', '‘', '’'], "['‘’]")
-            .replace(['"', '“', '”'], "[\"“”]");
-        if !query.is_empty()
-            && let Ok(re) = RegexBuilder::new(&pattern).case_insensitive(true).build()
-        {
+        if let Some(re) = Matcher::new(query) {
             for (row, m) in self
                 .messages
                 .iter()
@@ -1008,13 +1065,9 @@ impl Workspace {
             marks.retain(|mark| {
                 let at = mark.range.start - inserted.partition_point(|&i| i < mark.range.start);
                 let index = body.code.partition_point(|(block, _)| block.end <= at);
-                if body
-                    .code
-                    .get(index)
-                    .is_some_and(|(block, is_math)| {
-                        block.contains(&at) && !(*is_math && math_enabled)
-                    })
-                {
+                if body.code.get(index).is_some_and(|(block, is_math)| {
+                    block.contains(&at) && !(*is_math && math_enabled)
+                }) {
                     code.push((mark.range.clone(), mark.active));
                     false
                 } else {
@@ -1150,5 +1203,83 @@ impl Workspace {
             );
         }
         strip
+    }
+}
+
+impl Workspace {
+    /// Browser and terminal searches belong to the surface that opened them.
+    /// Keep input focus through clicks so Escape still returns to that surface.
+    pub(super) fn surface_find_bar(
+        &self,
+        input: &Entity<InputState>,
+        label: &'static str,
+        result: Option<(usize, usize)>,
+        action: impl Fn(&mut Self, i8, &mut Window, &mut Context<Self>) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let disabled = result.is_none_or(|(_, n)| n == 0);
+        let mut bar = row()
+            .absolute()
+            .occlude()
+            .w(px(352.))
+            .max_w(relative(0.94))
+            .h(px(40.))
+            .gap(px(4.))
+            .rounded(px(8.))
+            .px(px(6.))
+            .border_1()
+            .border_color(self.over())
+            .bg(self.surface())
+            .shadow_lg()
+            .child(
+                Input::new(input)
+                    .aria_label(label)
+                    .appearance(false)
+                    .bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(14.)),
+            )
+            .child(
+                div()
+                    .min_w(px(40.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(if disabled && result.is_some() {
+                        rgb(0xf55353)
+                    } else {
+                        self.dim()
+                    })
+                    .child(result.map_or_else(String::new, |(a, n)| format!("{a}/{n}"))),
+            );
+        let over = self.over();
+        for (name, label, step) in [
+            ("chevron-up", "Previous match", -1),
+            ("chevron-down", "Next match", 1),
+            ("x", "Close find", 0),
+        ] {
+            bar = bar.child(
+                row()
+                    .id((name, input.entity_id()))
+                    .aria_label(label)
+                    .size(px(24.))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .when(disabled && step != 0, |s| s.opacity(0.5))
+                    .when(!disabled || step == 0, |s| {
+                        s.cursor_pointer()
+                            .hover(move |s| s.bg(over))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                action(this, step, window, cx);
+                            }))
+                    })
+                    .child(icon(name).size(px(14.))),
+            );
+        }
+        bar
     }
 }

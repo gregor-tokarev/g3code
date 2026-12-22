@@ -195,7 +195,11 @@ const EDITOR_SPECS: &[EditorSpec] = &[
         icon: "app-window",
         commands: &["idea"],
         base_args: &[],
-        mac_apps: &["IntelliJ IDEA", "IntelliJ IDEA CE", "IntelliJ IDEA Ultimate"],
+        mac_apps: &[
+            "IntelliJ IDEA",
+            "IntelliJ IDEA CE",
+            "IntelliJ IDEA Ultimate",
+        ],
         win_dirs: &["IntelliJ IDEA", "IntelliJ IDEA Community Edition"],
         jetbrains: true,
         terminal: false,
@@ -505,8 +509,11 @@ fn resolve_editor_binary(spec: &EditorSpec) -> Option<PathBuf> {
                                 .iter()
                                 .any(|d| name == *d || name.starts_with(&format!("{d} ")))
                             {
-                                candidates.push(entry.path().join("bin").join(format!("{primary}64.exe")));
-                                candidates.push(entry.path().join("bin").join(format!("{primary}.exe")));
+                                candidates.push(
+                                    entry.path().join("bin").join(format!("{primary}64.exe")),
+                                );
+                                candidates
+                                    .push(entry.path().join("bin").join(format!("{primary}.exe")));
                             }
                         }
                     }
@@ -514,7 +521,10 @@ fn resolve_editor_binary(spec: &EditorSpec) -> Option<PathBuf> {
             } else {
                 for &dir in spec.win_dirs {
                     let base = root.join(dir);
-                    candidates.push(base.join("resources/app/bin").join(format!("{primary}.cmd")));
+                    candidates.push(
+                        base.join("resources/app/bin")
+                            .join(format!("{primary}.cmd")),
+                    );
                     candidates.push(base.join("resources/app/bin/code.cmd"));
                     candidates.push(base.join("bin").join(format!("{primary}.cmd")));
                     candidates.push(base.join("bin/code.cmd"));
@@ -610,7 +620,10 @@ fn spawn_terminal_editor(
             return Ok(false);
         }
         let mut candidates: Vec<(String, &'static str)> = Vec::new();
-        if let Some(term) = std::env::var("TERMINAL").ok().filter(|s| !s.trim().is_empty()) {
+        if let Some(term) = std::env::var("TERMINAL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
             candidates.push((term, "generic"));
         }
         for &(name, kind) in &[
@@ -1016,7 +1029,8 @@ impl Workspace {
                 .options
                 .preferences
                 .retain(|key, _| !key.starts_with("details."));
-        } else if let Some(&(_, _, default)) = VISIBILITY_ITEMS.iter().find(|&&(key, _, _)| key == id)
+        } else if let Some(&(_, _, default)) =
+            VISIBILITY_ITEMS.iter().find(|&&(key, _, _)| key == id)
         {
             let key = format!("details.{id}");
             let on = !self.detail_enabled(id);
@@ -1051,9 +1065,16 @@ impl Workspace {
         let time = now();
         let target = self.active_quota_provider();
         if let Some(driver) = target {
-            let mut accounts: HashMap<Id, HashMap<&str, (&QuotaSource, &HubAccount, &QuotaReading)>> =
-                HashMap::new();
-            for source in self.state.quota_sources.iter().filter(|s| s.enabled && s.hub) {
+            let mut accounts: HashMap<
+                Id,
+                HashMap<&str, (&QuotaSource, &HubAccount, &QuotaReading)>,
+            > = HashMap::new();
+            for source in self
+                .state
+                .quota_sources
+                .iter()
+                .filter(|s| s.enabled && s.hub)
+            {
                 for reading in &source.readings {
                     let Some(account) = &reading.hub_account else {
                         continue;
@@ -1071,10 +1092,8 @@ impl Workspace {
                 }
             }
             if !accounts.is_empty() {
-                let mut labels: Vec<&str> = accounts
-                    .values()
-                    .flat_map(|w| w.keys().copied())
-                    .collect();
+                let mut labels: Vec<&str> =
+                    accounts.values().flat_map(|w| w.keys().copied()).collect();
                 labels.sort_by_key(|l| (quota_label_order(l), *l));
                 labels.dedup();
                 let mut result = Vec::new();
@@ -1187,11 +1206,7 @@ impl Workspace {
     }
 
     fn detail_usage_rows(&self, over: Rgba, cx: &Context<Self>) -> Div {
-        let highlighted = self
-            .panel_state
-            .details
-            .keyboard
-            .highlighted(Stop::Usage);
+        let highlighted = self.panel_state.details.keyboard.highlighted(Stop::Usage);
         let time = now();
         match self.detail_quota_state() {
             DetailQuotaState::Windows(windows) => {
@@ -1229,9 +1244,7 @@ impl Workspace {
                             .gap(px(10.))
                             .text_size(px(12.))
                             .text_color(self.dim())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tip.clone()).build(window, cx)
-                            })
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .child(
                                 div()
                                     .max_w(px(88.))
@@ -1342,11 +1355,7 @@ impl Workspace {
             .rounded(px(8.))
             .shadow_lg()
             .text_size(px(14.))
-            .child(
-                muted_label("Show in thread details")
-                    .px(px(8.))
-                    .py(px(6.)),
-            );
+            .child(muted_label("Show in thread details").px(px(8.)).py(px(6.)));
         for (i, &(id, label, _)) in VISIBILITY_ITEMS.iter().enumerate() {
             items = items.child(
                 row()
@@ -1566,9 +1575,7 @@ impl Workspace {
                     .scripts
                     .iter()
                     .filter(|(name, cmd)| {
-                        !actions
-                            .iter()
-                            .any(|a| &a.name == name && &a.command == cmd)
+                        !actions.iter().any(|a| &a.name == name && &a.command == cmd)
                     })
                     .cloned()
                     .collect();
@@ -1670,11 +1677,12 @@ impl Workspace {
     }
 
     fn detail_workspace_selectable(&self) -> bool {
-        self.current().is_some_and(|t| {
-            t.unsent
-                && t.project.is_some()
-                && (!self.status.branch.is_empty() || t.planned_worktree.is_some())
-        })
+        !self.has_multiple_models()
+            && self.current().is_some_and(|t| {
+                t.unsent
+                    && t.project.is_some()
+                    && (!self.status.branch.is_empty() || t.planned_worktree.is_some())
+            })
     }
 
     fn checkout_content(
@@ -1686,7 +1694,7 @@ impl Workspace {
         let Some(thread) = self.current() else {
             return control;
         };
-        let planned = thread.planned_worktree.is_some();
+        let planned = self.draft_worktree_plan(thread).is_some();
         let identified = thread.project.is_some() || !thread.unsent;
         let linked = self
             .state
@@ -1701,7 +1709,9 @@ impl Workspace {
             "folder"
         };
         let path = thread.cwd.to_string_lossy().to_string();
-        let tip = if planned {
+        let tip = if self.has_multiple_models() {
+            "Each model starts in its own worktree.".to_owned()
+        } else if planned {
             "New worktree".to_owned()
         } else if identified {
             path.clone()
@@ -2033,7 +2043,7 @@ impl Workspace {
                     .id("editor-list")
                     .track_scroll(&self.panel_state.details.list_scroll)
                     .max_h(px(
-                        (unscale_px(window.viewport_size().height) - 220.).clamp(80., 360.),
+                        (unscale_px(window.viewport_size().height) - 220.).clamp(80., 360.)
                     ))
                     .overflow_y_scroll();
                 for (index, editor) in editors.into_iter().enumerate() {
@@ -2223,7 +2233,7 @@ impl Workspace {
                             ),
                     )
                     .child(list);
-                if let Some(plan) = self.current().and_then(|t| t.planned_worktree.as_ref()) {
+                if let Some(plan) = self.current().and_then(|t| self.draft_worktree_plan(t)) {
                     body = body.pb(px(0.)).child(
                         div()
                             .mx(px(-8.))

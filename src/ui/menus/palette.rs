@@ -8,14 +8,23 @@ use std::time::Duration;
 #[derive(Default)]
 pub(in crate::ui) struct PaletteSearch {
     pending: Option<Task<()>>,
-    request: Option<u64>,
-    hits: Vec<MessageMatch>,
+    pub(in crate::ui) matches: thread_search::Matches,
     generation: u64,
 }
 
 impl PaletteSearch {
+    pub(super) fn status(&self) -> Option<&'static str> {
+        if self.pending.is_some() || !self.matches.pending.is_empty() {
+            Some("Searching thread messages…")
+        } else if self.matches.failed {
+            Some("Couldn't search thread messages.")
+        } else {
+            None
+        }
+    }
     pub(super) fn generation(&self) -> u64 {
         self.generation
+            .wrapping_add(self.matches.pending.len() as u64)
     }
 
     pub fn changed(&mut self, query: &str, cx: &mut Context<Workspace>) {
@@ -25,7 +34,10 @@ impl PaletteSearch {
             ..Self::default()
         };
         let query = query.trim();
-        if query.starts_with('>') || !(3..=200).contains(&query.chars().take(201).count()) {
+        if query.starts_with('>')
+            || prompt_links::recognizes(query)
+            || !(3..=200).contains(&query.chars().take(201).count())
+        {
             return;
         }
         let query = query.to_owned();
@@ -37,33 +49,13 @@ impl PaletteSearch {
                 if matches!(this.menu, Some(Menu::Palette | Menu::PaletteThread(..)))
                     && this.query.read(cx).value().trim() == query
                 {
-                    this.palette_search.request =
-                        this.client.send(Request::SearchMessages(query)).ok();
+                    this.palette_search.matches = this.start_message_search(query, true, cx);
+                    this.palette_search.generation = this.palette_search.generation.wrapping_add(1);
+                    cx.notify();
                 }
                 this.palette_search.pending = None;
             });
         }));
-    }
-
-    pub fn receive(
-        &mut self,
-        serial: Option<u64>,
-        event: &api::Event,
-        threads: &[Thread],
-        search: &thread_search::ThreadSearch,
-    ) -> bool {
-        if serial.is_none() || serial != self.request {
-            return false;
-        }
-        self.request = None;
-        if let api::Event::MessageMatches(query, hits) = event {
-            self.hits.clone_from(hits);
-            search
-                .usage
-                .rank_messages(&mut self.hits, threads, Some(query));
-            self.generation = self.generation.wrapping_add(1);
-        }
-        true
     }
 }
 
@@ -192,8 +184,7 @@ fn typo_in_word(word: &str, query: &str) -> bool {
         }
         return (b.len() > n && a[i..] == b[i + 1..])
             || (n > 4
-                && (a[i + 1..] == b[i..n - 1]
-                    || (b.len() >= n && a[i + 1..] == b[i + 1..n])));
+                && (a[i + 1..] == b[i..n - 1] || (b.len() >= n && a[i + 1..] == b[i + 1..n])));
     }
     let mut a = ['\0'; 48];
     let mut n = 0usize;
@@ -556,14 +547,17 @@ impl Workspace {
             return None;
         }
         match item.action {
-            Act::New(Some(id)) => Some(id),
-            Act::Open(thread_id) if item.icon == "palette-project" => self
-                .state
-                .threads
-                .iter()
-                .find(|t| t.id == thread_id)
-                .and_then(|t| t.project)
-                .map(|pid| self.project_group_id(pid)),
+            Act::New(Some(id)) | Act::HostProject(_, Some(id)) => Some(id),
+            Act::Open(thread_id) | Act::HostThread(_, thread_id)
+                if item.icon == "palette-project" =>
+            {
+                self.state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| t.project)
+                    .map(|pid| self.project_group_id(pid))
+            }
             _ => None,
         }
     }
@@ -572,6 +566,7 @@ impl Workspace {
         &self,
         commands: Vec<(Item, &'static str)>,
         text: &str,
+        cx: &App,
     ) -> Vec<Item> {
         let text = fast_normalized(text);
         let actions_only = text.starts_with('>');
@@ -595,114 +590,151 @@ impl Workspace {
                 }
             })
             .collect();
-        let location = if self.client.remote {
-            "Remote"
-        } else {
-            "Local"
-        };
-        let location_lower = if self.client.remote {
-            "remote"
-        } else {
-            "local"
-        };
         let current = self.current();
-        let active_project = current
-            .and_then(|t| t.project)
-            .map(|id| self.project_group_id(id));
+        let active_project = current.and_then(|t| t.project).map(|id| self.scope_key(id));
+        let hosts = if actions_only {
+            Vec::new()
+        } else {
+            self.search_hosts(cx)
+        };
+        let show_machine = hosts.len() > 1;
+        let open = |owner: &Workspace, id| {
+            if owner.host_id == self.host_id {
+                Act::Open(id)
+            } else {
+                Act::HostThread(owner.host_id, id)
+            }
+        };
+        let new_in = |owner: &Workspace, id| {
+            if owner.host_id == self.host_id {
+                Act::New(Some(id))
+            } else {
+                Act::HostProject(owner.host_id, Some(id))
+            }
+        };
 
-        // Precompute normalized project and thread metadata once outside the
-        // two-pass typo loop.
+        // Prepare each logical project once. Thread and visit identities always
+        // include their server, even if two checkouts share a repository.
         struct PreparedProject<'a> {
+            owner: &'a Workspace,
             id: Id,
             label: &'a str,
             norm_label: Cow<'a, str>,
-            path: Cow<'a, str>,
-            norm_path: String,
+            hint: String,
+            locations: Vec<String>,
+            fields: Vec<String>,
             new_thread_norm: Option<String>,
         }
-        let prepared_projects: Vec<PreparedProject<'_>> = if actions_only {
-            Vec::new()
-        } else {
-            self.active_projects()
-                .into_iter()
-                .map(|p| {
-                    let path = p.path.to_string_lossy();
-                    let search_p = projects::search_path(&path);
-                    let norm_path = fast_normalized(&search_p).into_owned();
-                    let label = self.group_label(p.id);
-                    let norm_label = fast_normalized(label);
-                    let new_thread_norm = (suggest_new_thread && active_project != Some(p.id))
-                        .then(|| format!("new thread in {norm_label}"));
-                    PreparedProject {
-                        id: p.id,
-                        label,
-                        norm_label,
-                        path,
-                        norm_path,
-                        new_thread_norm,
-                    }
-                })
-                .collect()
-        };
-
-        let project_names: HashMap<Id, (&str, Cow<'_, str>)> = if actions_only {
-            HashMap::new()
-        } else {
-            self.state
-                .projects
-                .iter()
-                .map(|p| (p.id, (p.name.as_str(), fast_normalized(&p.name))))
-                .collect()
-        };
-
         struct PreparedThread<'a> {
+            owner: &'a Workspace,
             thread: &'a Thread,
             project_raw: &'a str,
-            project_norm: &'a str,
+            project_norm: Cow<'a, str>,
             norm_title: Cow<'a, str>,
             extra_fields: Vec<String>,
         }
-        let prepared_threads: Vec<PreparedThread<'_>> = if actions_only {
-            Vec::new()
-        } else {
-            self.state
+        let mut prepared_projects = Vec::<PreparedProject>::new();
+        let mut prepared_threads = Vec::new();
+        let mut seen = HashMap::<Id, usize>::new();
+        for &owner in &hosts {
+            let machine = owner.desktop_host_name(cx);
+            let location = if owner.client.remote {
+                "Remote"
+            } else {
+                "Local"
+            };
+            let display = if owner.client.remote {
+                machine.as_str()
+            } else {
+                location
+            };
+            let norm_machine = fast_normalized(&machine);
+            for p in owner.active_projects() {
+                let key = owner.scope_key(p.id);
+                let path = p.path.to_string_lossy();
+                let fields = [
+                    fast_normalized(&projects::search_path(&path)).into_owned(),
+                    location.to_ascii_lowercase(),
+                    norm_machine.to_string(),
+                    fast_normalized(&p.name).into_owned(),
+                ];
+                if let Some(&index) = seen.get(&key) {
+                    let entry = &mut prepared_projects[index];
+                    entry.fields.extend(fields);
+                    if !entry.locations.iter().any(|name| name == display) {
+                        if owner.client.remote {
+                            entry.locations.push(display.to_owned());
+                        } else {
+                            entry.locations.insert(0, display.to_owned());
+                        }
+                    }
+                    continue;
+                }
+                seen.insert(key, prepared_projects.len());
+                let label = owner.group_label_on(p.id, hosts.iter().copied());
+                let norm_label = fast_normalized(label);
+                let new_thread_norm = (suggest_new_thread && active_project != Some(key))
+                    .then(|| format!("new thread in {norm_label}"));
+                prepared_projects.push(PreparedProject {
+                    owner,
+                    id: p.id,
+                    label,
+                    norm_label,
+                    new_thread_norm,
+                    hint: format!("{display} · {path}"),
+                    locations: vec![display.to_owned()],
+                    fields: fields.into(),
+                });
+            }
+            let names: HashMap<_, _> = owner
+                .state
+                .projects
+                .iter()
+                .map(|p| (p.id, (p.name.as_str(), fast_normalized(&p.name))))
+                .collect();
+            for t in owner
+                .state
                 .threads
                 .iter()
                 .filter(|t| t.section != Section::Archived && !t.unsent && !t.side_chat)
-                .map(|t| {
-                    let (project_raw, project_norm) = t
-                        .project
-                        .and_then(|id| project_names.get(&id))
-                        .map_or(("No project", "no project"), |(raw, norm)| {
-                            (*raw, norm.as_ref())
-                        });
-                    let mut extra_fields = Vec::new();
-                    if !t.labels.is_empty() {
-                        extra_fields.push(fast_normalized(&t.labels.join(" ")).into_owned());
-                    }
-                    if let Some(branch) = self.thread_branch(t) {
-                        extra_fields.push(fast_normalized(branch).into_owned());
-                    }
-                    for link in &t.linked_pulls {
-                        extra_fields.push(
-                            fast_normalized(&format!(
-                                "#{} {} {}",
-                                link.number, link.title, link.head_ref_name
-                            ))
-                            .into_owned(),
-                        );
-                    }
-                    PreparedThread {
-                        thread: t,
-                        project_raw,
-                        project_norm,
-                        norm_title: fast_normalized(&t.title),
-                        extra_fields,
-                    }
-                })
-                .collect()
-        };
+            {
+                let (project_raw, project_norm) = t
+                    .project
+                    .and_then(|id| names.get(&id))
+                    .cloned()
+                    .unwrap_or(("No project", Cow::Borrowed("no project")));
+                let mut extra_fields = Vec::new();
+                if show_machine {
+                    extra_fields.push(fast_normalized(display).into_owned());
+                }
+                if !t.labels.is_empty() {
+                    extra_fields.push(fast_normalized(&t.labels.join(" ")).into_owned());
+                }
+                if let Some(branch) = owner.thread_branch(t) {
+                    extra_fields.push(fast_normalized(branch).into_owned());
+                }
+                for link in &t.linked_pulls {
+                    extra_fields.push(
+                        fast_normalized(&format!(
+                            "#{} {} {}",
+                            link.number, link.title, link.head_ref_name
+                        ))
+                        .into_owned(),
+                    );
+                }
+                prepared_threads.push(PreparedThread {
+                    owner,
+                    thread: t,
+                    project_raw,
+                    project_norm,
+                    norm_title: fast_normalized(&t.title),
+                    extra_fields,
+                });
+            }
+        }
 
+        let hidden = sidebar::moved_copies(prepared_threads.iter().map(|p| (p.owner, p.thread)));
+        prepared_threads.retain(|p| !hidden.contains(&(p.owner.host_id, p.thread.id)));
         let mut actions = Vec::new();
         let mut suggestions = Vec::new();
         let mut threads = Vec::new();
@@ -766,29 +798,31 @@ impl Workspace {
                     ));
                 }
                 for p in &prepared_projects {
-                    let fields = [p.norm_path.as_str(), location_lower];
-                    let proj_score = query.score_strs(p.norm_label.as_ref(), &fields, typos);
+                    let proj_score = query.score_iter(
+                        p.norm_label.as_ref(),
+                        p.fields.iter().map(String::as_str),
+                        typos,
+                    );
                     let new_score = p
                         .new_thread_norm
                         .as_deref()
                         .and_then(|norm| query.score_strs(norm, &[], typos));
                     if proj_score.is_some() || new_score.is_some() {
-                        let mut hint = Some(format!("{location} · {}", p.path));
                         if let Some(score) = proj_score {
-                            let h = if new_score.is_some() {
-                                hint.clone().unwrap()
-                            } else {
-                                hint.take().unwrap()
-                            };
-                            let action = self
-                                .latest_project_thread(p.id)
-                                .map_or(Act::New(Some(p.id)), Act::Open);
+                            let action = p.owner.latest_project_thread(p.id).map_or_else(
+                                || new_in(p.owner, p.id),
+                                |thread| open(p.owner, thread),
+                            );
                             projects.push((
                                 score,
                                 Item {
                                     icon: "palette-project",
                                     title: p.label.to_owned(),
-                                    hint: h,
+                                    hint: if p.locations.len() > 1 {
+                                        p.locations.join(" · ")
+                                    } else {
+                                        p.hint.clone()
+                                    },
                                     action,
                                 },
                             ));
@@ -799,8 +833,8 @@ impl Workspace {
                                 Item {
                                     icon: "palette-new",
                                     title: format!("New thread in {}", p.label),
-                                    hint: hint.take().unwrap(),
-                                    action: Act::New(Some(p.id)),
+                                    hint: p.hint.clone(),
+                                    action: new_in(p.owner, p.id),
                                 },
                             ));
                         }
@@ -810,41 +844,80 @@ impl Workspace {
                     let t = pt.thread;
                     let field_match = query.score_iter(
                         pt.norm_title.as_ref(),
-                        std::iter::once(pt.project_norm)
+                        std::iter::once(pt.project_norm.as_ref())
                             .chain(pt.extra_fields.iter().map(String::as_str)),
                         typos,
                     );
                     let by_id = field_match.is_none() && query.matches_thread_id(t.id);
                     if let Some(score) = field_match.or_else(|| by_id.then_some(600)) {
                         threads.push((
-                            self.thread_search
-                                .usage
-                                .title_key(t, score, time, Some(query.phrase)),
+                            pt.owner.thread_search.usage.title_key(
+                                t,
+                                score,
+                                time,
+                                Some(query.phrase),
+                            ),
                             score,
                             Item {
                                 icon: "message-square",
                                 title: t.title.clone(),
                                 hint: if by_id {
                                     format!("ID or link: {}", query.phrase)
-                                } else if token_score(pt.project_norm, query.phrase) > 0
+                                } else if token_score(pt.project_norm.as_ref(), query.phrase) > 0
                                     && token_score(pt.norm_title.as_ref(), query.phrase) == 0
                                 {
                                     format!("Project: {}", pt.project_raw)
+                                } else if show_machine
+                                    && token_score(pt.norm_title.as_ref(), query.phrase) == 0
+                                    && pt
+                                        .extra_fields
+                                        .first()
+                                        .is_some_and(|name| token_score(name, query.phrase) > 0)
+                                {
+                                    format!(
+                                        "Environment: {}",
+                                        if pt.owner.client.remote {
+                                            pt.owner.desktop_host_name(cx)
+                                        } else {
+                                            "Local".into()
+                                        }
+                                    )
                                 } else {
                                     pt.project_raw.to_owned()
                                 },
-                                action: Act::Open(t.id),
+                                action: open(pt.owner, t.id),
                             },
                         ));
-                    } else if let Some(hit) =
-                        self.palette_search.hits.iter().find(|m| m.thread == t.id)
+                    } else if let Some((index, hit)) = self
+                        .palette_search
+                        .matches
+                        .hits
+                        .iter()
+                        .enumerate()
+                        .find(|(_, h)| h.host == pt.owner.host_id && h.message.thread == t.id)
                     {
-                        contents.push(Item {
-                            icon: "message-square",
-                            title: t.title.clone(),
-                            hint: pt.project_raw.to_owned(),
-                            action: Act::OpenMatch(Box::new(hit.clone())),
-                        });
+                        let message = Box::new(hit.message.clone());
+                        contents.push((
+                            index,
+                            Item {
+                                icon: "message-square",
+                                title: t.title.clone(),
+                                hint: if show_machine {
+                                    format!(
+                                        "{} · {}",
+                                        pt.project_raw,
+                                        pt.owner.desktop_host_name(cx)
+                                    )
+                                } else {
+                                    pt.project_raw.to_owned()
+                                },
+                                action: if hit.host == self.host_id {
+                                    Act::OpenMatch(message)
+                                } else {
+                                    Act::HostMatch(hit.host, message)
+                                },
+                            },
+                        ));
                     }
                 }
                 for (score, page, key) in self.palette_settings(&query, typos) {
@@ -908,23 +981,64 @@ impl Workspace {
             .into_iter()
             .flat_map(|(rows, _)| rows.into_iter().map(|(_, item)| item))
             .collect::<Vec<_>>();
-        contents.sort_by_key(|item| match &item.action {
-            Act::OpenMatch(hit) => self
-                .palette_search
-                .hits
-                .iter()
-                .position(|m| m.thread == hit.thread),
-            _ => None,
-        });
-        results.extend(contents.into_iter().take(10));
+        contents.sort_by_key(|(index, _)| *index);
+        results.extend(contents.into_iter().take(10).map(|(_, item)| item));
         results
     }
 }
 
+impl Item {
+    pub(super) fn palette_metadata(&self) -> bool {
+        matches!(self.action, Act::Open(_) | Act::HostThread(..))
+            && !["Project: ", "Environment: ", "ID or link: "]
+                .iter()
+                .any(|prefix| self.hint.starts_with(prefix))
+    }
+
+    pub(super) fn palette_host(&self) -> Option<EntityId> {
+        match self.action {
+            Act::HostProject(id, _) | Act::HostThread(id, _) | Act::HostMatch(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn palette_owner<'a>(
+        &self,
+        active: &'a Workspace,
+        cx: &'a App,
+    ) -> Option<&'a Workspace> {
+        let Some(id) = self.palette_host() else {
+            return Some(active);
+        };
+        active
+            .other_hosts(cx)
+            .into_iter()
+            .find_map(|(host, owner)| (host == id).then_some(owner))
+    }
+
+    pub(super) fn palette_thread<'a>(&self, owner: &'a Workspace) -> Option<&'a Thread> {
+        let id = match &self.action {
+            Act::Open(id) | Act::HostThread(_, id) => *id,
+            Act::OpenMatch(hit) | Act::HostMatch(_, hit) => hit.thread,
+            _ => return None,
+        };
+        owner.state.threads.iter().find(|t| t.id == id)
+    }
+}
+
 impl Workspace {
-    pub(super) fn palette_conversation(&self, t: &Thread, item: &Item, query: &str) -> Div {
+    pub(super) fn palette_conversation(
+        &self,
+        t: &Thread,
+        item: &Item,
+        query: &str,
+        cx: &App,
+    ) -> Div {
         let muted = self.dim().opacity(0.72);
-        let title = div().min_w_0().truncate().child(t.title.clone());
+        let title = div()
+            .min_w_0()
+            .truncate()
+            .child(broadcast::label(t.title.clone(), cx));
         let body = col().min_w_0().flex_shrink(1.);
         let detail = row()
             .min_w_0()
@@ -932,7 +1046,7 @@ impl Workspace {
             .text_size(px(12.))
             .line_height(px(16.))
             .text_color(muted);
-        if let Act::OpenMatch(hit) = &item.action {
+        if let Act::OpenMatch(hit) | Act::HostMatch(_, hit) = &item.action {
             let user = matches!(hit.role, api::Role::User);
             return body
                 .child(
@@ -955,7 +1069,7 @@ impl Workspace {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .child(self.search_snippet(hit, query)),
+                                .child(self.search_snippet(hit, query, cx)),
                         ),
                 );
         }
@@ -971,19 +1085,38 @@ impl Workspace {
                 )
                 .child(detail.child(div().min_w_0().truncate().child(item.hint.clone())));
         }
-        if let Some(project) = item.hint.strip_prefix("Project: ") {
-            return body.child(title).child(
-                detail.child("Project:").child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(self.fg())
-                        .child(project.to_owned()),
-                ),
-            );
+        if let Some((kind, value)) = item
+            .hint
+            .split_once(": ")
+            .filter(|(kind, _)| matches!(*kind, "Project" | "Environment"))
+        {
+            let extra = if kind == "Environment" {
+                self.project_name(t.project)
+            } else if self.client.remote {
+                self.desktop_host_name(cx)
+            } else {
+                self.localized("Local").to_owned()
+            };
+            return body
+                .child(
+                    row()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .child(title)
+                        .child(small().truncate().text_color(muted).child(extra)),
+                )
+                .child(
+                    detail.child(format!("{kind}:")).child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.fg())
+                            .child(value.to_owned()),
+                    ),
+                );
         }
         let location_label: SharedString = if self.client.remote {
-            format!("· {}", self.machine()).into()
+            format!("· {}", self.desktop_host_name(cx)).into()
         } else {
             let loc = self.localized("Local");
             if loc == "Local" {
@@ -1022,9 +1155,10 @@ impl Workspace {
                         .flex_none()
                         .text_color(muted),
                 )
-                .when(self.selected == Some(t.id), |s| {
-                    s.child("·").child(self.tr("Current thread"))
-                }),
+                .when(
+                    item.palette_host().is_none() && self.selected == Some(t.id),
+                    |s| s.child("·").child(self.tr("Current thread")),
+                ),
         )
     }
 }

@@ -1,22 +1,60 @@
+pub(super) mod device;
 mod drag;
+mod folders;
+pub(in crate::ui) use folders::Folder;
+pub(super) mod groups;
 mod hosts;
 use hosts::Card;
 pub(super) mod layout;
 mod metadata;
 mod navigation;
+pub(super) mod recent;
 pub(super) mod selection;
 pub(super) mod undo;
 use super::*;
 pub(super) use drag::ThreadDrag;
-use layout::{Item, RowLayout};
+use layout::{CardMode, Item, RowLayout};
 pub(super) use metadata::ThreadHint;
-pub(super) use navigation::SidebarRows;
 use navigation::{Control, Row};
+pub(super) use navigation::{RowReveal, SidebarRows};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 const INITIAL_SETTLED_ROWS: usize = 10;
 const SETTLED_PAGE_SIZE: usize = 25;
+
+/// Hide a departed copy only when the same list can open its destination.
+/// An offline machine or a project filter can make the original the only
+/// reachable copy. Remote IDs are never compared outside their environment.
+pub(in crate::ui) fn moved_copies<'a>(
+    listed: impl Iterator<Item = (&'a Workspace, &'a Thread)> + Clone,
+) -> HashSet<(EntityId, Id)> {
+    let copies = listed
+        .clone()
+        .filter_map(|(owner, t)| {
+            if let Some(ThreadTransfer::Moved {
+                environment,
+                thread,
+                ..
+            }) = t.transfer
+            {
+                Some(((owner.host_id, t.id), (environment, thread)))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    if copies.is_empty() {
+        return HashSet::new();
+    }
+    let present = listed
+        .map(|(o, t)| (o.state.environment_id, t.id))
+        .collect::<HashSet<_>>();
+    copies
+        .into_iter()
+        .filter_map(|(source, target)| present.contains(&target).then_some(source))
+        .collect()
+}
 
 static DEFAULT_LAYOUT: std::sync::LazyLock<RowLayout> =
     std::sync::LazyLock::new(RowLayout::default);
@@ -120,16 +158,16 @@ fn card_ids(host: Option<EntityId>, id: Id) -> CardIds {
         let built = CardIds {
             group: SharedString::from(format!("card-{key_str}")),
             thread: SharedString::from(format!("thread-{key_str}")),
-            key: SharedString::from(key_str),
-            settled: SharedString::from(format!("settled-{id}")),
-            snooze: SharedString::from(format!("snooze-{id}")),
-            snooze_hint: SharedString::from(format!("thread-control-snooze-{id}")),
-            woke: SharedString::from(format!("woke-{id}")),
-            woke_hint: SharedString::from(format!("thread-control-woke-{id}")),
-            end: SharedString::from(format!("end-{id}")),
-            settle_hint: SharedString::from(format!("thread-control-restore-settle-{id}")),
-            unsettle: SharedString::from(format!("unsettle-{id}")),
-            restore_hint: SharedString::from(format!("thread-control-restore-{id}")),
+            key: SharedString::from(key_str.clone()),
+            settled: SharedString::from(format!("settled-{key_str}")),
+            snooze: SharedString::from(format!("snooze-{key_str}")),
+            snooze_hint: SharedString::from(format!("thread-control-snooze-{key_str}")),
+            woke: SharedString::from(format!("woke-{key_str}")),
+            woke_hint: SharedString::from(format!("thread-control-woke-{key_str}")),
+            end: SharedString::from(format!("end-{key_str}")),
+            settle_hint: SharedString::from(format!("thread-control-restore-settle-{key_str}")),
+            unsettle: SharedString::from(format!("unsettle-{key_str}")),
+            restore_hint: SharedString::from(format!("thread-control-restore-{key_str}")),
         };
         let mut map = cache.borrow_mut();
         if map.len() >= 512 {
@@ -156,7 +194,6 @@ struct SidebarRenderCtx<'a> {
     selected_bg: Rgba,
     snooze_ring: Vec<BoxShadow>,
     terminal_tint: Rgba,
-    confirm_unpin: bool,
     has_any_unread: bool,
     has_any_woke: bool,
     has_any_project_icon: bool,
@@ -233,7 +270,6 @@ impl<'a> SidebarRenderCtx<'a> {
             selected_bg,
             snooze_ring: ws.snooze_action_ring(),
             terminal_tint: ws.terminal_tint(),
-            confirm_unpin: prefs.get("confirm-unpin").is_some_and(|v| v == "true"),
             has_any_unread: has_pref_prefix(prefs, "unread."),
             has_any_woke: has_pref_prefix(prefs, "woke."),
             has_any_project_icon: has_pref_prefix(prefs, "project.icon."),
@@ -419,12 +455,14 @@ impl Workspace {
 
     fn open_clock_menu(
         &mut self,
+        host: Option<EntityId>,
         id: Id,
         bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.act(Act::Menu(Menu::Snooze(id)), window, cx);
+        self.custom_snooze.host = host;
         self.menu_anchor = bounds.get().bottom_left() + point(px(0.), px(4.));
         if window.last_input_was_keyboard() {
             self.cursor = 0;
@@ -435,7 +473,7 @@ impl Workspace {
             clock: self
                 .area_focus
                 .rows
-                .control(id, Control::Snooze)
+                .control(Row::thread(host, id), Control::Snooze)
                 .cloned()
                 .unwrap_or_else(|| cx.focus_handle().tab_stop(true)),
             hovering: bounds.get().contains(&window.mouse_position()),
@@ -488,7 +526,7 @@ impl Workspace {
         origin.hovering = hovering;
         origin.left_control = !open && !hovering;
         if hovering {
-            self.start_hover_hint(format!("thread-control-snooze-{id}").into(), cx);
+            self.start_hover_hint(card_ids(self.custom_snooze.host, id).snooze_hint, cx);
         } else {
             self.clear_clock_hint();
         }
@@ -510,7 +548,7 @@ impl Workspace {
             origin.hovering = origin.bounds.get().contains(&window.mouse_position());
             if origin.hovering {
                 let id = origin.thread;
-                self.start_hover_hint(format!("thread-control-snooze-{id}").into(), cx);
+                self.start_hover_hint(card_ids(self.custom_snooze.host, id).snooze_hint, cx);
             }
         }
     }
@@ -532,17 +570,17 @@ impl Workspace {
         if let Some(control) = self
             .area_focus
             .rows
-            .control(id, kind)
+            .control(Row::thread(self.custom_snooze.host, id), kind)
             .filter(|h| h.is_rendered(window))
         {
             control.focus(window, cx);
             if backward {
-                self.start_hover_hint(format!("thread-control-snooze-{id}").into(), cx);
+                self.start_hover_hint(card_ids(self.custom_snooze.host, id).snooze_hint, cx);
             } else if let Some(origin) = &mut self.custom_snooze.origin {
                 origin.left_control = true;
             }
         } else {
-            self.focus_thread_title(id, false, window, cx);
+            self.focus_sidebar_thread(self.custom_snooze.host, id, window, cx);
         }
         cx.notify();
     }
@@ -551,10 +589,26 @@ impl Workspace {
         let Some((id, _)) = self.renaming.take() else {
             return;
         };
+        let host = self.rename_host.take();
         let name = self.rename_input.read(cx).value().trim().to_owned();
         if apply {
             if name.is_empty() {
                 self.temporary_notice("Thread title cannot be empty".into(), cx);
+            } else if let Some(host) = host {
+                if let Some(view) = self.other_host(host, cx) {
+                    self.update_sidebar_owner(&view, cx, |owner, _| {
+                        if owner.state.threads.iter().any(|t| {
+                            t.id == id
+                                && t.title != name
+                                && !t.unsent
+                                && t.section != Section::Archived
+                        }) {
+                            owner.request(Request::Edit(id, Edit::Rename(name)));
+                        }
+                    });
+                } else {
+                    self.toast = Some("This machine is no longer connected.".into());
+                }
             } else if self
                 .state
                 .threads
@@ -626,11 +680,9 @@ impl Workspace {
         if !self.loaded {
             return None;
         }
-        let current = (self.inbox.is_none()
-            && self.workflows.is_none()
-            && self.settings.is_none())
-        .then_some(self.selected)
-        .flatten();
+        let current = (self.inbox.is_none() && self.workflows.is_none() && self.settings.is_none())
+            .then_some(self.selected)
+            .flatten();
         let entity = cx.entity_id();
         thread_local! {
             static LAST_OPEN: std::cell::RefCell<HashMap<EntityId, Option<Id>>> =
@@ -656,9 +708,9 @@ impl Workspace {
     }
     fn woke_badge(
         &self,
+        host: Option<EntityId>,
         id: Id,
-        woke_id: SharedString,
-        woke_hint: SharedString,
+        (woke_id, woke_hint): (SharedString, SharedString),
         compact: bool,
         ctx: &SidebarRenderCtx<'_>,
         cx: &Context<Self>,
@@ -679,7 +731,13 @@ impl Workspace {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.dismiss_woke(id, cx);
+                if let Some(host) = host {
+                    if let Some(view) = this.other_host(host, cx) {
+                        view.update(cx, |owner, cx| owner.dismiss_woke(id, cx));
+                    }
+                } else {
+                    this.dismiss_woke(id, cx);
+                }
             }))
             .child(
                 icon("alarm-clock")
@@ -687,13 +745,7 @@ impl Workspace {
                     .text_color(amber),
             )
             .child(ctx.tr_woke.clone());
-        self.with_hint(
-            badge,
-            woke_hint,
-            ctx.tr_dismiss_woke.to_string(),
-            true,
-            cx,
-        )
+        self.with_hint(badge, woke_hint, ctx.tr_dismiss_woke.to_string(), true, cx)
     }
     fn click_thread(
         &mut self,
@@ -702,7 +754,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.extend_thread_selection(id, event.modifiers()) {
+        if self.extend_thread_selection((None, id), event.modifiers(), cx) {
             self.focus_thread_title(id, false, window, cx);
             self.thread_hint.clear();
             cx.notify();
@@ -872,6 +924,7 @@ impl Workspace {
     }
     fn terminal_status_at(
         &self,
+        host: Option<EntityId>,
         thread: Id,
         current_time: i64,
         tint: Rgba,
@@ -886,7 +939,8 @@ impl Workspace {
         let noun = if count == 1 { "process" } else { "processes" };
         let label = format!("{count} terminal {noun} running. Open terminal");
         let opacity = if current_time % 2 == 0 { 1. } else { 0.5 };
-        let trigger = SharedString::from(format!("running-terminal-{thread}"));
+        let trigger =
+            SharedString::from(format!("running-terminal-{}", card_ids(host, thread).key));
         Some(
             self.with_hint(
                 row()
@@ -899,9 +953,23 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
-                        this.reveal_terminal(thread, id, w, cx)
+                        if let Some(host) = host {
+                            this.act(Act::HostThread(host, thread), w, cx);
+                            let view = settings::Desktop::foreground(cx);
+                            if view.entity_id() == host {
+                                view.update(cx, |owner, cx| {
+                                    owner.reveal_terminal(thread, id, w, cx)
+                                });
+                            }
+                        } else {
+                            this.reveal_terminal(thread, id, w, cx)
+                        }
                     }))
-                    .child(icon("terminal").size(px(14.)).text_color(tint.opacity(opacity))),
+                    .child(
+                        icon("terminal")
+                            .size(px(14.))
+                            .text_color(tint.opacity(opacity)),
+                    ),
                 trigger,
                 label,
                 true,
@@ -917,25 +985,7 @@ impl Workspace {
             .trim();
         let files = self.attachments.get(&t.id).unwrap_or(&t.draft_files);
         if let Some(line) = text.lines().next() {
-            let mut label = api::prompt_label(line);
-            if label.contains("](/") || label.contains("model:") {
-                let input =
-                    self.mention_tokens(kit::component::input::InputContent::new(label.clone()));
-                for span in input.tokens().iter().rev() {
-                    label.replace_range(span.range(), span.token().label());
-                }
-            }
-            if label.contains("](") {
-                for (_, path) in composer::reference::attached_paths(&t.cwd, files) {
-                    if let Some(name) = path.file_name() {
-                        let marker = composer::reference::mention(path);
-                        if label.contains(&marker) {
-                            label = label.replace(&marker, &name.to_string_lossy());
-                        }
-                    }
-                }
-            }
-            return Some(label);
+            return Some(self.prompt_chip_labels(t, files, line));
         }
         match files.len() {
             0 if !t.linked_pulls.is_empty() => Some(t.linked_pulls[0].title.clone()),
@@ -1002,7 +1052,7 @@ impl Workspace {
                 });
             }
         }
-        if active || self.thread_selection.contains(id) {
+        if active || self.thread_selection.contains((None, id)) {
             // The selected surface stays in place while its actions are hovered.
             let background = if active {
                 ctx.active_bg
@@ -1043,6 +1093,52 @@ impl Workspace {
         card: Card<'_>,
         layout: &RowLayout,
         pointer_row: Option<Id>,
+        rows: Option<&mut SidebarRows>,
+        ctx: &SidebarRenderCtx<'_>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let host = card.host;
+        let id = card.thread.id;
+        let remote = card.owner.client.remote;
+        self.sidebar_card_content(card, layout, pointer_row, rows, ctx, window, cx)
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgba(0x346bf133)))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                // Consume the drop even if the row disappeared. The root drop
+                // handler would otherwise attach it to a different conversation.
+                cx.stop_propagation();
+                if remote {
+                    this.toast = Some("Attach files using their server path.".into());
+                } else if let Some(host) = host {
+                    this.act(Act::HostThread(host, id), window, cx);
+                    if let Some(view) = this.other_host(host, cx) {
+                        view.update(cx, |owner, cx| {
+                            if owner.selected == Some(id) && owner.is_foreground(cx) {
+                                for path in paths.paths() {
+                                    owner.add_file(owner.queue_owner(id), path.clone(), cx);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                } else {
+                    this.act(Act::Open(id), window, cx);
+                    if this.selected == Some(id) {
+                        for path in paths.paths() {
+                            this.add_file(this.queue_owner(id), path.clone(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sidebar_card_content(
+        &self,
+        card: Card<'_>,
+        layout: &RowLayout,
+        pointer_row: Option<Id>,
         mut rows: Option<&mut SidebarRows>,
         ctx: &SidebarRenderCtx<'_>,
         window: &Window,
@@ -1062,12 +1158,31 @@ impl Workspace {
             .unwrap_or_default();
         let mut control = |kind| {
             rows.as_deref_mut()
-                .filter(|_| !remote)
-                .map(|rows| rows.button(id, kind, self, cx))
+                .map(|rows| rows.button(card.row(), kind, self, cx))
         };
         let preparing = owner.setting_up.get(&id);
         let draft = card.draft();
-        let hovered = !remote && (pointer_row == Some(id) || self.thread_hint.current == Some(id));
+        let folder = !draft
+            && self.state.options.group_by_project
+            && t.section == Section::Active
+            && !self.thread_search.active(cx);
+        let outlined =
+            !folder && !draft && card.group_id().is_some() && !self.thread_search.active(cx);
+        let compact = folder || outlined;
+        let mode = if draft {
+            CardMode::Draft
+        } else if folder {
+            CardMode::Folder {
+                multiline: self.pref_on("boring-sidebar-multiline", false),
+            }
+        } else if outlined {
+            CardMode::Group
+        } else {
+            CardMode::Standard
+        };
+        let parked = matches!(t.section, Section::Settled | Section::Snoozed);
+        let hovered =
+            (!remote && pointer_row == Some(id)) || self.thread_hint.current == Some(card.row());
         let active = card.selected() && self.inbox.is_none();
         let follow_up = !active && !t.unsent && owner.sidebar_has_draft(t);
         let pen = ctx.pen;
@@ -1096,7 +1211,7 @@ impl Workspace {
                     .child(
                         icon("square-pen")
                             .size(px(12.))
-                            .text_color(if dimmed && self.thread_hint.current != Some(id) {
+                            .text_color(if dimmed && self.thread_hint.current != Some(card.row()) {
                                 dim
                             } else {
                                 pen
@@ -1113,7 +1228,10 @@ impl Workspace {
             .questions
             .get(&id)
             .or_else(|| waiting_child.and_then(|child| owner.questions.get(&child)));
-        let age = (ctx.now - t.settled_at.unwrap_or(t.updated)).max(0);
+        let age = ctx
+            .now
+            .saturating_sub(t.settled_at.unwrap_or_else(|| t.activity_at()))
+            .max(0);
         let when: SharedString = if t.running && age < 60 {
             format!("{age}s").into()
         } else if age < 60 {
@@ -1131,18 +1249,13 @@ impl Workspace {
             .flatten();
         let pin_active = pin_focus.as_ref().is_some_and(|h| h.is_focused(window));
         let pin = || {
-            if remote {
-                return row()
-                    .id(format!("host-pin-{key}"))
-                    .child(icon("pin").size(px(12.)));
-            }
-            let action = if ctx.confirm_unpin {
+            let action = if owner.pref_on("confirm-unpin", false) {
                 Act::Menu(Menu::ConfirmOrganize(id, Section::Active))
             } else {
                 Act::Request(Request::Edit(id, Edit::Unpin))
             };
             self.with_hint(
-                self.button_base(format!("unpin-{id}"), action, cx)
+                self.button_base(format!("unpin-{key}"), action.on_host(host), cx)
                     .aria_label(ctx.tr_unpin_thread.clone())
                     .group("unpin-thread")
                     .relative()
@@ -1170,7 +1283,7 @@ impl Workspace {
                             .when(pin_active, |s| s.visible())
                             .group_hover("unpin-thread", |s| s.visible()),
                     ),
-                format!("thread-control-unpin-{id}"),
+                format!("thread-control-unpin-{key}"),
                 ctx.tr_unpin_thread.to_string(),
                 true,
                 cx,
@@ -1184,18 +1297,16 @@ impl Workspace {
                     && pref_uuid_lookup(&self.state.options.preferences, "woke.", id)
                         == Some("true")
             };
-        if matches!(t.section, Section::Settled | Section::Snoozed) {
-            if let Some(host) = host {
-                return self.compact_host_card(card, host, when.to_string(), cx);
-            }
+        if parked && !outlined {
             let restore = control(Control::Restore);
             let restoring = restore.as_ref().is_some_and(|h| h.is_focused(window));
-            let editing = self.renaming == Some((id, false));
+            let editing = self.rename_host == host && self.renaming == Some((id, false));
             let focused = moving.is_some()
-                || (drag.is_none() && self.thread_has_focus(id, window))
+                || (!remote && drag.is_none() && self.thread_has_focus(id, window))
                 || restoring
                 || pin_active
-                || self.menu == Some(Menu::Thread(id))
+                || self.menu
+                    == Some(host.map_or(Menu::Thread(id), |host| Menu::HostThread(host, id)))
                 || editing;
             let snoozed = t.section == Section::Snoozed;
             let show_woke = !snoozed && woke;
@@ -1210,22 +1321,38 @@ impl Workspace {
                 .px(px(10.))
                 .rounded(px(6.))
                 .justify_center()
-                .map(|s| self.sidebar_surface_with(s, id, active, follow_up, hovered, ctx))
-                .cursor_pointer()
-                .when(!draft, |r| self.with_thread_hint(r, t, window, cx))
-                .on_click(
-                    cx.listener(move |this, event, w, cx| this.click_thread(id, event, w, cx)),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, w, cx| this.pointer_thread_menu(id, w, cx)),
-                )
+                .map(|s| {
+                    if let Some(host) = host {
+                        self.host_card_target(
+                            s.hover(|s| s.bg(ctx.hover)),
+                            host,
+                            t,
+                            &owner.desktop_host_name(cx),
+                            ctx.selected_bg,
+                            cx,
+                        )
+                    } else {
+                        self.sidebar_surface_with(s, id, active, follow_up, hovered, ctx)
+                            .on_click(cx.listener(move |this, event, w, cx| {
+                                this.click_thread(id, event, w, cx)
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, w, cx| {
+                                    this.pointer_thread_menu(id, w, cx)
+                                }),
+                            )
+                    }
+                })
+                .when(!draft, |r| self.with_thread_hint(r, owner, t, window, cx))
                 .child(
                     row()
                         .w_full()
                         .gap(px(10.))
                         .text_color(if active || highlighted { fg } else { secondary })
-                        .child(if (snoozed && active) || focused {
+                        .child(if remote {
+                            owner.badge_variant(t.project, 16., !focused)
+                        } else if (snoozed && active) || focused {
                             self.badge_variant_ctx(t.project, 16., false, ctx)
                         } else {
                             div()
@@ -1257,12 +1384,20 @@ impl Workspace {
                                     .truncate()
                                     .font_weight(if active { weight() } else { FontWeight::NORMAL })
                                     .group_hover(group.clone(), move |s| s.text_color(fg))
-                                    .child(t.title.clone()),
+                                    .child(broadcast::label(t.title.clone(), cx)),
                             )
                         })
                         .children(
-                            ctx.has_active_consoles
-                                .then(|| self.terminal_status_at(id, ctx.now, ctx.terminal_tint, cx))
+                            (remote || ctx.has_active_consoles)
+                                .then(|| {
+                                    owner.terminal_status_at(
+                                        host,
+                                        id,
+                                        ctx.now,
+                                        ctx.terminal_tint,
+                                        cx,
+                                    )
+                                })
                                 .flatten()
                                 .map(|s| s.mr(px(16.))),
                         )
@@ -1275,7 +1410,11 @@ impl Workspace {
                         .when(!preview, |r| {
                             let settled_controls = hovered || restoring;
                             let unsettle_btn = self
-                                .button_base(ids.unsettle.clone(), Act::Settle(id, false), cx)
+                                .button_base(
+                                    ids.unsettle.clone(),
+                                    Act::Settle(id, false).on_host(host),
+                                    cx,
+                                )
                                 .group("restore-thread")
                                 .when_some(restore.as_ref(), |s, h| {
                                     s.track_focus(h)
@@ -1297,20 +1436,18 @@ impl Workspace {
                                     ctx.tr_unsettle.clone()
                                 })
                                 .child(
-                                    icon(if snoozed {
-                                        "alarm-clock-off"
-                                    } else {
-                                        "undo-2"
-                                    })
-                                    .size(px(if snoozed { 12. } else { 14. }))
-                                    .text_color(dim)
-                                    .group_hover("restore-thread", move |s| s.text_color(fg)),
+                                    icon(if snoozed { "alarm-clock-off" } else { "undo-2" })
+                                        .size(px(if snoozed { 12. } else { 14. }))
+                                        .text_color(dim)
+                                        .group_hover("restore-thread", move |s| s.text_color(fg)),
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, e, w, cx| {
-                                        this.press_thread(id, e, true, cx);
-                                        this.focus_thread_title(id, false, w, cx);
+                                        if !remote {
+                                            this.press_thread(id, e, true, cx);
+                                            this.focus_thread_title(id, false, w, cx);
+                                        }
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -1325,9 +1462,9 @@ impl Workspace {
                                 });
                             if show_woke {
                                 let badge = self.woke_badge(
+                                    host,
                                     id,
-                                    ids.woke,
-                                    ids.woke_hint,
+                                    (ids.woke, ids.woke_hint),
                                     true,
                                     ctx,
                                     cx,
@@ -1394,23 +1531,34 @@ impl Workspace {
                         }),
                 );
         }
-        let unread = if remote {
-            pref_uuid_lookup(&owner.state.options.preferences, "unread.", id) == Some("true")
-        } else {
-            ctx.has_any_unread
-                && pref_uuid_lookup(&self.state.options.preferences, "unread.", id) == Some("true")
-        };
-        let recede =
-            !active && !draft && question.is_none() && ((!unread && !woke) || t.running);
-        let can_snooze = !draft && !question.is_some_and(chat::inline_approval);
-        let snooze_open = !remote && can_snooze && self.menu == Some(Menu::Snooze(id));
+        let unread = t.unread.unwrap_or_else(|| {
+            if remote {
+                pref_uuid_lookup(&owner.state.options.preferences, "unread.", id) == Some("true")
+            } else {
+                ctx.has_any_unread
+                    && pref_uuid_lookup(&self.state.options.preferences, "unread.", id)
+                        == Some("true")
+            }
+        });
+        let recede = !active && !draft && question.is_none() && ((!unread && !woke) || t.running);
+        let can_snooze = !draft && !parked && !question.is_some_and(chat::inline_approval);
+        let snooze_open =
+            self.custom_snooze.host == host && can_snooze && self.menu == Some(Menu::Snooze(id));
         let origin = self
             .custom_snooze
             .origin
             .as_ref()
-            .filter(|o| o.thread == id);
+            .filter(|o| o.thread == id && self.custom_snooze.host == host);
         let clock_focus = can_snooze.then(|| control(Control::Snooze)).flatten();
-        let settle = (!draft).then(|| control(Control::Settle)).flatten();
+        let settle = (!draft)
+            .then(|| {
+                control(if parked {
+                    Control::Restore
+                } else {
+                    Control::Settle
+                })
+            })
+            .flatten();
         let focused = clock_focus
             .iter()
             .chain(settle.iter())
@@ -1426,9 +1574,9 @@ impl Workspace {
             .flatten();
         let discard_focused = discard_focus.as_ref().is_some_and(|h| h.is_focused(window));
         let show_controls = snooze_open || focused || clock_hover || hovered || discard_focused;
-        let pinned = t.section == Section::Pinned
+        let pinned = t.underlying_section() == Section::Pinned
             && moving.is_none_or(|d| d.target == Some(Section::Pinned));
-        let after_mark = pinned && layout.lines[0].first() == Some(&Item::Mark);
+        let after_mark = pinned && !outlined && layout.lines[0].first() == Some(&Item::Mark);
         let marks = (draft || follow_up || (pinned && !after_mark)).then(|| {
             row()
                 .gap(px(6.))
@@ -1441,18 +1589,13 @@ impl Workspace {
         });
         let result = unread && !draft && !t.running && preparing.is_none();
         let failed = result && t.last_error == Some(true);
-        let show_woke = woke
-            && !draft
-            && !t.running
-            && preparing.is_none()
-            && question.is_none()
-            && !failed;
+        let show_woke =
+            woke && !draft && !t.running && preparing.is_none() && question.is_none() && !failed;
         let status_badge = (!draft
             && (question.is_some()
                 || t.running
                 || preparing.is_some()
                 || failed
-                || (show_woke && remote)
                 || (!show_woke && result)))
             .then(|| {
                 let light = ctx.light;
@@ -1495,41 +1638,36 @@ impl Workspace {
                     .font_weight(weight())
                     .text_color(color)
                     .child(icon(glyph).size(px(16.)).text_color(color))
-                    .child(label)
+                    .when(!outlined, |r| r.child(label))
             });
         let status = if preview {
             row()
                 .h(px(16.))
                 .flex_none()
                 .children(verb.map(|(glyph, label)| self.drag_badge(glyph, label, false)))
-        } else if remote {
-            if let Some(badge) = status_badge {
-                badge
-            } else {
-                row().flex_none().when(
-                    !draft && !layout.lines[layout::HIDDEN].contains(&Item::Time),
-                    |r| r.child(when),
-                )
-            }
         } else {
             let discard = || {
                 self.with_hint(
-                    self.button_base(format!("discard-draft-{id}"), Act::DiscardDraft(id), cx)
-                        .group("discard-draft")
-                        .when_some(discard_focus.as_ref(), |r, h| {
-                            r.track_focus(h)
-                                .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
-                        })
-                        .aria_label(ctx.tr_discard_draft.clone())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .h(px(if draft { 12. } else { 24. }))
-                        .px(px(if draft { 4. } else { 6. }))
-                        .child(
-                            icon("x")
-                                .size(px(if draft { 12. } else { 14. }))
-                                .text_color(dim)
-                                .group_hover("discard-draft", move |s| s.text_color(fg)),
-                        ),
+                    self.button_base(
+                        format!("discard-draft-{key}"),
+                        Act::DiscardDraft(id).on_host(host),
+                        cx,
+                    )
+                    .group("discard-draft")
+                    .when_some(discard_focus.as_ref(), |r, h| {
+                        r.track_focus(h)
+                            .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
+                    })
+                    .aria_label(ctx.tr_discard_draft.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .h(px(if draft { 12. } else { 24. }))
+                    .px(px(if draft { 4. } else { 6. }))
+                    .child(
+                        icon("x")
+                            .size(px(if draft { 12. } else { 14. }))
+                            .text_color(dim)
+                            .group_hover("discard-draft", move |s| s.text_color(fg)),
+                    ),
                     if discard_focused {
                         SharedString::new_static("thread-control-discard")
                     } else {
@@ -1540,11 +1678,15 @@ impl Workspace {
                     cx,
                 )
             };
-            let action_width = match (follow_up, can_snooze) {
-                (true, true) => 110.,
-                (true, false) => 86.,
-                (false, true) => 84.,
-                (false, false) => 60.,
+            let action_width = if compact {
+                22. + if follow_up { 26. } else { 0. } + if can_snooze { 24. } else { 0. }
+            } else {
+                match (follow_up, can_snooze) {
+                    (true, true) => 110.,
+                    (true, false) => 86.,
+                    (false, true) => 84.,
+                    (false, false) => 60.,
+                }
             };
             let has_badge = status_badge.is_some();
             let woke_inline = show_woke && show_controls && !snooze_open;
@@ -1578,22 +1720,13 @@ impl Workspace {
                             .justify_center()
                             .cursor_pointer()
                             .aria_label(ctx.tr_snooze_thread.clone())
-                            .on_key_down(cx.listener(
-                                move |this, e: &KeyDownEvent, w, cx| {
-                                    if e.keystroke.key == "down"
-                                        && !e.keystroke.modifiers.modified()
-                                    {
-                                        cx.stop_propagation();
-                                        w.prevent_default();
-                                        this.open_clock_menu(
-                                            id,
-                                            keyboard_bounds.clone(),
-                                            w,
-                                            cx,
-                                        );
-                                    }
-                                },
-                            ))
+                            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                                if e.keystroke.key == "down" && !e.keystroke.modifiers.modified() {
+                                    cx.stop_propagation();
+                                    w.prevent_default();
+                                    this.open_clock_menu(host, id, keyboard_bounds.clone(), w, cx);
+                                }
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(Self::clock_anchor(
                                 bounds.clone(),
@@ -1608,7 +1741,7 @@ impl Workspace {
                             )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
-                                this.open_clock_menu(id, bounds.clone(), w, cx);
+                                this.open_clock_menu(host, id, bounds.clone(), w, cx);
                             }));
                         r.child(self.with_hint(
                             clock,
@@ -1620,19 +1753,26 @@ impl Workspace {
                     } else {
                         r
                     };
+                    let (glyph, action_label) = match t.section {
+                        Section::Snoozed => ("alarm-clock-off", ctx.tr_wake_now.clone()),
+                        Section::Settled => ("undo-2", ctx.tr_unsettle.clone()),
+                        _ => ("check", ctx.tr_settle_thread.clone()),
+                    };
                     r.child(
                         self.with_hint(
-                            self.button_base(ids.end, Act::Settle(id, true), cx)
+                            self.button_base(ids.end, Act::Settle(id, !parked).on_host(host), cx)
                                 .group("end-thread")
                                 .when_some(settle.as_ref(), |r, focus| {
                                     r.track_focus(focus)
                                         .focus_visible(|s| s.shadow(ctx.snooze_ring.clone()))
                                 })
-                                .aria_label(ctx.tr_settle_thread.clone())
+                                .aria_label(action_label.clone())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, e, _, cx| {
-                                        this.press_thread(id, e, true, cx);
+                                        if !remote {
+                                            this.press_thread(id, e, true, cx);
+                                        }
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -1644,14 +1784,14 @@ impl Workspace {
                                 .text_color(dim)
                                 .hover(move |s| s.text_color(fg))
                                 .child(
-                                    icon("check")
+                                    icon(glyph)
                                         .size(px(14.))
                                         .text_color(dim)
                                         .group_hover("end-thread", move |s| s.text_color(fg)),
                                 )
-                                .child(ctx.tr_settle.clone()),
+                                .when(!compact, |s| s.child(ctx.tr_settle.clone())),
                             ids.settle_hint,
-                            ctx.tr_settle_thread.to_string(),
+                            action_label.to_string(),
                             true,
                             cx,
                         ),
@@ -1665,7 +1805,7 @@ impl Workspace {
                         .flex_none()
                         .gap(px(4.))
                         .h(px(16.))
-                        .child(self.woke_badge(id, ids.woke, ids.woke_hint, false, ctx, cx))
+                        .child(self.woke_badge(host, id, (ids.woke, ids.woke_hint), false, ctx, cx))
                         .child(action_controls)
                 } else if show_controls {
                     row()
@@ -1683,7 +1823,7 @@ impl Workspace {
                         .min_w(px(36.))
                         .h(px(16.))
                         .child(action_controls)
-                        .child(self.woke_badge(id, ids.woke, ids.woke_hint, false, ctx, cx))
+                        .child(self.woke_badge(host, id, (ids.woke, ids.woke_hint), false, ctx, cx))
                 }
             } else {
                 row()
@@ -1695,6 +1835,8 @@ impl Workspace {
                             r.w(px(20.))
                         } else if show_controls {
                             r.w(px(action_width))
+                        } else if outlined {
+                            r.w(px(if has_badge { 16. } else { 0. }))
                         } else if has_badge {
                             r.min_w(px(36.))
                         } else {
@@ -1705,7 +1847,7 @@ impl Workspace {
                     .when(!draft && !show_controls, |r| {
                         if let Some(badge) = status_badge {
                             r.child(badge.group_hover(group.clone(), |s| s.invisible()))
-                        } else if !layout.lines[layout::HIDDEN].contains(&Item::Time) {
+                        } else if !outlined && !layout.lines[layout::HIDDEN].contains(&Item::Time) {
                             r.child(
                                 div()
                                     .group_hover(group.clone(), |s| s.invisible())
@@ -1737,13 +1879,16 @@ impl Workspace {
                 self.localized("Attachments").to_owned()
             };
         }
-        let remote_machine = host.map(|_| owner.desktop_host_name(cx));
+        let mut title = broadcast::label(title, cx);
+        let remote_machine = host.map(|_| broadcast::label(owner.desktop_host_name(cx), cx));
         col()
             .id(ids.thread)
             .group(group)
             .w_full()
             .min_h(px(if draft {
                 layout.draft_height()
+            } else if compact {
+                36.
             } else if layout.fixed {
                 78.
             } else {
@@ -1751,8 +1896,16 @@ impl Workspace {
             }))
             .flex_none()
             .px(px(10.))
-            .pt(px(if draft { 8. } else { 10. }))
-            .pb(px(8.))
+            .pt(px(if compact {
+                6.
+            } else if draft {
+                8.
+            } else {
+                10.
+            }))
+            .pb(px(if compact { 6. } else { 8. }))
+            .when(outlined, |s| s.pl(px(12.)))
+            .when(folder, |s| s.pl(px(36.)))
             .rounded(px(6.))
             .cursor_pointer()
             .map(|s| {
@@ -1773,6 +1926,7 @@ impl Workspace {
                         host,
                         t,
                         remote_machine.as_deref().unwrap_or(""),
+                        ctx.selected_bg,
                         cx,
                     )
                 } else {
@@ -1784,22 +1938,22 @@ impl Workspace {
                         clock_hover || hovered,
                         ctx,
                     )
-                    .when(!draft, |r| self.with_thread_hint(r, t, window, cx))
-                    .on_click(cx.listener(move |this, event, w, cx| {
-                        this.click_thread(id, event, w, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event, w, cx| this.click_thread(id, event, w, cx)),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, w, cx| this.pointer_thread_menu(id, w, cx)),
                     )
                 }
             })
+            .when(!draft, |r| self.with_thread_hint(r, owner, t, window, cx))
             .child({
                 // The draft block uses a fixed two-line arrangement even when
                 // the user customizes the layout of existing conversations.
                 let layout = if draft { &*DEFAULT_LAYOUT } else { layout };
                 let mut status = Some(status);
-                layout.draw_card(secondary, marks, draft, |item| match item {
+                layout.draw_card(secondary, marks, mode, |item| match item {
                     Item::Mark if after_mark => Some(
                         row()
                             .gap(px(6.))
@@ -1840,7 +1994,9 @@ impl Workspace {
                             .into_any_element(),
                     ),
                     Item::Time => status.take().map(IntoElement::into_any_element),
-                    Item::Title if !remote && self.renaming == Some((id, false)) => {
+                    Item::Title
+                        if self.rename_host == host && self.renaming == Some((id, false)) =>
+                    {
                         Some(self.rename_box(false).flex_1().into_any_element())
                     }
                     Item::Title => Some(
@@ -1860,6 +2016,9 @@ impl Workspace {
                                     fg
                                 },
                             )
+                            .when(compact, |r| {
+                                r.text_size(px(13.)).line_clamp(1).max_h(px(20.)).truncate()
+                            })
                             .when(recede, |r| r.font_weight(FontWeight::NORMAL))
                             .into_any_element(),
                     ),
@@ -1890,19 +2049,8 @@ impl Workspace {
                                 .label(item, "git-branch", branch.clone())
                                 .into_any_element()
                         }),
-                    Item::Terminals if !draft && remote => owner
-                        .consoles
-                        .iter()
-                        .any(|c| c.thread == id && c.process.is_some())
-                        .then(|| {
-                            icon("terminal")
-                                .size(px(14.))
-                                .text_color(ctx.terminal_tint)
-                                .into_any_element()
-                        }),
-                    Item::Terminals if !draft => ctx
-                        .has_active_consoles
-                        .then(|| self.terminal_status_at(id, ctx.now, ctx.terminal_tint, cx))
+                    Item::Terminals if !draft => (remote || ctx.has_active_consoles)
+                        .then(|| owner.terminal_status_at(host, id, ctx.now, ctx.terminal_tint, cx))
                         .flatten()
                         .map(IntoElement::into_any_element),
                     Item::Subagents if !draft && agents > 0 => self
@@ -1940,69 +2088,11 @@ impl Workspace {
             .collect()
     }
 
-    fn project_folder_expanded(&self, host: Option<EntityId>, group: Option<Id>) -> bool {
-        if let Some(host) = host {
-            let key = format!(
-                "project-folder.{}.{}",
-                host.as_u64(),
-                group.unwrap_or_default()
-            );
-            !self.folded.contains(&key)
-        } else {
-            pref_uuid_lookup(
-                &self.state.options.preferences,
-                "sidebar-project-expanded.",
-                group.unwrap_or_default(),
-            ) != Some("false")
-        }
-    }
-
-    fn toggle_project_folder(
-        &mut self,
-        host: Option<EntityId>,
-        group: Option<Id>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(host) = host {
-            let key = format!(
-                "project-folder.{}.{}",
-                host.as_u64(),
-                group.unwrap_or_default()
-            );
-            if !self.folded.remove(&key) {
-                self.folded.insert(key);
-            }
-        } else {
-            let id = group.unwrap_or_default();
-            let key = format!("sidebar-project-expanded.{id}");
-            let expanded = self.pref_on(&key, true);
-            self.state
-                .options
-                .preferences
-                .insert(key, (!expanded).to_string());
-            self.save_settings();
+    fn toggle_project_folder(&mut self, folder: Folder, cx: &mut Context<Self>) {
+        if let Err(e) = self.device_sidebar.toggle_project(folder.scope) {
+            self.toast = Some(format!("Could not remember folder expansion. {e}"));
         }
         cx.notify();
-    }
-
-    fn boring_project_groups<'a>(
-        &'a self,
-        active_cards: &[Card<'a>],
-    ) -> Vec<(Option<EntityId>, Option<Id>, &'a Workspace)> {
-        let mut groups = Vec::new();
-        for id in self.scope_project_ids() {
-            let group = (!id.is_nil()).then_some(id);
-            if self.in_project_scope(group) {
-                groups.push((None, group, self));
-            }
-        }
-        for &card in active_cards {
-            let (host, group) = card.group(self);
-            if !groups.iter().any(|(h, g, _)| *h == host && *g == group) {
-                groups.push((host, group, if host.is_some() { card.owner } else { self }));
-            }
-        }
-        groups
     }
 
     fn sort_sidebar_section(&self, threads: &mut [Card<'_>], section: Section, working: bool) {
@@ -2014,7 +2104,14 @@ impl Workspace {
         if section == Section::Settled {
             threads.sort_by_key(|card| {
                 let t = card.thread;
-                (std::cmp::Reverse(t.settled_at.unwrap_or(t.updated)), t.id)
+                // Imported logs and batch actions often settle together.
+                // Preserve conversation recency when their clocks tie.
+                (
+                    std::cmp::Reverse(t.settled_at.unwrap_or(t.updated)),
+                    std::cmp::Reverse(t.latest_user_at),
+                    std::cmp::Reverse(t.created_at_ms),
+                    t.id,
+                )
             });
         } else if section == Section::Snoozed {
             // A batch shares one deadline. Keep its prior shelf order, including
@@ -2029,57 +2126,31 @@ impl Workspace {
         } else if section == Section::Pinned
             || (section == Section::Active && !working && !self.state.options.group_by_project)
         {
-            threads.sort_by_cached_key(|card| card.thread.sidebar_order(section));
-        } else if self.state.options.group_by_project && section == Section::Active && !working {
-            let order: HashMap<_, _> = self
-                .scope_project_ids()
-                .into_iter()
-                .enumerate()
-                .map(|(index, id)| (id, index))
-                .collect();
             threads.sort_by_cached_key(|card| {
-                let (host, group) = card.group(self);
-                let index = if host.is_none() {
-                    order
-                        .get(&group.unwrap_or_default())
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                } else {
-                    usize::MAX
-                };
+                // Group members have a stable position while their runs come and go.
+                // Only an actual pin determines a group's place among other pins.
+                let t = card.thread;
                 (
-                    index,
-                    host.map(|h| (h.as_u64(), group)),
-                    card.thread.sidebar_order(Section::Active),
-                    card.thread.id,
+                    section == Section::Pinned && t.section != section,
+                    t.sidebar_order(section),
                 )
             });
-        }
-    }
-
-    fn sidebar_section<'a>(
-        &self,
-        visible: &[Card<'a>],
-        section: Section,
-        working: bool,
-    ) -> Vec<Card<'a>> {
-        let mut threads = visible
-            .iter()
-            .copied()
-            .filter(|card| {
+        } else if working || self.state.options.group_by_project && section == Section::Active {
+            // Working and project folders follow sends, independent of a chat's
+            // manually chosen Active position or time of return from a shelf.
+            threads.sort_by_key(|card| {
                 let t = card.thread;
-                !card.draft()
-                    && t.section == section
-                    && (section != Section::Active
-                        || ((t.running || card.owner.setting_up.contains_key(&t.id))
-                            && !card.owner.questions.contains_key(&t.id)
-                            && !self.state.options.hide_working
-                            && !self.state.options.group_by_project)
-                            == working)
-            })
-            .collect::<Vec<_>>();
-        self.sort_sidebar_section(&mut threads, section, working);
-        threads
+                let created = t.created_at_ms.unwrap_or_default();
+                let sent = t.latest_user_at.unwrap_or_default().saturating_mul(1000);
+                (std::cmp::Reverse(sent.max(created)), t.id, card.host)
+            });
+        }
+        if !working
+            && section != Section::Settled
+            && !(section == Section::Active && self.state.options.group_by_project)
+        {
+            groups::gather(threads, section);
+        }
     }
 
     // A selected thread opened from search stays visible even past the current page.
@@ -2094,6 +2165,7 @@ impl Workspace {
             rows.truncate(limit);
             rows.extend(selected);
         }
+        groups::gather(rows, Section::Settled);
         total - rows.len()
     }
 
@@ -2141,19 +2213,15 @@ impl Workspace {
     }
 
     // Number keys address the rows as displayed, including drafts and expanded shelves.
-    fn ordered_rows(&self, visible: &[Card<'_>]) -> Vec<Row> {
-        let mut rows = visible
+    fn ordered_rows(&self, others: &[(EntityId, &Workspace)]) -> Vec<Row> {
+        let visible = self.sidebar_cards(others.iter().copied());
+        let shelves = self.shelves(&visible);
+        let mut rows = shelves
+            .drafts
             .iter()
-            .filter(|card| card.draft())
             .map(|card| card.row())
             .collect::<Vec<_>>();
-        for (label, section, working) in [
-            ("Pinned", Section::Pinned, false),
-            ("Active", Section::Active, false),
-            ("Working", Section::Active, true),
-            ("Snoozed", Section::Snoozed, false),
-            ("Settled", Section::Settled, false),
-        ] {
+        for (label, section, working, mut threads) in shelves.sections() {
             let expanded = matches!(label, "Active" | "Pinned")
                 || self
                     .state
@@ -2161,39 +2229,36 @@ impl Workspace {
                     .preferences
                     .get(shelf_expanded_key(label))
                     .is_some_and(|v| v == "true");
-            let mut threads = self.sidebar_section(visible, section, working);
+            self.sort_sidebar_section(&mut threads, section, working);
             if section == Section::Settled {
                 self.page_settled(&mut threads);
             }
             let folders =
                 self.state.options.group_by_project && section == Section::Active && !working;
-            rows.extend(
-                threads
-                    .into_iter()
-                    .filter(|card| {
-                        let folder_expanded = !folders || {
-                            let (host, group) = card.group(self);
-                            self.project_folder_expanded(host, group)
-                        };
-                        (expanded && folder_expanded) || card.selected()
-                    })
-                    .map(|card| card.row()),
-            );
+            if folders {
+                for folder in self.project_folders(&threads, others) {
+                    rows.extend(folder.shown.into_iter().map(|card| card.row()));
+                }
+            } else {
+                rows.extend(
+                    threads
+                        .into_iter()
+                        .filter(|card| {
+                            (expanded && self.group_row_visible(*card, section)) || card.selected()
+                        })
+                        .map(|card| card.row()),
+                );
+            }
         }
         rows
     }
-    // Range selections and Send and next stay on their server. A navigation
-    // shortcut can switch hosts and follows the combined visual order.
-    pub(super) fn shortcut_rows(&self) -> Vec<Id> {
-        self.ordered_rows(&self.sidebar_cards([]))
-            .into_iter()
-            .filter_map(Row::local_id)
-            .collect()
-    }
-
-    pub(super) fn neighboring_thread(&self, next: bool) -> Option<Id> {
-        self.neighboring_row(next, &self.ordered_rows(&self.sidebar_cards([])))?
-            .local_id()
+    pub(super) fn next_sidebar_thread(&self, cx: &App) -> Option<(Option<EntityId>, Id)> {
+        let rows = self.ordered_rows(&self.other_hosts(cx));
+        match self.neighboring_row(true, &rows)? {
+            Row::Thread(id) => Some((None, id)),
+            Row::Host(host, id) => Some((Some(host), id)),
+            _ => None,
+        }
     }
 
     fn neighboring_row(&self, next: bool, rows: &[Row]) -> Option<Row> {
@@ -2206,33 +2271,50 @@ impl Workspace {
     }
 
     pub(super) fn relative_thread_shortcut(&self, next: bool, cx: &App) -> Option<Act> {
-        let rows = self.ordered_rows(&self.sidebar_cards(self.other_hosts(cx)));
-        self.neighboring_row(next, &rows)?.open()
+        let rows = self.ordered_rows(&self.other_hosts(cx));
+        // Traversal wraps, unlike Send and next. A filtered-out thread has
+        // no position, so enter the visible list from the appropriate end.
+        let current = self.selected.map(Row::Thread);
+        let target = self
+            .neighboring_row(next, &rows)
+            .or_else(|| if next { rows.first() } else { rows.last() }.copied())?;
+        (Some(target) != current).then(|| target.open()).flatten()
     }
 
     pub(super) fn numbered_thread_shortcut(&self, index: usize, cx: &App) -> Option<Act> {
-        self.ordered_rows(&self.sidebar_cards(self.other_hosts(cx)))
-            .get(index)?
-            .open()
+        self.ordered_rows(&self.other_hosts(cx)).get(index)?.open()
     }
 
     // Capture the order while the current thread still occupies its row.
-    fn following_sidebar_threads(&self, selected: Id) -> Vec<Id> {
+    fn following_sidebar_threads(&self, selected: Id) -> Vec<selection::ThreadKey> {
+        // Use the order that was actually rendered, including collapsed
+        // folders and other machines. The drawer may have no mounted rows.
+        let mut rendered = self
+            .area_focus
+            .rows
+            .order
+            .iter()
+            .filter_map(|(row, _)| row.thread_key())
+            .collect::<Vec<_>>();
+        if let Some(i) = rendered.iter().position(|key| *key == (None, selected)) {
+            rendered.rotate_left(i + 1);
+            rendered.pop();
+            return rendered;
+        }
         let visible = self.sidebar_cards([]);
         let mut order = Vec::new();
-        for (section, working, expanded) in [
-            (Section::Pinned, false, true),
-            (Section::Active, false, true),
-            (
-                Section::Active,
-                true,
-                self.pref_on("sidebar-expanded.Working", false),
-            ),
-        ] {
+        for (label, section, working, mut threads) in
+            self.shelves(&visible).sections().into_iter().take(3)
+        {
+            let expanded = !working || self.pref_on(shelf_expanded_key(label), false);
+            self.sort_sidebar_section(&mut threads, section, working);
             order.extend(
-                self.sidebar_section(&visible, section, working)
+                threads
                     .into_iter()
-                    .filter(|card| expanded || card.thread.id == selected)
+                    .filter(|card| {
+                        (expanded && self.group_row_visible(*card, section))
+                            || card.thread.id == selected
+                    })
                     .map(|card| card.thread.id),
             );
         }
@@ -2240,7 +2322,7 @@ impl Workspace {
             order.rotate_left(i + 1);
             order.pop();
         }
-        order
+        order.into_iter().map(|id| (None, id)).collect()
     }
 
     pub(super) fn thread_list(
@@ -2282,7 +2364,8 @@ impl Workspace {
         } else {
             None
         };
-        let scroll_bucket = (unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
+        let scroll_bucket =
+            (unscale_px(-self.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
         let last_scroll_bucket = std::rc::Rc::new(std::cell::Cell::new(scroll_bucket));
         let mut list = col()
             .id("threads")
@@ -2296,9 +2379,10 @@ impl Workspace {
             .on_scroll(cx.listener(move |this, _event, _, cx| {
                 #[cfg(target_os = "linux")]
                 adjust_wheel_step(&this.area_focus.row_scroll, _event);
-                let bucket = (unscale_px(-this.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
-                let bucket_changed = last_scroll_bucket.replace(bucket) != bucket
-                    && this.state.threads.len() > 10;
+                let bucket =
+                    (unscale_px(-this.area_focus.row_scroll.offset().y).max(0.0) / 75.0) as i32;
+                let bucket_changed =
+                    last_scroll_bucket.replace(bucket) != bucket && this.state.threads.len() > 10;
                 if this.thread_hint.clear() || bucket_changed {
                     cx.notify();
                 }
@@ -2307,6 +2391,7 @@ impl Workspace {
             .pt(px(2.))
             .gap(px(2.));
         if let Some(woke_id) = self.check_selected_woke_dismiss(cx) {
+            rows.skip_divider();
             let pending = std::cell::Cell::new(Some(woke_id));
             let weak = cx.weak_entity();
             list = list.child(
@@ -2327,117 +2412,100 @@ impl Workspace {
                 .size_0(),
             );
         }
-        let visible = self.sidebar_cards(others);
-        let boring_has_projects = self.state.options.group_by_project
-            && self
-                .scope_project_ids()
-                .into_iter()
-                .any(|id| self.in_project_scope((!id.is_nil()).then_some(id)));
-        if visible.is_empty() && !boring_has_projects {
-            // An in-progress draft already counts as sidebar content before
-            // switching away creates its card.
-            if let Some(t) = self.current()
-                && t.unsent
-                && self.in_project_scope(t.project)
-                && (!self.composer_text_state.is_blank
-                    || !self
-                        .attachments
-                        .get(&t.id)
-                        .unwrap_or(&t.draft_files)
-                        .is_empty())
-            {
+        let visible = self.sidebar_cards(others.iter().copied());
+        // A project with only settled threads keeps its Settled shelf below
+        // the empty-state action. An environment filter never closes the chat.
+        let only_settled = !visible.is_empty()
+            && visible
+                .iter()
+                .all(|c| c.thread.section == Section::Settled && !c.draft());
+        let mut has_folders = false;
+        if visible.is_empty() || only_settled {
+            let projects = self.sidebar_projects(&others);
+            let selected = projects
+                .iter()
+                .filter(|(p, _, _)| self.project_filter.contains(&p.key))
+                .collect::<Vec<_>>();
+            has_folders = self.state.options.group_by_project
+                && (!selected.is_empty()
+                    || self.project_filter.is_empty()
+                        && projects.iter().any(|(_, _, pinned)| *pinned));
+            let draft = self.current().is_some_and(|t| {
+                t.unsent
+                    && self.in_project_scope(t.project)
+                    && (!self.composer_text_state.is_blank
+                        || !self
+                            .attachments
+                            .get(&t.id)
+                            .unwrap_or(&t.draft_files)
+                            .is_empty())
+            });
+            if !has_folders && !draft && (!only_settled || !selected.is_empty()) {
+                let mut placeholder = col().items_center().mt(px(22.)).mx(px(8.)).gap(px(7.));
+                let (label, button) = if !selected.is_empty() {
+                    let scope = match selected.as_slice() {
+                        [(p, owner, _)] => owner.group_label(p.id),
+                        _ => "these projects",
+                    };
+                    let label = if visible.is_empty() {
+                        format!("No threads in {scope} yet")
+                    } else {
+                        format!("No active threads in {scope}")
+                    };
+                    (
+                        SharedString::from(label),
+                        Some(("all-projects", Act::Filter(None), "Show all projects")),
+                    )
+                } else if !self.sidebar_visible()
+                    || others.iter().any(|(_, o)| !o.sidebar_visible())
+                {
+                    (
+                        self.tr("No threads in the selected environments"),
+                        Some((
+                            "all-environments",
+                            Act::ShowAllEnvironments,
+                            "Show all environments",
+                        )),
+                    )
+                } else if self.state.projects.is_empty()
+                    && self.selected.is_none()
+                    && projects.is_empty()
+                {
+                    (
+                        self.tr("No projects yet"),
+                        Some(("sidebar-add", Act::Menu(Menu::AddProject), "Add project")),
+                    )
+                } else {
+                    (self.tr("No threads yet"), None)
+                };
+                placeholder =
+                    placeholder.child(small().text_color(self.dim()).text_center().child(label));
+                if let Some((id, action, text)) = button {
+                    placeholder = placeholder.child(
+                        self.border_button(id, action, cx)
+                            .tab_index(0)
+                            .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
+                            .bg(rgba(0))
+                            .text_size(px(11.))
+                            .h(px(26.))
+                            .text_color(self.dim())
+                            .when(id == "sidebar-add", |s| s.child(icon("plus").size(px(12.))))
+                            .child(self.tr(text)),
+                    );
+                }
+                rows.skip_divider();
+                list = list.child(placeholder);
+            }
+            if visible.is_empty() && !has_folders {
                 return list;
             }
-            if !self.project_filter.is_empty() {
-                let scope = match self.project_filter.as_slice() {
-                    [id] => self.project_name(Some(*id)),
-                    _ => "these projects".into(),
-                };
-                return list.child(
-                    col()
-                        .items_center()
-                        .mt(px(22.))
-                        .gap(px(7.))
-                        .child(
-                            small()
-                                .text_color(rgb(0x666666))
-                                .text_center()
-                                .child(format!("No threads in {scope} yet")),
-                        )
-                        .child(
-                            self.border_button("all-projects", Act::Filter(None), cx)
-                                .bg(rgba(0))
-                                .text_size(px(11.))
-                                .h(px(26.))
-                                .text_color(self.dim())
-                                .child(self.tr("Show all projects")),
-                        ),
-                );
-            }
-            let empty = self.state.projects.is_empty() && self.selected.is_none();
-            return list.child(
-                col()
-                    .items_center()
-                    .mt(px(22.))
-                    .gap(px(7.))
-                    .child(small().text_color(rgb(0x666666)).child(self.tr(if empty {
-                        "No projects yet"
-                    } else {
-                        "No threads yet"
-                    })))
-                    .when(empty, |s| {
-                        s.child(
-                            self.border_button("sidebar-add", Act::Menu(Menu::AddProject), cx)
-                                .tab_index(0)
-                                .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
-                                .bg(rgba(0))
-                                .text_size(px(11.))
-                                .h(px(26.))
-                                .text_color(self.dim())
-                                .child(icon("plus").size(px(12.)))
-                                .child(self.tr("Add project")),
-                        )
-                    }),
-            );
         }
         let ctx = SidebarRenderCtx::new(self, cx);
         let inset_ring_0 = self.inset_focus_ring(0.);
-        let allow_working = !self.state.options.hide_working && !self.state.options.group_by_project;
-        let mut drafts = Vec::new();
-        let mut pinned = Vec::new();
-        let mut active_cards = Vec::new();
-        let mut working_cards = Vec::new();
-        let mut snoozed = Vec::new();
-        let mut settled = Vec::new();
-        let mut all_settled = !visible.is_empty() && !boring_has_projects;
-        for &card in &visible {
-            let t = card.thread;
-            if t.section != Section::Settled {
-                all_settled = false;
-            }
-            if card.draft() {
-                drafts.push(card);
-                continue;
-            }
-            match t.section {
-                Section::Pinned => pinned.push(card),
-                Section::Active => {
-                    let is_working = allow_working
-                        && (t.running || card.owner.setting_up.contains_key(&t.id))
-                        && !card.owner.questions.contains_key(&t.id);
-                    if is_working {
-                        working_cards.push(card);
-                    } else {
-                        active_cards.push(card);
-                    }
-                }
-                Section::Snoozed => snoozed.push(card),
-                Section::Settled => settled.push(card),
-                Section::Archived => {}
-            }
-        }
+        let mut shelves = self.shelves(&visible);
+        let drafts = std::mem::take(&mut shelves.drafts);
         let draft_count = drafts.len();
-        let pinned_count = pinned.len();
+        let pinned_count = shelves.pinned.len();
         let has_drafts = !drafts.is_empty();
         let has_threads = visible.len() > drafts.len();
         for (i, card) in drafts.into_iter().enumerate() {
@@ -2462,12 +2530,12 @@ impl Workspace {
                     .bg(ctx.edge),
             );
         }
-        if all_settled {
+        if only_settled && !has_folders && self.project_filter.is_empty() {
             list = list.pt_0();
         }
         let mut bottom_aligned = false;
         let mut has_snoozed = false;
-        let drag = self.dragging_thread().filter(|d| d.moving());
+        let drag = self.dragging_thread().filter(|d| d.reserve_slot());
         let mut has_pins = false;
         if let Some(d) = drag
             && matches!(d.from, Section::Pinned | Section::Active)
@@ -2476,13 +2544,7 @@ impl Workspace {
             list = list.pb(px(if d.from == Section::Pinned { 24. } else { 48. }));
         }
         let prefs = &self.state.options.preferences;
-        for (label, section, working, mut threads) in [
-            ("Pinned", Section::Pinned, false, pinned),
-            ("Active", Section::Active, false, active_cards),
-            ("Working", Section::Active, true, working_cards),
-            ("Snoozed", Section::Snoozed, false, snoozed),
-            ("Settled", Section::Settled, false, settled),
-        ] {
+        for (label, section, working, mut threads) in shelves.sections() {
             let collapsible = !matches!(label, "Active" | "Pinned");
             let folded = collapsible
                 && !prefs
@@ -2622,10 +2684,20 @@ impl Workspace {
                                 window,
                                 cx,
                             )
-                            .track_focus(rows.add(card.row(), self, cx)),
+                            .track_focus(rows.add(
+                                card.row(),
+                                self,
+                                cx,
+                            )),
                         );
                     }
                     continue;
+                }
+            }
+            let mut settled_counts = HashMap::<Id, usize>::new();
+            if section == Section::Settled {
+                for id in threads.iter().filter_map(|c| c.group_id()) {
+                    *settled_counts.entry(id).or_default() += 1;
                 }
             }
             let hidden = if section == Section::Settled {
@@ -2634,141 +2706,13 @@ impl Workspace {
                 0
             };
             if folders {
-                let groups = self.boring_project_groups(&threads);
-                for (folder_index, (host, group, owner)) in groups.into_iter().enumerate() {
-                    let expanded = self.project_folder_expanded(host, group);
-                    let new = host.map_or(Act::New(group), |h| Act::HostProject(h, group));
-                    let folder_id = SharedString::from(format!(
-                        "project-folder-{}-{}",
-                        owner.host_id.as_u64(),
-                        group.unwrap_or_default()
-                    ));
-                    let new_id = SharedString::from(format!(
-                        "new-{}-{}",
-                        owner.host_id.as_u64(),
-                        group.unwrap_or_default()
-                    ));
-                    let folder_label = if host.is_some() {
-                        SharedString::from(owner.group_label(group.unwrap_or_default()).to_owned())
-                    } else {
-                        ctx.local_project_label(self, group)
-                    };
-                    let new_tip = if group.is_none() {
-                        "New thread without a project".to_owned()
-                    } else {
-                        format!("New thread in {folder_label}")
-                    };
-                    let hover_bg = ctx.hover;
-                    let fg = ctx.fg;
-                    let dim = ctx.dim;
-                    rows.skip_divider();
+                for (i, folder) in self.project_folders(&threads, &others).iter().enumerate() {
                     list = list.child(
-                        row()
-                            .id(folder_id)
-                            .tab_index(0)
-                            .focus_visible(|s| s.shadow(inset_ring_0.clone()))
-                            .flex_none()
-                            .w_full()
-                            .h(px(28.))
-                            .px(px(6.))
-                            .rounded(px(6.))
-                            .gap(px(6.))
-                            .cursor_pointer()
-                            .when(folder_index > 0, |s| s.mt(px(4.)))
-                            .text_color(fg.opacity(0.9))
-                            .hover(move |s| s.bg(hover_bg))
-                            .aria_label(folder_label.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_project_folder(host, group, cx);
-                            }))
-                            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                                if e.keystroke.modifiers.modified() {
-                                    return;
-                                }
-                                match e.keystroke.key.as_str() {
-                                    "enter" | "space" => {
-                                        cx.stop_propagation();
-                                        this.toggle_project_folder(host, group, cx);
-                                    }
-                                    "left" if expanded => {
-                                        cx.stop_propagation();
-                                        this.toggle_project_folder(host, group, cx);
-                                    }
-                                    "right" if !expanded => {
-                                        cx.stop_propagation();
-                                        this.toggle_project_folder(host, group, cx);
-                                    }
-                                    _ => {}
-                                }
-                            }))
-                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                icon(if expanded {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                })
-                                .size(px(12.))
-                                .text_color(dim),
-                            )
-                            .child(if host.is_some() {
-                                owner.project_badge(group)
-                            } else {
-                                self.badge_variant_ctx(group, 14., false, &ctx)
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(weight())
-                                    .child(folder_label),
-                            )
-                            .child(
-                                self.with_hint(
-                                    self.button(new_id.clone(), new, cx)
-                                        .h(px(22.))
-                                        .w(px(22.))
-                                        .px_0()
-                                        .text_color(dim)
-                                        .aria_label(new_tip.clone())
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(icon("plus").size(px(14.))),
-                                    SharedString::from(format!("hint-{new_id}")),
-                                    new_tip,
-                                    true,
-                                    cx,
-                                ),
-                            ),
+                        self.project_folder_heading(folder, &ctx, cx)
+                            .track_focus(rows.add(Row::Folder(folder.key), self, cx))
+                            .when(i > 0 || has_pins || has_drafts, |s| s.mt(px(6.))),
                     );
-                    let mut group_cards = threads
-                        .iter()
-                        .copied()
-                        .filter(|card| card.group(self) == (host, group))
-                        .peekable();
-                    if group_cards.peek().is_none() {
-                        if expanded {
-                            rows.skip_divider();
-                            list = list.child(
-                                row()
-                                    .flex_none()
-                                    .h(px(28.))
-                                    .pl(px(26.))
-                                    .text_size(px(12.))
-                                    .text_color(dim.opacity(0.75))
-                                    .child(self.tr("No threads yet")),
-                            );
-                        }
-                        continue;
-                    }
-                    for card in group_cards {
-                        if !expanded && !card.selected() {
-                            continue;
-                        }
+                    for &card in &folder.shown {
                         list = list.child(
                             self.sidebar_card_with(
                                 card,
@@ -2779,14 +2723,23 @@ impl Workspace {
                                 window,
                                 cx,
                             )
-                            .track_focus(rows.add(card.row(), self, cx)),
+                            .track_focus(rows.add(card.row(), self, cx))
+                            .mt(px(-1.)),
                         );
+                    }
+                    if let Some(more) = self.folder_more(folder, cx) {
+                        list = list.child(more.track_focus(rows.add(
+                            Row::FolderMore(folder.key),
+                            self,
+                            cx,
+                        )));
                     }
                 }
                 continue;
             }
             let is_default_layout = *layout == *DEFAULT_LAYOUT;
             let cull_active = section == Section::Active
+                && !threads.iter().any(|c| c.group_id().is_some())
                 && (is_default_layout || layout.fixed)
                 && drag.is_none()
                 && threads.len() > 10
@@ -2802,7 +2755,32 @@ impl Workspace {
             let sidebar_win_top = (sidebar_scroll_y - 300.0).max(0.0);
             let sidebar_win_bot = sidebar_scroll_y + sidebar_vp_h + 300.0;
             let mut active_cursor_y = (draft_count + pinned_count) as f32 * (est_card_h + 3.0);
-            for (index, card) in threads.into_iter().enumerate() {
+            let mut last_group = None;
+            let mut active_group = false;
+            for (index, card) in threads.iter().copied().enumerate() {
+                if let Some(group) = card.thread_group() {
+                    if last_group != Some(group.id) {
+                        let len = threads[index..]
+                            .iter()
+                            .take_while(|c| c.group_id() == Some(group.id))
+                            .count();
+                        let more = settled_counts.get(&group.id).is_some_and(|n| *n > len);
+                        let members = &threads[index..index + len];
+                        active_group = members.iter().any(|c| c.selected());
+                        let heading = self.group_heading(section, group, members, more, cx);
+                        list = list.child(heading.track_focus(rows.add(
+                            Row::Group(section, group.id),
+                            self,
+                            cx,
+                        )));
+                    }
+                    last_group = Some(group.id);
+                    if !self.group_row_visible(card, section) {
+                        continue;
+                    }
+                } else {
+                    last_group = None;
+                }
                 let gap = matches!(section, Section::Active | Section::Pinned)
                     && (index > 0 || (section == Section::Active && has_pins && drag.is_none()));
                 if cull_active {
@@ -2841,23 +2819,23 @@ impl Workspace {
                     );
                     continue;
                 }
-                list = list.child(
-                    self.sidebar_card_with(
-                        card,
-                        &layout,
-                        pointer_row,
-                        Some(rows),
-                        &ctx,
-                        window,
-                        cx,
-                    )
-                    .track_focus(rows.add(card.row(), self, cx))
-                    .when(gap, |s| s.mt(px(3.)))
-                    .when(
+                let content = self
+                    .sidebar_card_with(card, &layout, pointer_row, Some(rows), &ctx, window, cx)
+                    .track_focus(rows.add(card.row(), self, cx));
+                if let Some(group) = card.thread_group() {
+                    let last = self.device_sidebar.collapsed(section, group.id)
+                        || threads.get(index + 1).and_then(|card| card.group_id())
+                            != Some(group.id);
+                    list = list.child(
+                        self.group_row(content, group, active_group, last)
+                            .mt(px(-1.)),
+                    );
+                } else {
+                    list = list.child(content.when(gap, |s| s.mt(px(3.))).when(
                         matches!(section, Section::Settled | Section::Snoozed),
                         |s| s.mt(px(-1.)),
-                    ),
-                );
+                    ));
+                }
             }
             if hidden > 0 {
                 list = list.child(

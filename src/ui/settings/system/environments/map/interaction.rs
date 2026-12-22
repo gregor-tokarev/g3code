@@ -20,13 +20,7 @@ pub(super) struct Gesture {
     moved: bool,
 }
 impl Map {
-    pub(super) fn layout(
-        &mut self,
-        width: f32,
-        g: Geometry,
-        machines: &[Machine],
-        links: &[api::EnvironmentLink],
-    ) {
+    pub(super) fn layout(&mut self, width: f32, g: Geometry, machines: &[Machine], graph: &Graph) {
         self.fit = g.fit;
         self.viewport = point(width * 0.5, g.height * 0.5);
         let mut spots = vec![Spot {
@@ -44,6 +38,7 @@ impl Map {
                 half: point(g.card / 2., 28.),
             });
         }
+        let links = &graph.peers;
         for (i, l) in links.iter().enumerate() {
             spots.push(Spot {
                 node: Node::Peer(l.id, false),
@@ -69,7 +64,7 @@ impl Map {
             self.ticked
                 .retain(|node| spots.iter().any(|s| &s.node == node));
             self.selected = self.selected.take().filter(|node| match node {
-                Node::Peer(id, _) => links.iter().any(|l| l.id == *id),
+                Node::Peer(id, true) => graph.links.iter().any(|l| l.id == *id),
                 _ => spots.iter().any(|s| &s.node == node),
             });
         }

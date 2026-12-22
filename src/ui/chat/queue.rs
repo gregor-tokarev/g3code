@@ -224,6 +224,7 @@ impl Workspace {
 
     pub(super) fn resume_action(&self, thread: &api::Thread) -> Option<Edit> {
         if thread.running
+            || (self.status.missing && !self.status.restore_worktree)
             || self.disconnected
             || self.queue.editing(thread.id).is_some()
             || self.questions.contains_key(&thread.id)
@@ -256,6 +257,9 @@ impl Workspace {
     }
 
     pub(super) fn resume_thread(&mut self, id: Id, action: Edit, cx: &mut Context<Self>) {
+        if self.status.missing && !self.status.restore_worktree {
+            return;
+        }
         // A second click intended for Stop must not start a new turn.
         if self.queue.landed.is_some_and(|(thread, at)| {
             thread == id && at.elapsed() < std::time::Duration::from_millis(500)
@@ -330,6 +334,9 @@ impl Workspace {
             if matches!(event, InputEvent::Change) {
                 this.draft_generation += 1;
                 this.reconcile_queued_images(id, cx);
+                if this.selected == Some(id) && this.queue.editing(id) == Some(key) {
+                    this.suggest_for(key, true, cx);
+                }
                 if this.selected == Some(id) && this.near_bottom() && !this.finding_thread() {
                     this.timeline.scroll_to_bottom();
                 }
@@ -410,6 +417,7 @@ impl Workspace {
         let id = edit.original.id;
         Prompt {
             id,
+            readable_threads: self.readable_threads(id, cx),
             agent_origin: edit.original.agent_origin,
             text: self.reply_prompt(id, &edit.input.read(cx).value()),
             files: self.attachments.get(&id).cloned().unwrap_or_default(),
@@ -421,6 +429,10 @@ impl Workspace {
         let Some(edit) = self.queue.edits.remove(&id) else {
             return;
         };
+        if self.completing(edit.original.id) {
+            self.completion = None;
+        }
+        self.catalogs.remove(&edit.original.id);
         self.attachments.remove(&edit.original.id);
         self.replies.remove(&edit.original.id);
         self.drafts.remove(&edit.original.id);
@@ -498,7 +510,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.queue_saving(id) || !self.finish_quote(window, cx) {
+        if self.queue_saving(id)
+            || self.waiting_for_attachments(self.queue_owner(id), cx)
+            || !self.finish_quote(window, cx)
+        {
             return;
         }
         let Some(edit) = self.queue.edits.get(&id) else {
@@ -768,7 +783,7 @@ impl Workspace {
             || self.settings.is_some()
             || self.media.is_some()
             || self.removing_image.is_some()
-            || self.completion.is_some()
+            || self.attachment_transfers.previewing()
             || self.stash_drawer.open == Some(id)
             || !self
                 .queue_input()
@@ -777,6 +792,14 @@ impl Workspace {
                 .is_focused(window)
         {
             return false;
+        }
+        if self.completion.is_some() {
+            return self
+                .queue
+                .editing(id)
+                .is_some_and(|edit| self.completing(edit))
+                && !key.modifiers.modified()
+                && self.completion_key(&key.key, window, cx);
         }
         let command = self.bound_command(&shortcuts::chord(key), window, cx);
         if self.queue.editing(id).is_none() {
@@ -1004,6 +1027,23 @@ impl Workspace {
                                     30.,
                                     cx,
                                 )),
+                        );
+                        any = true;
+                    } else if let Some(file) = StagedFile::from_path(path) {
+                        let file_path = path.clone();
+                        images = images.child(
+                            row()
+                                .id(format!("queued-paste-{key}-{index}"))
+                                .cursor_pointer()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .hover(|s| s.underline())
+                                .child(icon("paperclip").size(px(13.)))
+                                .child(file.name)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.preview_staged_file(None, &file_path, window, cx);
+                                    cx.stop_propagation();
+                                })),
                         );
                         any = true;
                     } else {

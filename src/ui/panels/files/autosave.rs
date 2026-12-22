@@ -73,13 +73,18 @@ impl Workspace {
     // Flush immediately when the user follows another path or closes this
     // file. Continue only on an acknowledged write to this exact editor.
     pub(in crate::ui::panels) fn flush_document(&mut self, action: AfterSave, cx: &App) -> bool {
-        let Some(id) = self.selected else {
+        let Some(id) = self.selected.filter(|id| self.can_write_workspace(*id)) else {
             return false;
         };
         let Some(doc) = self.docs.get_mut(&id) else {
             return false;
         };
-        if !doc.dirty(cx) || doc.reviewing(cx) || self.disconnected || doc.autosave.failed {
+        if !doc.dirty(cx)
+            || doc.reviewing(cx)
+            || self.disconnected
+            || doc.autosave.failed
+            || doc.path.is_absolute()
+        {
             return false;
         }
         doc.autosave.after = Some((self.panel, action));
@@ -88,7 +93,10 @@ impl Workspace {
     }
 
     pub(in crate::ui::panels) fn write_document(&mut self, id: Id, quiet: bool, cx: &App) {
-        let Some(doc) = self.docs.get_mut(&id) else {
+        if !self.can_write_workspace(id) {
+            return;
+        }
+        let Some(doc) = self.docs.get_mut(&id).filter(|d| !d.path.is_absolute()) else {
             return;
         };
         doc.autosave.timer = None;
@@ -242,10 +250,7 @@ impl Workspace {
             return;
         };
         let editor = doc.editor.entity_id();
-        if doc.saving.is_some()
-            || doc.autosave.overwriting
-            || self.document_reloading(id, editor)
-        {
+        if doc.saving.is_some() || doc.autosave.overwriting || self.document_reloading(id, editor) {
             return;
         }
         if doc.reviewing(cx) {
@@ -284,7 +289,7 @@ impl Workspace {
     }
 
     pub(in crate::ui::panels) fn overwrite_document(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.disconnected || self.closing.is_some() {
+        if self.disconnected || self.closing.is_some() || !self.can_write_workspace(id) {
             return;
         }
         let Some((path, editor, text)) = self.docs.get(&id).and_then(|doc| {

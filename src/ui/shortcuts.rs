@@ -20,6 +20,7 @@ pub(super) struct AreaFocus {
     pub settings_row: Option<(Id, FocusHandle)>,
     pub rows: sidebar::SidebarRows,
     pub row_scroll: ScrollHandle,
+    pub row_reveal: sidebar::RowReveal,
     pub conversation: FocusHandle,
     pub transcript: FocusHandle,
     pub side_transcript: FocusHandle,
@@ -61,6 +62,7 @@ impl AreaFocus {
             navigation: [
                 "panel-left-close",
                 "panel-left",
+                "square-pen",
                 "project",
                 "title",
                 "square-menu",
@@ -138,12 +140,19 @@ impl AreaFocus {
             settings_row: None,
             rows: Default::default(),
             row_scroll: ScrollHandle::new(),
+            row_reveal: Default::default(),
             conversation: cx.focus_handle(),
             transcript: cx.focus_handle().tab_stop(false),
             side_transcript: cx.focus_handle().tab_stop(false),
             details: cx.focus_handle(),
             panel: cx.focus_handle(),
         };
+        for handle in [&handles.project_filter, &handles.navigation["square-pen"]] {
+            cx.on_blur(handle, window, |this, w, cx| {
+                this.update_history_focus(w, cx)
+            })
+            .detach();
+        }
         for key in ["turn-rail", "side-turn-rail"] {
             cx.on_blur(&handles.navigation[key], window, |this, _, cx| {
                 if this.prompt_preview.take().is_some() {
@@ -326,6 +335,7 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     ("appearance.choose", "Change appearance", "Mod+Alt+Shift+A"),
     ("theme.editor", "Toggle theme editor", "Mod+Alt+Shift+T"),
     ("composer.stash", "Stash", "Mod+S"),
+    ("thread.stop", "Interrupt turn", "Escape"),
     (
         "thread.steerQueuedMessage",
         "Queue: Send First Queued Message",
@@ -374,6 +384,16 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     ("composer.model", "Pick model", "Mod+Shift+M"),
     ("composer.host", "Composer: Host", "Mod+Shift+H"),
     ("composer.effort", "Pick effort", "Mod+Shift+E"),
+    (
+        "composer.decreaseEffort",
+        "Composer: Decrease Effort",
+        "Ctrl+Shift+,",
+    ),
+    (
+        "composer.increaseEffort",
+        "Composer: Increase Effort",
+        "Ctrl+Shift+.",
+    ),
     ("composer.permissions", "Pick permissions", "Mod+Shift+A"),
     ("composer.workspace", "Workspace", "Mod+Shift+X"),
     ("composer.branch", "Pick branch", "Mod+Shift+G"),
@@ -402,6 +422,8 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
     ("thread.next", "Thread: Next", "Mod+Shift+]"),
     ("terminal.previousMac", "Terminal: Previous", "Cmd+Shift+["),
     ("terminal.nextMac", "Terminal: Next", "Cmd+Shift+]"),
+    ("thread.nextTab", "Thread: Next", "Ctrl+Tab"),
+    ("thread.previousTab", "Thread: Previous", "Ctrl+Shift+Tab"),
     ("chat.copy", "Copy thread", "Mod+Shift+C"),
     ("thread.settle", "Settle thread", "Mod+Shift+S"),
     ("thread.pin", "Thread: Pin", "Mod+Shift+P"),
@@ -439,13 +461,26 @@ pub(super) const COMMANDS: &[(&str, &str, &str)] = &[
         "Usage: Period: 90 days",
         "Mod+Shift+4",
     ),
+    (
+        "usage.period.monthMac",
+        "Usage: Period: 30 days",
+        "Mod+Alt+3",
+    ),
+    (
+        "usage.period.quarterMac",
+        "Usage: Period: 90 days",
+        "Mod+Alt+4",
+    ),
     ("chat.citeSelection", "Cite selection", ""),
     ("settings.open", "Settings", "Mod+,"),
     ("thread.rename", "Rename thread", "F2"),
-    ("thread.stop", "Interrupt turn", ""),
+    ("thread.previousTurn", "Thread: Previous Turn", ""),
+    ("thread.nextTurn", "Thread: Next Turn", ""),
+    ("thread.toggleRead", "Thread: Toggle Read/Unread", ""),
+    ("thread.recent.next", "Recent Threads: Next", ""),
+    ("thread.recent.previous", "Recent Threads: Previous", ""),
     ("thread.regenerateTitle", "Thread: Regenerate Title", ""),
-    ("composer.decreaseEffort", "Composer: Decrease Effort", ""),
-    ("composer.increaseEffort", "Composer: Increase Effort", ""),
+    ("thread.popout", "Thread: Pop Out into Window", ""),
     ("composer.cycleHost", "Composer: Cycle Host", ""),
 ];
 
@@ -472,6 +507,10 @@ pub(super) fn external_command(id: &'static str) -> &'static str {
         "thread.steerQueuedMessageAlternate" => "thread.steerQueuedMessage",
         "terminal.previousMac" => "terminal.previous",
         "terminal.nextMac" => "terminal.next",
+        "thread.previousTab" => "thread.previous",
+        "thread.nextTab" => "thread.next",
+        "usage.period.monthMac" => "usage.period.month",
+        "usage.period.quarterMac" => "usage.period.quarter",
         _ => id,
     }
 }
@@ -569,7 +608,11 @@ pub(super) fn chord(k: &Keystroke) -> String {
     if mods.shift || pair.is_some() {
         parts.push("Shift");
     }
-    let raw = if k.key == " " { "space" } else { k.key.as_str() };
+    let raw = if k.key == " " {
+        "space"
+    } else {
+        k.key.as_str()
+    };
     let mut key = pair.unwrap_or(raw).to_string();
     if let Some(first) = key.get_mut(..1) {
         first.make_ascii_uppercase();
@@ -934,7 +977,16 @@ impl Workspace {
                     .is_focused(window)
                     || self.side_input_focused(window, cx)
             }
-            "composerEmpty" => self.queue_input().read(cx).value().is_empty(),
+            "composerEmpty" => {
+                if let Some(Panel::Side(id)) = self.panel
+                    && self.side_input_focused(window, cx)
+                {
+                    self.reply_context(id)
+                        .is_some_and(|(_, _, input)| input.read(cx).value().is_empty())
+                } else {
+                    self.queue_input().read(cx).value().is_empty()
+                }
+            }
             "usagePageOpen" => self.settings == Some("Usage"),
             "editableFocus" => {
                 self.queue_input()
@@ -1004,7 +1056,10 @@ impl Workspace {
         let alias = match key {
             "Alt+Left" => Some("navigation.back"),
             "Alt+Right" => Some("navigation.forward"),
+            // On macOS these belong to the system window switcher.
+            #[cfg(not(target_os = "macos"))]
             "Mod+`" => Some("terminal.toggle"),
+            #[cfg(not(target_os = "macos"))]
             "Mod+Shift+`" => Some("terminal.new"),
             _ => None,
         };
@@ -1022,7 +1077,7 @@ impl Workspace {
                     // Moving the last open conversation focuses a fresh composer.
                     // Until the next edit, Undo still belongs to the sidebar notice.
                     || (command == "thread.undo"
-                        && self.thread_undo.claimed
+                        && self.thread_undo.claimed()
                         && self.composer.read(cx).focus_handle(cx).is_focused(window)
                         && self.composer.read(cx).value().is_empty())))
             .then_some(command)
@@ -1181,8 +1236,23 @@ impl Workspace {
             "preview.toggle" if self.current().is_some() => Act::Panel(Panel::Browser),
             "settings.open" => Act::Settings("General"),
             "thread.rename" => Act::Rename(self.focused_thread_row(window)?, false),
-            "thread.previous" | "thread.next" => {
-                self.relative_thread_shortcut(command == "thread.next", cx)?
+            "thread.previous" | "thread.next" | "thread.previousTab" | "thread.nextTab" => {
+                self.relative_thread_shortcut(external_command(command) == "thread.next", cx)?
+            }
+            "thread.nextTurn" | "thread.previousTurn" => {
+                Act::NavigateTurn(command == "thread.nextTurn")
+            }
+            "thread.recent.next" | "thread.recent.previous" => Act::RecentThread {
+                backwards: command == "thread.recent.previous",
+                hold: k.modifiers.control,
+            },
+            "thread.toggleRead" => {
+                let id = self.focused_thread_row(window).or(self.selected)?;
+                let t = self.state.threads.iter().find(|t| t.id == id)?;
+                if !t.can_mark_read() {
+                    return None;
+                }
+                Act::SetUnread(id, !self.is_unread(id))
             }
             id if id.starts_with("thread.jump.") => {
                 let n = id.strip_prefix("thread.jump.")?.parse::<usize>().ok()?;
@@ -1190,41 +1260,77 @@ impl Workspace {
             }
             "thread.pin" if !self.current()?.unsent => {
                 let t = self.current()?;
-                let unpin = t.section == Section::Pinned;
+                let unpin = t.underlying_section() == Section::Pinned;
                 if unpin && self.pref_on("confirm-unpin", false) {
                     Act::Menu(Menu::ConfirmOrganize(t.id, Section::Active))
+                } else if unpin {
+                    Act::Request(Request::Edit(t.id, Edit::Unpin))
                 } else {
-                    let section = if unpin {
-                        Section::Active
-                    } else {
-                        Section::Pinned
-                    };
-                    Act::Request(Request::Edit(t.id, Edit::Organize(section, None)))
+                    Act::Request(Request::Edit(t.id, Edit::Organize(Section::Pinned, None)))
                 }
             }
-            "thread.regenerateTitle" if !self.current()?.unsent => {
-                Act::Request(Request::Edit(self.selected?, Edit::RegenerateTitle))
+            "thread.popout" if self.popout.is_some() => {
+                Act::BringBack(self.popout.as_ref()?.thread)
+            }
+            "thread.popout" if self.can_pop_out() => {
+                let id = self.focused_thread_row(window).or(self.selected)?;
+                self.state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id && !t.unsent && !t.side_chat)?;
+                if self.popouts.contains(id) {
+                    Act::BringBack(id)
+                } else {
+                    Act::PopOut(id)
+                }
+            }
+            "thread.regenerateTitle" => {
+                let id = self.focused_thread_row(window).or(self.selected)?;
+                self.state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id && !t.unsent)?;
+                Act::Request(Request::Edit(id, Edit::RegenerateTitle))
             }
             "pullRequest.copyNumber" => Act::Copy(self.displayed_pull_number()?.to_string()),
             "composer.increaseEffort" | "composer.decreaseEffort" => {
-                let options = self.picker_efforts();
-                let selection = self.picker_selection();
-                let index = options.iter().position(|opt| *opt == selection.effort)?;
+                let side = match self.panel {
+                    Some(Panel::Side(id)) if self.side_input_focused(window, cx) => Some(id),
+                    _ => None,
+                };
+                let selection = side
+                    .and_then(|id| self.side_selection(id))
+                    .unwrap_or_else(|| self.composer_selection());
+                let options = self.selection_efforts(selection);
+                let effort = self.resolved_effort(selection);
+                let index = options.iter().position(|opt| opt == &effort)?;
                 let next = if command == "composer.increaseEffort" {
                     index + 1
                 } else {
                     index.checked_sub(1)?
                 };
-                Act::Choose(Selection {
-                    effort: options.get(next)?.clone(),
-                    ..selection.clone()
-                })
+                Act::AdjustEffort(
+                    side,
+                    Selection {
+                        effort: options.get(next)?.clone(),
+                        ..selection.clone()
+                    },
+                )
             }
             "thread.settle" => {
                 let t = self.current().filter(|t| !t.unsent)?;
                 Act::Settle(t.id, t.section != Section::Settled)
             }
-            "thread.stop" => Act::Stop,
+            "thread.stop"
+                if self.current()?.running
+                    && !self.side_input_focused(window, cx)
+                    && !self.sidebar_drawer
+                    && self.toast.is_none()
+                    && !self.questions.contains_key(&self.selected?)
+                    && !(self.panel.is_some() && self.panel_sheet(window)) =>
+            {
+                Act::Stop
+            }
             "thread.undo" if self.thread_undo.active() => Act::UndoThread,
             "composer.model" => Act::Menu(Menu::Models),
             "composer.effort" => Act::Menu(Menu::Effort),

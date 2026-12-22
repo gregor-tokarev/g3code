@@ -1,7 +1,9 @@
+mod dialogs;
+use super::activity::{ToolCalls, extract_text};
 use super::*;
 use base64::Engine as _;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write as _,
     path::Path,
 };
@@ -25,6 +27,7 @@ pub(super) struct PiModel {
 }
 
 pub(super) struct ProbeResult {
+    commands: BTreeMap<String, String>,
     pub models: Vec<PiModel>,
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
@@ -203,6 +206,33 @@ fn model_slug(provider: &str, id: &str) -> Option<String> {
     }
 }
 
+fn extension_commands(data: &Value) -> BTreeMap<String, String> {
+    let mut commands = BTreeMap::new();
+    for entry in data["commands"].as_array().into_iter().flatten() {
+        if commands.len() >= 512 {
+            break;
+        }
+        let name = s(&entry["name"]).trim();
+        if entry["source"] == "skill"
+            || name.starts_with("skill:")
+            || name.is_empty()
+            || name.len() > 128
+            || name.contains('/')
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            continue;
+        }
+        let description = s(&entry["description"])
+            .trim()
+            .chars()
+            .take(512)
+            .filter(|c| !c.is_control())
+            .collect();
+        commands.entry(name.to_owned()).or_insert(description);
+    }
+    commands
+}
+
 pub(super) async fn probe_models(runtime: &Runtime, exit: &mut Option<i32>) -> Option<ProbeResult> {
     tokio::time::timeout(std::time::Duration::from_secs(12), async {
         let mut child = probe_child(runtime)?;
@@ -212,6 +242,8 @@ pub(super) async fn probe_models(runtime: &Runtime, exit: &mut Option<i32>) -> O
             .write_all(
                 concat!(
                     r#"{"id":"1","type":"get_available_models"}"#,
+                    "\n",
+                    r#"{"id":"commands","type":"get_commands"}"#,
                     "\n",
                     r#"{"id":"2","type":"get_state"}"#,
                     "\n"
@@ -230,7 +262,27 @@ pub(super) async fn probe_models(runtime: &Runtime, exit: &mut Option<i32>) -> O
         let mut default_model: Option<String> = None;
         let mut default_thinking: Option<String> = None;
         let mut got_state = false;
-        while let Some(line) = lines.next_line().await.ok()? {
+        let mut commands = None;
+        let mut grace = None;
+        loop {
+            // Pi may answer concurrently. Older versions can ignore get_commands.
+            let line = if models.is_some() && got_state {
+                if commands.is_some() {
+                    break;
+                }
+                let deadline = *grace.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(250)
+                });
+                let Ok(line) = tokio::time::timeout_at(deadline, lines.next_line()).await else {
+                    break;
+                };
+                line
+            } else {
+                lines.next_line().await
+            };
+            let Some(line) = line.ok()? else {
+                break;
+            };
             let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -238,6 +290,7 @@ pub(super) async fn probe_models(runtime: &Runtime, exit: &mut Option<i32>) -> O
                 continue;
             }
             match frame["id"].as_str() {
+                Some("commands") => commands = Some(extension_commands(&frame["data"])),
                 Some("1") => {
                     if frame["success"] == true {
                         models = serde_json::from_value(frame["data"]["models"].take()).ok();
@@ -261,19 +314,13 @@ pub(super) async fn probe_models(runtime: &Runtime, exit: &mut Option<i32>) -> O
                 }
                 _ => {}
             }
-            if let Some(models) = models.as_mut()
-                && got_state
-            {
-                return Some(ProbeResult {
-                    models: std::mem::take(models),
-                    default_model,
-                    default_thinking,
-                });
-            }
         }
         drop(input);
-        *exit = child.wait().await.ok()?.code().filter(|c| *c != 0);
+        if !got_state || models.is_none() {
+            *exit = child.wait().await.ok()?.code().filter(|c| *c != 0);
+        }
         models.map(|models| ProbeResult {
+            commands: commands.unwrap_or_default(),
             models,
             default_model,
             default_thinking,
@@ -285,6 +332,7 @@ pub(super) async fn probe_models(runtime: &Runtime, exit: &mut Option<i32>) -> O
 }
 
 pub(super) fn clear_models(provider: &mut Provider) {
+    provider.health.commands.clear();
     provider.models.clear();
     provider.controls.clear();
     provider.model_labels.clear();
@@ -315,13 +363,24 @@ pub(super) fn apply_models(provider: &mut Provider, probe: ProbeResult) {
     }
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     for (_, model) in &entries {
-        if let Some(name) = model.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = model
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             *name_counts.entry(name.to_owned()).or_default() += 1;
         }
     }
     clear_models(provider);
+    provider.health.commands = probe.commands;
     for (slug, model) in entries {
-        if let Some(name) = model.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = model
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let label = if name_counts.get(name).copied().unwrap_or(0) > 1
                 && !model.provider.trim().is_empty()
             {
@@ -357,7 +416,12 @@ pub(super) fn apply_models(provider: &mut Provider, probe: ProbeResult) {
                         probe.default_model.as_deref() == Some(slug.as_str())
                             && levels.iter().any(|l| l == level)
                     })
-                    .or_else(|| levels.iter().find(|l| l.as_str() == "medium").map(String::as_str))
+                    .or_else(|| {
+                        levels
+                            .iter()
+                            .find(|l| l.as_str() == "medium")
+                            .map(String::as_str)
+                    })
                     .unwrap_or(levels[0].as_str());
                 provider
                     .default_efforts
@@ -399,99 +463,48 @@ async fn load_images(files: &[std::path::PathBuf]) -> Vec<Value> {
     images
 }
 
-fn extract_text(content: &Value) -> String {
-    if let Some(text) = content.as_str() {
-        return text.to_owned();
-    }
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|b| b["type"] == "text")
-        .filter_map(|b| b["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("")
+fn plain_status(raw: &str) -> String {
+    static VT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])")
+            .unwrap()
+    });
+    let raw = raw.chars().take(16_384).collect::<String>();
+    VT.replace_all(&raw, "")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(4096)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 async fn handle_extension_ui(session: &mut Session, v: &Value) -> Result<()> {
-    let id = s(&v["id"]).to_owned();
     let method = s(&v["method"]);
     match method {
-        "select" => {
-            let title = s(&v["title"]).to_owned();
-            let options: Vec<String> = v["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|o| o.as_str().map(str::to_owned))
-                .collect();
-            match session.ask(title, options).await {
-                Ok(value) => {
-                    session
-                        .send(json!({"type": "extension_ui_response", "id": id, "value": value}))
-                        .await?;
-                }
-                Err(e) => {
-                    let _ = session
-                        .send(json!({"type": "extension_ui_response", "id": id, "cancelled": true}))
-                        .await;
-                    return Err(e);
-                }
-            }
-        }
-        "confirm" => {
-            let title = s(&v["title"]);
-            let message = s(&v["message"]);
-            let prompt = if message.is_empty() {
-                title.to_owned()
-            } else if title.is_empty() {
-                message.to_owned()
-            } else {
-                format!("{title}\n{message}")
-            };
-            match session
-                .ask(prompt, vec!["Confirm".into(), "Cancel".into()])
-                .await
+        "setStatus" => {
+            let key = s(&v["statusKey"]).trim();
+            if key.is_empty()
+                || key.len() > 256
+                || key.chars().any(char::is_control)
+                || !v["statusText"].is_null() && !v["statusText"].is_string()
             {
-                Ok(answer) => {
-                    session
-                        .send(json!({
-                            "type": "extension_ui_response",
-                            "id": id,
-                            "confirmed": answer == "Confirm"
-                        }))
-                        .await?;
-                }
-                Err(e) => {
-                    let _ = session
-                        .send(json!({"type": "extension_ui_response", "id": id, "cancelled": true}))
-                        .await;
-                    return Err(e);
-                }
+                return Ok(());
             }
+            let raw = s(&v["statusText"]);
+            let text = plain_status(raw);
+            session
+                .emit(Update::ExtensionStatus {
+                    key: key.to_owned(),
+                    text,
+                })
+                .await?;
         }
-        "input" | "editor" => {
-            let title = s(&v["title"]);
-            let extra = s(&v["placeholder"]).if_empty_or(s(&v["prefill"]));
-            let prompt = if extra.is_empty() {
-                title.to_owned()
-            } else if title.is_empty() {
-                extra.to_owned()
-            } else {
-                format!("{title}\n{extra}")
-            };
-            match session.ask(prompt, Vec::new()).await {
-                Ok(value) => {
-                    session
-                        .send(json!({"type": "extension_ui_response", "id": id, "value": value}))
-                        .await?;
-                }
-                Err(e) => {
-                    let _ = session
-                        .send(json!({"type": "extension_ui_response", "id": id, "cancelled": true}))
-                        .await;
-                    return Err(e);
-                }
+        "notify" => {
+            let message = s(&v["message"]).trim();
+            if !message.is_empty() {
+                session
+                    .activity(&message.chars().take(8192).collect::<String>())
+                    .await?;
             }
         }
         _ => {}
@@ -499,42 +512,12 @@ async fn handle_extension_ui(session: &mut Session, v: &Value) -> Result<()> {
     Ok(())
 }
 
-trait StrExt {
-    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str;
-}
-
-impl StrExt for str {
-    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str {
-        if self.is_empty() { fallback } else { self }
-    }
-}
-
-fn format_tool_start(tool: &str, args: &Value) -> String {
-    match tool {
-        "bash" if args["command"].is_string() => format!("$ {}", s(&args["command"])),
-        "read" | "edit" | "write" if args["path"].is_string() => {
-            format!("{tool} · {}", s(&args["path"]))
-        }
-        _ if args.is_object() && !args.as_object().is_some_and(|m| m.is_empty()) => {
-            format!("{tool}\n{args}")
-        }
-        _ => tool.to_owned(),
-    }
-}
-
-fn truncate_output(text: &str) -> String {
-    const LIMIT: usize = 4096;
-    if text.len() <= LIMIT {
-        return text.to_owned();
-    }
-    let mut cut = LIMIT;
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}…", &text[..cut])
-}
-
-pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<()> {
+pub(super) async fn run(
+    session: &mut Session,
+    forgot_session: bool,
+    command: Option<(String, bool)>,
+) -> Result<()> {
+    let mut dialogs = dialogs::Dialogs::default();
     if forgot_session {
         if let Some(fallback) = session.fallback.take() {
             session.prompt.text = fallback;
@@ -547,23 +530,14 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
         .await?;
     let mut session_file: Option<String> = None;
     let mut context_window_max: Option<u64> = None;
-    loop {
-        let v = session.read_frame().await?;
-        if v["type"] == "extension_ui_request" {
-            handle_extension_ui(session, &v).await?;
-            continue;
-        }
-        if v["type"] == "response" && v["id"] == "init-state" {
-            if v["success"] == true {
-                let data = &v["data"];
-                session_file = data["sessionFile"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                context_window_max = data["model"]["contextWindow"].as_u64().filter(|&n| n > 0);
-            }
-            break;
-        }
+    let state = dialogs.setup_response(session, "init-state").await?;
+    if state["success"] == true {
+        let data = &state["data"];
+        session_file = data["sessionFile"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        context_window_max = data["model"]["contextWindow"].as_u64().filter(|&n| n > 0);
     }
 
     if session.prompt.text.trim() == "/compact" && session.prompt.files.is_empty() {
@@ -574,18 +548,12 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
             .send(json!({"id": "compact-1", "type": "compact"}))
             .await?;
         loop {
-            let v = session.read_frame().await?;
-            if v["type"] == "extension_ui_request" {
-                handle_extension_ui(session, &v).await?;
-                continue;
-            }
+            let v = dialogs.next(session).await?;
             if v["type"] == "response" && v["id"] == "compact-1" {
                 if v["success"] != true {
                     bail!(
                         "{}",
-                        v["error"]
-                            .as_str()
-                            .unwrap_or("Context compaction failed")
+                        v["error"].as_str().unwrap_or("Context compaction failed")
                     );
                 }
                 let data = &v["data"];
@@ -606,7 +574,30 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
         }
     }
 
-    let text = session.text();
+    // The discovery process runs outside the project and can be stale. Ask
+    // the actual session before wrapping an extension command in instructions.
+    let mut text = session.text();
+    if let Some((raw, known)) = command {
+        session
+            .send(json!({"id":"live-commands","type":"get_commands"}))
+            .await?;
+        let name = raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let response = dialogs.setup_response(session, "live-commands").await?;
+        let commands = response["data"]["commands"].as_array().context(
+            "Pi could not list commands for this checkout. Check the Pi version and retry.",
+        )?;
+        if commands.iter().any(|c| c["name"] == name) {
+            text = raw;
+        } else if known {
+            bail!(
+                "Pi command /{name} is unavailable in this checkout. Refresh the provider and retry."
+            );
+        }
+    }
     let images = load_images(&session.prompt.files).await;
     let mut prompt_cmd = json!({"id": "prompt-1", "type": "prompt", "message": text});
     if !images.is_empty() {
@@ -621,11 +612,10 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
     let mut awaiting_legacy_settle = false;
     let mut last_error: Option<String> = None;
     let mut aborted = false;
-    let mut bash_commands: HashMap<String, String> = HashMap::new();
-    let mut pull_requests: HashMap<String, String> = HashMap::new();
+    let mut tools = ToolCalls::default();
 
     loop {
-        let v = session.read_frame().await?;
+        let v = dialogs.next(session).await?;
         match s(&v["type"]) {
             "response" => match v["id"].as_str() {
                 Some("prompt-1") => {
@@ -673,10 +663,7 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
                 }
                 _ => {
                     if v["command"] == "parse" && v["success"] == false {
-                        bail!(
-                            "{}",
-                            v["error"].as_str().unwrap_or("Pi RPC protocol error")
-                        );
+                        bail!("{}", v["error"].as_str().unwrap_or("Pi RPC protocol error"));
                     }
                 }
             },
@@ -745,8 +732,10 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
                                     usage: Usage {
                                         input,
                                         output,
+                                        reasoning: n(&u["reasoning"]).min(output),
                                         cached,
                                         cache_write,
+                                        cache_write_hour: n(&u["cacheWrite1h"]).min(cache_write),
                                     },
                                     cost_usd: cost,
                                     context_window: (total > 0).then_some(ContextWindow {
@@ -774,9 +763,7 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
                         }
                         _ => {}
                     }
-                    if !session_emitted
-                        && let Some(ref file) = session_file
-                    {
+                    if !session_emitted && let Some(ref file) = session_file {
                         session.emit(Update::Session(file.clone())).await?;
                         session_emitted = true;
                     }
@@ -784,49 +771,24 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
             }
             "tool_execution_start" => {
                 part += 1;
-                let call_id = s(&v["toolCallId"]);
-                let tool = s(&v["toolName"]);
-                let args = &v["args"];
-                if tool == "bash"
-                    && let Some(cmd) = args["command"].as_str()
-                    && !call_id.is_empty()
-                {
-                    bash_commands.insert(call_id.to_owned(), cmd.to_owned());
-                    if pull_creations(cmd) > 0 {
-                        pull_requests.insert(call_id.to_owned(), cmd.to_owned());
-                    }
-                }
-                let key = if call_id.is_empty() {
-                    format!("tool-{part}")
-                } else {
-                    call_id.to_owned()
-                };
-                session
-                    .part(&key, Role::Activity, &format_tool_start(tool, args), false)
+                tools
+                    .start(session, s(&v["toolCallId"]), s(&v["toolName"]), &v["args"])
                     .await?;
             }
             "tool_execution_end" => {
-                let call_id = s(&v["toolCallId"]);
-                let tool = s(&v["toolName"]);
-                let is_error = v["isError"] == true;
-                let output = extract_text(&v["result"]["content"]);
-                if !is_error
-                    && let Some(cmd) = pull_requests.remove(call_id)
-                {
-                    session.created_pulls(&cmd, &output).await;
-                }
-                if tool == "bash"
-                    && let Some(cmd) = bash_commands.remove(call_id)
-                    && !call_id.is_empty()
-                {
-                    let prefix = if is_error { "Failed · " } else { "" };
-                    let text = if output.trim().is_empty() {
-                        format!("{prefix}$ {cmd}")
-                    } else {
-                        format!("{prefix}$ {cmd}\n{}", truncate_output(output.trim_end()))
-                    };
-                    session.part(call_id, Role::Activity, &text, false).await?;
-                }
+                let status = if v["isError"] == true {
+                    ActivityStatus::Failed
+                } else {
+                    ActivityStatus::Completed
+                };
+                tools
+                    .finish(
+                        session,
+                        s(&v["toolCallId"]),
+                        status,
+                        &v["result"]["content"],
+                    )
+                    .await?;
             }
             "compaction_start" => {
                 session
@@ -881,9 +843,6 @@ pub(super) async fn run(session: &mut Session, forgot_session: bool) -> Result<(
                 {
                     last_error = Some(err.to_owned());
                 }
-            }
-            "extension_ui_request" => {
-                handle_extension_ui(session, &v).await?;
             }
             "agent_end" => {
                 if !expects_settled && v["willRetry"] != true {

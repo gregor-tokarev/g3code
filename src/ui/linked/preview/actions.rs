@@ -139,6 +139,7 @@ impl Workspace {
                             text,
                             source: None,
                             pull: Some(url),
+                            ..Default::default()
                         }),
                     );
                     cx.notify();

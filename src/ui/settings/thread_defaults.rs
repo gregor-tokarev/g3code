@@ -431,13 +431,41 @@ impl Workspace {
         self.configured_draft_model(project).is_some()
     }
 
-    pub(in crate::ui) fn selection_for_new_thread(&self, project: Option<Id>) -> Selection {
-        let mut primary = self.default_model(Some(project.unwrap_or_default()));
-        if let Some(recent) = self
-            .configured_draft_model(project)
+    pub(in crate::ui) fn draft_model_seed(&self, project: Option<Id>) -> Option<Selection> {
+        self.configured_draft_model(project)
             .or_else(|| self.conversation_model().cloned())
             .or_else(|| self.last_available_model())
-        {
+            .or_else(|| {
+                // Import and cold launch have no open conversation to inherit
+                // from. Retain the project's last model for its setup prompt
+                // only when there is no usable alternative on this machine.
+                if !self.picker_providers().is_empty() {
+                    return None;
+                }
+                self.state
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        t.project == project
+                            && !t.unsent
+                            && !t.side_chat
+                            && t.delegation.is_none()
+                            && t.section != Section::Archived
+                            && !matches!(t.selection.model.as_str(), "" | "default")
+                            && self.state.providers.iter().any(|p| {
+                                p.name == t.selection.provider
+                                    && self.can_offer_setup(p)
+                                    && Self::setup_needed(p)
+                            })
+                    })
+                    .max_by_key(|t| (t.latest_user_at.unwrap_or(t.updated), t.created_at_ms, t.id))
+                    .map(|t| t.selection.clone())
+            })
+    }
+
+    pub(in crate::ui) fn selection_for_new_thread(&self, project: Option<Id>) -> Selection {
+        let mut primary = self.default_model(Some(project.unwrap_or_default()));
+        if let Some(recent) = self.draft_model_seed(project) {
             primary = Selection {
                 permission: primary.permission,
                 plan: primary.plan,
@@ -526,6 +554,9 @@ impl Workspace {
     // A project default already present on creation seeds the draft. Only
     // automatic drafts without a seed follow later changes to the default.
     pub(in crate::ui) fn refresh_draft_model(&mut self, reset: bool) {
+        if self.has_multiple_models() {
+            return;
+        }
         let Some(thread) = self.current().filter(|t| {
             t.unsent && !t.side_chat && !t.running && self.model_history.follows_default(t.id)
         }) else {
@@ -1221,31 +1252,31 @@ impl Workspace {
                         })))
                     })
                     .when(!focused && choice.selected, |s| {
-                        s.bg(self.fg().opacity(if self.state.options.light {
-                            0.05
-                        } else {
-                            0.07
-                        }))
+                        s.bg(self
+                            .fg()
+                            .opacity(if self.state.options.light { 0.05 } else { 0.07 }))
                     })
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(label)
-                            .when(!choice.detail.is_empty(), |s| {
-                                s.child(
-                                    small()
-                                        .text_color(if self.state.options.light {
-                                            self.dim().opacity(0.8)
-                                        } else {
-                                            self.scheme_color("dim", rgb(0x848484))
-                                        })
-                                        .child(choice.detail.clone()),
-                                )
-                            }),
-                    )
+                    .child(col().flex_1().min_w_0().child(label).when(
+                        !choice.detail.is_empty(),
+                        |s| {
+                            s.child(
+                                small()
+                                    .text_color(if self.state.options.light {
+                                        self.dim().opacity(0.8)
+                                    } else {
+                                        self.scheme_color("dim", rgb(0x848484))
+                                    })
+                                    .child(choice.detail.clone()),
+                            )
+                        },
+                    ))
                     .when(choice.selected, |s| {
-                        s.child(icon("check").size(px(14.)).flex_none().text_color(self.fg()))
+                        s.child(
+                            icon("check")
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(self.fg()),
+                        )
                     }),
                 );
             }
@@ -1352,6 +1383,54 @@ impl Workspace {
         trigger.shadow(self.inset_focus_ring(2.))
     }
 
+    // Compare both explicit and resolved defaults. Two automatic choices
+    // can refer to different models, even with identical client settings.
+    fn mixed_default_models(&self, target: ModelTarget, cx: &App) -> Option<bool> {
+        let ModelTarget::Default(project) = target else {
+            return None;
+        };
+        if self.preferences.this_machine {
+            return None;
+        }
+        let peers = self.other_hosts(cx);
+        if peers.is_empty() {
+            return None;
+        }
+        let key = project.map(|id| self.scope_key(id));
+        let mut automatic = true;
+        let mut mixed = false;
+        let mut first = None;
+        for owner in std::iter::once(self).chain(peers.into_iter().map(|(_, w)| w)) {
+            let scope = if let Some(key) = key {
+                let Some(id) = owner.project_for_scope(key) else {
+                    continue;
+                };
+                Some(id)
+            } else {
+                None
+            };
+            let normalize = |mut selection: Selection| {
+                selection.permission = Permission::Supervised;
+                selection.plan = false;
+                selection
+            };
+            let stored = owner
+                .stored_model(ModelTarget::Default(scope))
+                .or_else(|| scope.and_then(|_| owner.stored_model(ModelTarget::Default(None))))
+                .map(normalize);
+            automatic &= stored.is_none();
+            let effective = (!owner.picker_providers().is_empty())
+                .then(|| normalize(owner.default_model(scope)));
+            let pair = (stored, effective);
+            if let Some(prev) = &first {
+                mixed |= prev != &pair;
+            } else {
+                first = Some(pair);
+            }
+        }
+        mixed.then_some(automatic)
+    }
+
     fn model_row(
         &self,
         target: ModelTarget,
@@ -1366,6 +1445,7 @@ impl Workspace {
             _ => self.stored_model(target),
         };
         let stored = model(target);
+        let mixed = self.mixed_default_models(target, cx);
         let explicit = match target {
             ModelTarget::Default(project) => self.edited_thread_value(MODEL, project).is_some(),
             _ => stored.is_some(),
@@ -1476,7 +1556,15 @@ impl Workspace {
                     self.with_hint(span, id, hint, true, cx)
                 })
         };
-        if usable.is_empty()
+        if let Some(automatic) = mixed {
+            let text = if automatic {
+                "Automatic (mixed)"
+            } else {
+                "Mixed"
+            };
+            control = control
+                .child(button.child(trigger_text(text.into(), "Select a shared model".into())));
+        } else if usable.is_empty()
             && !explicit
             && !inherited
             && !(title
@@ -1567,7 +1655,16 @@ impl Workspace {
                 format!("{name} is turned off.")
             }
         });
-        let note = if matches!(target, ModelTarget::Default(_)) {
+        let note = if let Some(automatic) = mixed {
+            Some(format!(
+                "{} differ. Select one environment or choose a shared model to edit effort.",
+                if automatic {
+                    "Automatic defaults"
+                } else {
+                    "Defaults"
+                }
+            ))
+        } else if matches!(target, ModelTarget::Default(_)) {
             self.override_note(MODEL).or(note)
         } else {
             note

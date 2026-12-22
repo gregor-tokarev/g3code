@@ -1,12 +1,14 @@
 mod actions;
 mod app_menu;
 mod backdrop;
+mod broadcast;
 mod chat;
 mod chrome;
 mod composer;
 mod find;
 mod github_prompt;
 mod host_pressure;
+mod host_requests;
 mod inbox;
 mod linked;
 #[cfg(target_os = "linux")]
@@ -15,7 +17,12 @@ mod locale;
 mod math;
 mod menus;
 mod model_history;
+mod multiple_models;
+mod navigation;
+mod notifications;
 mod panels;
+mod popout;
+mod prompt_links;
 mod scale;
 mod settings;
 mod shortcuts;
@@ -41,8 +48,9 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use scale::{px, raw_px, unscale_px};
 use panels::Panel;
+use scale::{px, raw_px, unscale_px};
+use sidebar::groups::{GroupAction, GroupMenu};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -58,11 +66,13 @@ fn canonicalize_startup_path(
         || path
             .as_deref()
             .and_then(|p| p.to_str())
-            .is_some_and(|p| p.starts_with("g3code://"))
+            .is_some_and(|p| p.starts_with("g3code://") || prompt_links::recognizes(p))
     {
         Ok(path)
     } else {
-        path.map(|p| p.canonicalize()).transpose().map_err(Into::into)
+        path.map(|p| p.canonicalize())
+            .transpose()
+            .map_err(Into::into)
     }
 }
 
@@ -85,12 +95,6 @@ fn init_app(cx: &mut App) {
         std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-600.ttf")),
         std::borrow::Cow::Borrowed(include_bytes!("../../assets/Inter-700.ttf")),
     ]);
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
-    })
-    .detach();
 }
 
 pub fn launch(client: Client, path: Option<PathBuf>) -> anyhow::Result<()> {
@@ -132,22 +136,24 @@ pub fn launch_pending(
 
 // Launch Services can deliver a URL before the first window exists.
 struct ThreadLinks {
-    rx: async_channel::Receiver<Id>,
+    rx: async_channel::Receiver<String>,
     #[cfg(target_os = "linux")]
-    tx: async_channel::Sender<Id>,
+    tx: async_channel::Sender<String>,
 }
 
 fn application() -> (Application, ThreadLinks) {
-    let app = kit::application().with_assets(ChromeAssets);
-    let (tx, rx) = async_channel::unbounded();
+    let app = kit::application()
+        .with_assets(ChromeAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    let (tx, rx) = async_channel::bounded(32);
     let links = ThreadLinks {
         rx,
         #[cfg(target_os = "linux")]
         tx: tx.clone(),
     };
     app.on_open_urls(move |urls| {
-        for id in urls.iter().filter_map(|url| composer::thread::link_id(url)) {
-            let _ = tx.try_send(id);
+        for url in urls.into_iter().filter(|url| prompt_links::recognizes(url)) {
+            let _ = tx.try_send(url);
         }
     });
     (app, links)
@@ -192,10 +198,18 @@ fn open_workspace(
             cx.update(|cx| {
                 cx.activate(true);
                 cx.spawn(async move |cx| {
-                    while let Ok(id) = links.rx.recv().await {
+                    while let Ok(url) = links.rx.recv().await {
                         if handle
                             .update(cx, |_, window, cx| {
-                                settings::Desktop::open_link(id, window, cx)
+                                if let Some(id) = composer::thread::link_id(&url) {
+                                    settings::Desktop::open_link(id, window, cx);
+                                } else {
+                                    cx.activate(true);
+                                    window.activate_window();
+                                    settings::Desktop::foreground(cx).update(cx, |ws, cx| {
+                                        ws.act(Act::OpenLink(url), window, cx)
+                                    });
+                                }
                             })
                             .is_err()
                         {
@@ -257,15 +271,14 @@ impl ComposerTextSummary {
         let content_height = state.content_height_f64();
         let content_height_px = content_height.round() as i32;
         let max_height = f64::from(prompt_size * 1.625 * 8. * scale::current());
-        let height_tier = if value.lines().nth(8).is_some()
-            || (!is_empty && content_height > max_height)
-        {
-            2
-        } else if value.lines().nth(2).is_some() {
-            1
-        } else {
-            0
-        };
+        let height_tier =
+            if value.lines().nth(8).is_some() || (!is_empty && content_height > max_height) {
+                2
+            } else if value.lines().nth(2).is_some() {
+                1
+            } else {
+                0
+            };
         let slash_text = starts_slash.then(|| value.clone());
         Self {
             is_empty,
@@ -385,15 +398,28 @@ struct LocalDraft {
     text: String,
     saving: Option<u64>,
 }
+#[derive(Default)]
 struct InitialDraft {
+    link: Option<prompt_links::Details>,
+    playbook: Option<PathBuf>,
     pull: Option<String>,
     text: String,
-    source: Option<(EntityId, Id)>,
+    source: Option<(EntityId, Id, DraftContents)>,
+}
+struct DraftContents {
+    text: String,
+    playbook: Option<PathBuf>,
+}
+impl DraftContents {
+    fn matches(&self, thread: &Thread) -> bool {
+        thread.draft == self.text && thread.draft_files == self.playbook.as_slice()
+    }
 }
 struct DraftTransfer {
     source: EntityId,
     original: Id,
-    expected: String,
+    previous: DraftContents,
+    expected: DraftContents,
 }
 struct ReviewRequest {
     repository: Option<PathBuf>,
@@ -403,6 +429,9 @@ struct ReviewRequest {
 
 struct Workspace {
     host_id: EntityId,
+    popout: Option<popout::Origin>,
+    popouts: popout::Windows,
+    environment_key: String,
     device_theme: settings::DeviceTheme,
     thread_defaults: settings::ThreadDefaults,
     host_theme: settings::HostTheme,
@@ -413,8 +442,13 @@ struct Workspace {
     maximized: bool,
     hint: Option<HoverHint>,
     thread_hint: sidebar::ThreadHint,
+    device_sidebar: sidebar::device::DeviceSidebar,
+    host_sidebar: sidebar::device::SidebarOptions,
+    group_dialog: sidebar::groups::GroupDialog,
     thread_selection: sidebar::selection::Selection,
+    recent_threads: sidebar::recent::RecentThreads,
     thread_drag: Option<sidebar::ThreadDrag>,
+    attachment_transfers: composer::AttachmentTransfers,
     settled_page: Option<(Vec<Id>, usize)>,
     media: Option<chat::MediaPreview>,
     removing_image: Option<composer::ImageRemoval>,
@@ -428,21 +462,29 @@ struct Workspace {
     pull_preview: Option<linked::PullPreview>,
     branch_pull: Option<linked::BranchPull>,
     pr_checkout: Option<(u64, String)>,
+    link_checkout: Option<prompt_links::PullRequest>,
     change_draft: Option<menus::ChangeDraft>,
     push_review: Option<menus::PushReview>,
     pull_avatars: HashMap<String, Option<std::sync::Arc<Image>>>,
     preferences: settings::SettingsState,
     binding_file: shortcuts::file::BindingFile,
     model_picker: menus::ModelPickerState,
+    multiple_models: HashMap<Id, multiple_models::Choices>,
+    parked_worktrees: HashMap<Id, WorktreePlan>,
     folders: menus::FolderBrowser,
     custom_snooze: menus::CustomSnooze,
     move_thread: menus::MoveThread,
+    transfer: menus::TransferDialog,
+    routed_moves: HashMap<u64, WeakEntity<Self>>,
+    sidebar_requests: HashSet<u64>,
+    host_requests: host_requests::Requests,
     project_sources: menus::ProjectSources,
+    project_return: Option<settings::ProjectReturn>,
     back_menu: Vec<(Menu, String)>,
     after_new: Option<(Id, InitialDraft)>,
     creating: HashMap<u64, (Id, Option<Option<Id>>)>,
     transfers: HashMap<u64, DraftTransfer>,
-    retire_drafts: HashMap<Id, String>,
+    retire_drafts: HashMap<Id, DraftContents>,
     retiring_drafts: HashMap<u64, Id>,
     panel_state: panels::PanelState,
     terminal_state: terminal::TerminalState,
@@ -475,8 +517,7 @@ struct Workspace {
     // Only reuse drafts opened by this window.
     project_drafts: HashMap<Option<Id>, Id>,
     // None records the home page when there are no projects.
-    back: Vec<Option<Id>>,
-    forward: Vec<Option<Id>>,
+    navigation: navigation::History,
     messages: Vec<Message>,
     expanded: HashSet<Id>,
     expanded_prompts: HashSet<Id>,
@@ -484,6 +525,8 @@ struct Workspace {
     prompt_preview: Option<Id>,
     copied_messages: HashMap<(Id, &'static str), Task<()>>,
     questions: HashMap<Id, Question>,
+    answer_drafts: HashMap<Id, chat::AnswerDraft>,
+    expanded_statuses: HashSet<Id>,
     attachments: HashMap<Id, Vec<PathBuf>>,
     selection: Selection,
     side_choices: HashMap<Id, Selection>,
@@ -492,6 +535,7 @@ struct Workspace {
     query: Entity<InputState>,
     thread_search: thread_search::ThreadSearch,
     renaming: Option<(Id, bool)>,
+    rename_host: Option<EntityId>,
     rename_input: Entity<InputState>,
     title_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     settings_search: Entity<InputState>,
@@ -572,15 +616,13 @@ struct Workspace {
     timeline: ScrollHandle,
     timeline_layout: std::cell::Cell<Option<chat::TimelineLayout>>,
     sidebar_pane: Option<RetainedPaneHandle>,
-    timeline_pane: std::cell::RefCell<
-        Option<(RetainedPaneHandle, std::rc::Rc<std::cell::Cell<(f32, f32)>>)>,
-    >,
+    timeline_pane:
+        std::cell::RefCell<Option<(RetainedPaneHandle, std::rc::Rc<std::cell::Cell<(f32, f32)>>)>>,
     diff_scroll: ScrollHandle,
     recording: Option<shortcuts::BindingId>,
     highlight: Option<Id>,
     highlight_line: Option<usize>,
     review_line: Option<String>,
-    project_warning: Option<ProjectWarning>,
     toast: Option<String>,
     scale_hint: Option<Task<()>>,
     draft_generation: u64,
@@ -588,6 +630,10 @@ struct Workspace {
     quit_key: Option<actions::QuitPress>,
     closing: Option<PendingClose>,
     disconnected: bool,
+    access_revoked: bool,
+    disconnect_available: bool,
+    disconnect_delay: Option<Task<()>>,
+    resume_thread: Option<(Id, Id)>,
 }
 
 impl Workspace {
@@ -595,6 +641,7 @@ impl Workspace {
         mut client: Client,
         foreground: bool,
         path: Option<PathBuf>,
+        popout: Option<popout::Origin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -658,6 +705,9 @@ impl Workspace {
         cx.observe_window_activation(window, |this, window, cx| {
             this.github_prompt.activity();
             if !window.is_window_active() {
+                if this.recent_threads.cancel() {
+                    cx.notify();
+                }
                 if this.thread_drag.take().is_some() {
                     cx.notify();
                 }
@@ -748,115 +798,121 @@ impl Workspace {
         let composer_ws = cx.weak_entity();
         let draft_timer: std::rc::Rc<std::cell::RefCell<Option<Task<()>>>> = Default::default();
         window
-            .subscribe(&composer, cx, move |_composer, event: &InputEvent, win, cx| {
-                let Some(ws_entity) = composer_ws.upgrade() else {
-                    return;
-                };
-                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
-                    if win.viewport_size().width < px(640.) {
-                        ws_entity.update(cx, |_, cx| cx.notify());
+            .subscribe(
+                &composer,
+                cx,
+                move |_composer, event: &InputEvent, win, cx| {
+                    let Some(ws_entity) = composer_ws.upgrade() else {
+                        return;
+                    };
+                    if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                        if win.viewport_size().width < px(640.) {
+                            ws_entity.update(cx, |_, cx| cx.notify());
+                        }
+                        return;
                     }
-                    return;
-                }
-                if !matches!(event, InputEvent::Change) {
-                    return;
-                }
-                let generation = ws_entity.update(cx, |this, cx| {
-                    let prompt_size = this
-                        .preference("prompt-size", "14")
-                        .parse::<f32>()
-                        .unwrap_or(14.)
-                        .clamp(10., 28.);
-                    let input = this.composer.read(cx);
-                    let next = ComposerTextSummary::from_state(input, prompt_size);
-                    let value = input.value();
-                    let can_fast = next == this.composer_text_state
-                        && this.recall == 0
-                        && this.completion.is_none()
-                        && this.completion_dismissed.is_none()
-                        && this.review_preview.is_none()
-                        && this.model_preview.is_none()
-                        && this.skill_preview.is_none()
-                        && this.stash_drawer.open.is_none()
-                        && !value.contains(['@', '#', '/'])
-                        && !composer::trigger::has_symbol(&value)
-                        && !(this.sidebar
-                            && this.selected_draft_preview.is_none()
-                            && this.current().is_some_and(|t| t.unsent));
-                    if can_fast
-                        && let Some(id) = this.selected
-                        && !this.replies.contains_key(&id)
-                    {
-                        this.edited_draft(cx);
-                        return this.draft_generation;
+                    if !matches!(event, InputEvent::Change) {
+                        return;
                     }
-                    let prev_recall = this.recall;
-                    let had_completion = this.completion.is_some();
-                    let had_stash = this.stash_drawer.open.is_some();
-                    let had_preview = this.review_preview.is_some()
-                        || this.model_preview.is_some()
-                        || this.skill_preview.is_some();
-                    if (next.height_tier != this.composer_text_state.height_tier
-                        || next.content_height_px != this.composer_text_state.content_height_px
-                        || next.has_newline != this.composer_text_state.has_newline
-                        || next.code_only != this.composer_text_state.code_only)
-                        && this.near_bottom()
-                        && !this.finding_thread()
-                    {
-                        this.timeline.scroll_to_bottom();
-                    }
-                    let prev_unsent_preview = (this.sidebar && this.selected_draft_preview.is_none())
+                    let generation = ws_entity.update(cx, |this, cx| {
+                        let prompt_size = this
+                            .preference("prompt-size", "14")
+                            .parse::<f32>()
+                            .unwrap_or(14.)
+                            .clamp(10., 28.);
+                        let input = this.composer.read(cx);
+                        let next = ComposerTextSummary::from_state(input, prompt_size);
+                        let value = input.value();
+                        let can_fast = next == this.composer_text_state
+                            && this.recall == 0
+                            && this.completion.is_none()
+                            && this.completion_dismissed.is_none()
+                            && this.review_preview.is_none()
+                            && this.model_preview.is_none()
+                            && this.skill_preview.is_none()
+                            && this.stash_drawer.open.is_none()
+                            && !value.contains(['@', '#', '/'])
+                            && !composer::trigger::has_symbol(&value)
+                            && !(this.sidebar
+                                && this.selected_draft_preview.is_none()
+                                && this.current().is_some_and(|t| t.unsent));
+                        if can_fast
+                            && let Some(id) = this.selected
+                            && !this.replies.contains_key(&id)
+                        {
+                            this.edited_draft(cx);
+                            return this.draft_generation;
+                        }
+                        let prev_recall = this.recall;
+                        let had_completion = this.completion.is_some();
+                        let had_stash = this.stash_drawer.open.is_some();
+                        let had_preview = this.review_preview.is_some()
+                            || this.model_preview.is_some()
+                            || this.skill_preview.is_some();
+                        if (next.height_tier != this.composer_text_state.height_tier
+                            || next.content_height_px != this.composer_text_state.content_height_px
+                            || next.has_newline != this.composer_text_state.has_newline
+                            || next.code_only != this.composer_text_state.code_only)
+                            && this.near_bottom()
+                            && !this.finding_thread()
+                        {
+                            this.timeline.scroll_to_bottom();
+                        }
+                        let prev_unsent_preview = (this.sidebar
+                            && this.selected_draft_preview.is_none())
                         .then(|| {
                             this.current()
                                 .filter(|t| t.unsent)
                                 .and_then(|t| this.draft_preview(t))
                         })
                         .flatten();
-                    if this.recall > 0
-                        && this
-                            .messages
-                            .iter()
-                            .rev()
-                            .filter(|m| {
-                                matches!(m.role, api::Role::User) && m.resumed_from.is_none()
-                            })
-                            .nth(this.recall - 1)
-                            .is_none_or(|m| m.text != this.composer.read(cx).value().as_ref())
-                    {
-                        this.recall = 0;
-                    }
-                    this.suggest(true, cx);
-                    this.edited_draft(cx);
-                    let generation = this.draft_generation;
-                    let prev = std::mem::replace(&mut this.composer_text_state, next);
-                    let unsent_preview_changed = this.sidebar
-                        && this.selected_draft_preview.is_none()
-                        && this.current().is_some_and(|t| t.unsent)
-                        && prev_unsent_preview != this.current().and_then(|t| this.draft_preview(t));
-                    if prev != this.composer_text_state
-                        || had_completion
-                        || this.completion.is_some()
-                        || had_stash
-                        || had_preview
-                        || this.recall != prev_recall
-                        || unsent_preview_changed
-                    {
-                        cx.notify();
-                    }
-                    generation
-                });
-                let weak = composer_ws.clone();
-                *draft_timer.borrow_mut() = Some(win.spawn(cx, async move |cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(400))
-                        .await;
-                    let _ = weak.update(cx, |this, _| {
-                        if this.draft_generation == generation {
-                            this.save_draft();
+                        if this.recall > 0
+                            && this
+                                .messages
+                                .iter()
+                                .rev()
+                                .filter(|m| {
+                                    matches!(m.role, api::Role::User) && m.resumed_from.is_none()
+                                })
+                                .nth(this.recall - 1)
+                                .is_none_or(|m| m.text != this.composer.read(cx).value().as_ref())
+                        {
+                            this.recall = 0;
                         }
+                        this.suggest(true, cx);
+                        this.edited_draft(cx);
+                        let generation = this.draft_generation;
+                        let prev = std::mem::replace(&mut this.composer_text_state, next);
+                        let unsent_preview_changed = this.sidebar
+                            && this.selected_draft_preview.is_none()
+                            && this.current().is_some_and(|t| t.unsent)
+                            && prev_unsent_preview
+                                != this.current().and_then(|t| this.draft_preview(t));
+                        if prev != this.composer_text_state
+                            || had_completion
+                            || this.completion.is_some()
+                            || had_stash
+                            || had_preview
+                            || this.recall != prev_recall
+                            || unsent_preview_changed
+                        {
+                            cx.notify();
+                        }
+                        generation
                     });
-                }));
-            })
+                    let weak = composer_ws.clone();
+                    *draft_timer.borrow_mut() = Some(win.spawn(cx, async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(400))
+                            .await;
+                        let _ = weak.update(cx, |this, _| {
+                            if this.draft_generation == generation {
+                                this.save_draft();
+                            }
+                        });
+                    }));
+                },
+            )
             .detach();
         cx.spawn_in(window, async move |weak, cx| {
             let mut minute = now() / 60;
@@ -867,10 +923,17 @@ impl Workspace {
                 let minute_changed = next_minute != minute;
                 minute = next_minute;
                 let Ok(next_delay) = weak.update_in(cx, |this, window, cx| {
-                    if this.client.chooser || !this.is_foreground(cx) {
+                    let foreground = !this.client.chooser && this.is_foreground(cx);
+                    let balancing = this.balance_polling(cx);
+                    if foreground || balancing {
+                        this.poll_host_load(window, balancing);
+                    }
+                    if !foreground {
                         return std::time::Duration::from_secs(5);
                     }
-                    this.poll_resources(window);
+                    if balancing && this.retry_draft_routing(window, cx) {
+                        return std::time::Duration::from_secs(5);
+                    }
                     this.refresh_visible_git(window, cx);
                     this.poll_turn_review(window);
                     if this.loaded && this.poll_keybindings() {
@@ -931,7 +994,9 @@ impl Workspace {
         } else {
             None
         };
-        let initial = (!client.chooser)
+        // A pop-out's snapshot must follow any draft writes already queued
+        // on the main connection, even on an embedded server.
+        let initial = (!client.chooser && popout.is_none())
             .then(|| {
                 client
                     .local
@@ -945,15 +1010,19 @@ impl Workspace {
         let rx = client.rx.clone();
         cx.spawn_in(window, async move |weak, cx| {
             while let Ok(event) = rx.recv().await {
+                let mut delayed = Vec::new();
                 if weak
                     .update_in(cx, |this, window, cx| {
                         let previous = (!this.is_foreground(cx)).then(|| window.focused(cx));
-                        let mut changed = this.receive(event, window, cx);
+                        let mut changed = this.receive(event, &mut delayed, window, cx);
                         for _ in 0..63 {
+                            if !delayed.is_empty() {
+                                break;
+                            }
                             let Ok(event) = rx.try_recv() else {
                                 break;
                             };
-                            changed |= this.receive(event, window, cx);
+                            changed |= this.receive(event, &mut delayed, window, cx);
                         }
                         if !this.is_foreground(cx) {
                             if let Some(Some(focus)) = previous
@@ -973,6 +1042,11 @@ impl Workspace {
                 {
                     break;
                 }
+                // Backpressure outside the GPUI update. Deliver the entire
+                // event in order before reading more from the shared socket.
+                for (sender, event) in delayed {
+                    let _ = sender.send(event).await;
+                }
             }
         })
         .detach();
@@ -981,9 +1055,14 @@ impl Workspace {
         let state = api::Snapshot::default();
         let mut ws = Self {
             host_id: cx.entity_id(),
+            sidebar: popout.is_none(),
+            popout,
+            popouts: Default::default(),
+            environment_key: client.environment_key(),
             device_theme,
             thread_defaults: cx.global::<settings::ThreadDefaults>().clone(),
             host_theme: Default::default(),
+            host_sidebar: Default::default(),
             catalog: locale::Catalog::default(),
             github_prompt: github_prompt::Prompt::new(&client),
             resources: host_pressure::ResourceState::load(&client, cx),
@@ -1002,23 +1081,35 @@ impl Workspace {
             pull_preview: None,
             branch_pull: None,
             pr_checkout: None,
+            link_checkout: None,
             change_draft: None,
             push_review: None,
             pull_avatars: Default::default(),
             preferences: Default::default(),
             binding_file: Default::default(),
             model_picker: Default::default(),
+            multiple_models: HashMap::new(),
+            parked_worktrees: HashMap::new(),
             folders: Default::default(),
             custom_snooze: Default::default(),
             move_thread: Default::default(),
+            transfer: Default::default(),
+            routed_moves: Default::default(),
+            sidebar_requests: Default::default(),
+            host_requests: Default::default(),
             project_sources: Default::default(),
+            project_return: None,
             back_menu: Vec::new(),
             backdrop: backdrop::Backdrop::new(window),
             maximized: window.is_maximized(),
             hint: None,
             thread_hint: Default::default(),
+            device_sidebar: cx.global::<sidebar::device::DeviceSidebar>().clone(),
+            group_dialog: Default::default(),
             thread_selection: Default::default(),
+            recent_threads: Default::default(),
             thread_drag: None,
+            attachment_transfers: Default::default(),
             settled_page: None,
             after_new: None,
             creating: HashMap::new(),
@@ -1051,8 +1142,7 @@ impl Workspace {
             selected: None,
             pending: None,
             project_drafts: HashMap::new(),
-            back: vec![],
-            forward: vec![],
+            navigation: Default::default(),
             messages: vec![],
             expanded: HashSet::new(),
             expanded_prompts: HashSet::new(),
@@ -1060,12 +1150,15 @@ impl Workspace {
             prompt_preview: None,
             copied_messages: HashMap::new(),
             questions: HashMap::new(),
+            answer_drafts: HashMap::new(),
+            expanded_statuses: HashSet::new(),
             attachments: HashMap::new(),
             selection: Default::default(),
             composer,
             query,
             thread_search,
             renaming: None,
+            rename_host: None,
             rename_input,
             title_bounds: Default::default(),
             settings_search,
@@ -1083,13 +1176,12 @@ impl Workspace {
             palette_search: Default::default(),
             settings: None,
             welcome: false,
-            sidebar: true,
             sidebar_drawer: false,
             sidebar_width,
             title_press: None,
             resizing: false,
             folded: HashSet::new(),
-            thread_undo: Default::default(),
+            thread_undo: sidebar::undo::ThreadUndo::for_window(cx),
             project_filter: Vec::new(),
             picker_projects: Vec::new(),
             composer_bounds: Default::default(),
@@ -1151,7 +1243,6 @@ impl Workspace {
             highlight: None,
             highlight_line: None,
             review_line: None,
-            project_warning: None,
             toast: None,
             scale_hint: None,
             draft_generation: 0,
@@ -1159,7 +1250,15 @@ impl Workspace {
             quit_key: None,
             closing: None,
             disconnected: false,
+            access_revoked: false,
+            disconnect_available: false,
+            disconnect_delay: None,
+            resume_thread: None,
         };
+        if ws.popout.is_some() {
+            ws.model_history.for_window();
+            ws.recovered_drafts = true;
+        }
         if let Some((snapshot, preloaded_history)) = initial {
             ws.apply_snapshot(
                 snapshot,
@@ -1188,6 +1287,20 @@ impl Workspace {
     }
 
     fn request(&mut self, req: Request) {
+        use g3_server::transport::pairing::Scope;
+        // Navigation refreshes these in the background. A restricted
+        // connection may have neither file nor terminal access.
+        if matches!(req, Request::Terminals(_)) && !self.has_scope(Scope::TerminalRead)
+            || matches!(
+                req,
+                Request::Workspace(_, WorkspaceAction::Status)
+                    | Request::RefreshProjectFile(_)
+                    | Request::ProjectSources
+                    | Request::SourceTools
+            ) && !self.has_scope(Scope::Read)
+        {
+            return;
+        }
         if let Err(e) = self.client.send(req) {
             self.toast = Some(format!("Cannot contact the server. {e}"));
         }
@@ -1245,6 +1358,10 @@ impl Workspace {
         }
     }
     fn files_changed(&mut self, id: Id, cx: &App) {
+        if self.answer_drafts.contains_key(&id) {
+            self.draft_generation += 1;
+            return;
+        }
         if self
             .selected
             .is_some_and(|thread| self.queue_owner(thread) == id)
@@ -1273,7 +1390,7 @@ impl Workspace {
         self.save_draft_for(id);
     }
     fn add_file(&mut self, id: Id, path: PathBuf, cx: &App) {
-        let thread = self.queue.thread(id).unwrap_or(id);
+        let thread = self.draft_thread(id);
         let Some(thread) = self.state.threads.iter().find(|t| t.id == thread) else {
             // The originating queued editor or thread closed while the file picker was open.
             return;
@@ -1302,7 +1419,9 @@ impl Workspace {
             self.drafts.remove(&id);
             return;
         }
-        if self.disconnected || self.submissions.values().any(|s| s.0 == id) {
+        if (self.disconnected && self.can_operate_threads())
+            || self.submissions.values().any(|s| s.0 == id)
+        {
             return;
         }
         if let Some(d) = self.drafts.get_mut(&id)
@@ -1324,7 +1443,9 @@ impl Workspace {
         self.clear_workspace(id, removed, false, cx);
     }
     fn clear_workspace(&mut self, id: Id, removed: bool, keep_terminal: bool, cx: &App) {
+        self.parked_worktrees.remove(&id);
         if removed {
+            self.multiple_models.remove(&id);
             self.thread_selection.remove(id);
             self.preserve_queue_edit(id, cx);
         }
@@ -1393,7 +1514,7 @@ impl Workspace {
             self.consoles.retain(|term| term.thread != id);
         }
         if removed {
-            self.questions.remove(&id);
+            self.forget_question(id);
         }
         if self.selected == Some(id) {
             self.pull_preview = None;
@@ -1419,7 +1540,7 @@ impl Workspace {
                 self.console = None;
             }
             self.status = Default::default();
-        self.status_loaded = false;
+            self.status_loaded = false;
             if removed {
                 self.selected = None;
                 self.messages.clear();
@@ -1429,11 +1550,46 @@ impl Workspace {
     fn receive(
         &mut self,
         reply: g3_server::transport::Reply,
+        delayed: &mut Vec<popout::Delivery>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let reply = if self.popout.is_none() {
+            let Some(reply) = self.popouts.forward(reply, &self.state, delayed) else {
+                return false;
+            };
+            reply
+        } else {
+            reply
+        };
         let mut event = reply.event;
+        self.receive_answer(reply.serial, &event);
+        if self.receive_reader(reply.serial, &mut event) {
+            return true;
+        }
+        if self.receive_skill_text(reply.serial, &event, window, cx) {
+            return true;
+        }
+        if matches!(event, api::Event::Disconnected(_)) {
+            self.attachment_transfers.disconnected();
+        }
+        if self.host_requests.receive(reply.serial, &mut event) {
+            return false;
+        }
         if let Some(serial) = reply.serial {
+            if self.sidebar_requests.remove(&serial)
+                && let api::Event::Error(reason) = &event
+                && !self.is_foreground(cx)
+            {
+                let label = format!("{} · {reason}", self.desktop_host_name(cx));
+                settings::Desktop::foreground(cx).update(cx, |view, cx| {
+                    view.toast = Some(label);
+                    cx.notify();
+                });
+            }
+            if self.linked_checkout_reply(serial, &event, cx) {
+                return true;
+            }
             if let Some((_, url)) = self.pr_checkout.take_if(|(key, _)| *key == serial) {
                 let still_viewing = self
                     .inbox
@@ -1461,13 +1617,15 @@ impl Workspace {
             {
                 self.pending.take_if(|pending| *pending == id);
                 self.after_new.take_if(|(draft, ..)| *draft == id);
+                self.model_history.clear_draft(id);
+                self.project_drafts.retain(|_, draft| *draft != id);
                 self.fail_pending_host_switch(Some(id), reason.clone(), window, cx);
             }
             if self.retiring_drafts.remove(&serial).is_some() {
                 self.refresh_foreground(cx);
             }
             if let Some(moved) = self.transfers.remove(&serial) {
-                if matches!(&event, api::Event::Thread(t) if t.draft == moved.expected) {
+                if matches!(&event, api::Event::Thread(t) if moved.expected.matches(t)) {
                     self.finish_host_transfer(moved, window, cx);
                 } else {
                     self.refresh_foreground(cx);
@@ -1481,18 +1639,12 @@ impl Workspace {
             return true;
         }
         self.queue_response(reply.serial, &event, window, cx);
-        if self.palette_search.receive(
-            reply.serial,
-            &event,
-            &self.state.threads,
-            &self.thread_search,
-        ) || self
-            .thread_search
-            .receive(reply.serial, &event, &self.state.threads)
-        {
+        if self.receive_message_search(reply.serial, &event, cx) {
             return true;
         }
-        if self.move_thread_reply(reply.serial, &event, window, cx) {
+        if self.transfer_reply(reply.serial, &event, window, cx)
+            || self.move_thread_reply(reply.serial, &event, window, cx)
+        {
             return true;
         }
         // A listing for a previously shown root can arrive while another
@@ -1517,7 +1669,7 @@ impl Workspace {
         if restoring == Some(false) {
             return false;
         }
-        let file_mode = match self.file_open_reply(reply.serial, &mut event) {
+        let file_mode = match self.file_open_reply(reply.serial, &mut event, cx) {
             panels::FileOpenReply::Proceed(mode) => mode,
             panels::FileOpenReply::Handled => return true,
             panels::FileOpenReply::Ignore => return false,
@@ -1534,9 +1686,6 @@ impl Workspace {
             return true;
         }
         if self.discovery_reply(reply.serial, &event, window, cx) {
-            return true;
-        }
-        if self.prices_response(reply.serial, &event, window, cx) {
             return true;
         }
         self.cleanup_response(reply.serial, &event);
@@ -1628,12 +1777,18 @@ impl Workspace {
                     if self
                         .retire_drafts
                         .get(&id)
-                        .is_some_and(|expected| expected == &d.text)
+                        .is_some_and(|expected| expected.text == d.text)
                         && let Some(expected) = self.retire_drafts.remove(&id)
                     {
                         self.retire_transferred_draft(id, expected, window, cx);
                     }
                 }
+            }
+            if let Some(id) = self.popouts.waiting.remove(&serial)
+                && !self.drafts.contains_key(&id)
+                && matches!(&event,api::Event::Thread(t) if t.id==id)
+            {
+                self.pop_out(id, window, cx);
             }
             if let Some(pending) = self.closing.take_if(|p| p.serial == serial)
                 && pending.generation == self.draft_generation
@@ -1649,13 +1804,17 @@ impl Workspace {
                 })
             {
                 // The reply can overtake a scheduled turn's broadcast.
-                let started = !matches!(
-                    self.client.endpoint,
-                    Some(crate::client::Endpoint::Direct(_))
-                ) && snapshot.threads.iter().any(|thread| thread.running);
+                let started = self.popout.is_none()
+                    && !matches!(
+                        self.client.endpoint,
+                        Some(crate::client::Endpoint::Direct(_))
+                    )
+                    && snapshot.threads.iter().any(|thread| thread.running);
                 if !pending.confirmed_running && (started || self.desktop_running_agents(cx)) {
                     self.show_menu(
-                        Menu::ConfirmQuit { restart: pending.restart },
+                        Menu::ConfirmQuit {
+                            restart: pending.restart,
+                        },
                         window,
                         cx,
                     );
@@ -1669,12 +1828,23 @@ impl Workspace {
         if let Some(serial) = reply.serial
             && let Some((id, text, files, background)) = self.submissions.remove(&serial)
         {
-            if !matches!(background, actions::AfterSend::Store)
+            if let actions::AfterSend::Backup(reason) = &background {
+                if let api::Event::Error(message) = &event {
+                    self.keep_failed_prompt(id, &text, &files, message);
+                    event = api::Event::Ok;
+                } else {
+                    self.pulse_stash(id, cx);
+                    self.toast = Some(format!("{reason} Saved the failed prompt in the stash."));
+                }
+            } else if !matches!(background, actions::AfterSend::Store)
                 && !matches!(event, api::Event::Error(_) | api::Event::Disconnected(_))
             {
                 self.github_prompt.sent();
             }
             self.setting_up.remove(&id);
+            if let actions::AfterSend::Models(submitted) = &background {
+                self.finish_model_batch(id, submitted, &text, &files, &mut event, cx);
+            }
             // The visible draft is already the *next* prompt. An acknowledgement
             // must leave it intact, even when it repeats the same text or files.
             if matches!(event, api::Event::Error(_)) {
@@ -1703,6 +1873,12 @@ impl Workspace {
                 }
                 if !self.state.threads.iter().any(|t| t.id == id) {
                     self.detach_workspace(id, true, cx);
+                } else if self.selected == Some(id)
+                    && self.has_scope(g3_server::transport::pairing::Scope::Read)
+                    && matches!(&event,api::Event::Error(error) if error=="Workspace folder is missing")
+                {
+                    self.request(Request::Workspace(id, WorkspaceAction::Status));
+                    event = api::Event::Ok;
                 }
             } else if self.selected == Some(id) {
                 self.timeline.scroll_to_bottom();
@@ -1713,7 +1889,14 @@ impl Workspace {
                         actions::AfterSend::New => {
                             self.new_thread(self.current().and_then(|t| t.project), window, cx)
                         }
-                        actions::AfterSend::Next(next)
+                        actions::AfterSend::RepeatWorkspace { plan, checkout } => {
+                            let project = self.current().and_then(|t| t.project);
+                            self.create_configured_draft(project, checkout, None, None, plan);
+                        }
+                        actions::AfterSend::Next(Some(host), next) => {
+                            self.act(Act::HostThread(host, next), window, cx)
+                        }
+                        actions::AfterSend::Next(None, next)
                             if self
                                 .state
                                 .threads
@@ -1731,7 +1914,23 @@ impl Workspace {
         use api::Event as E;
         let refresh = matches!(event, E::Resync(..));
         let event = if let E::Resync(state, questions) = event {
-            self.questions = questions.into_iter().map(|q| (q.thread, q)).collect();
+            let pending: HashSet<_> = questions.iter().map(|q| q.id).collect();
+            let closed: Vec<_> = self
+                .questions
+                .values()
+                .filter(|q| !pending.contains(&q.id))
+                .map(|q| q.thread)
+                .collect();
+            for id in closed {
+                if let Some(thread) = state.threads.iter().find(|t| t.id == id && !t.running) {
+                    self.close_unanswered(thread, window, cx);
+                } else {
+                    self.forget_question(id);
+                }
+            }
+            for q in questions {
+                self.open_question(q, window, cx);
+            }
             E::Snapshot(state)
         } else {
             event
@@ -1811,6 +2010,7 @@ impl Workspace {
                 let id = project.id;
                 if !self.state.projects.iter().any(|p| p.id == id) {
                     self.state.projects.push(project);
+                    self.normalize_project_filters();
                 }
                 self.settings = None;
                 self.new_thread(Some(id), window, cx);
@@ -1840,6 +2040,30 @@ impl Workspace {
                     self.model_history.accepted(id, &thread.selection);
                 }
                 let previous = self.state.threads.iter().find(|t| t.id == id);
+                // An idle model change from another client follows the server
+                // unless this composer already has a different local choice.
+                if !thread.running && previous.is_some_and(|old| old.selection != thread.selection)
+                {
+                    self.model_history.accepted(id, &thread.selection);
+                    if self.selected == Some(id)
+                        && previous.is_some_and(|old| old.selection == self.selection)
+                    {
+                        self.selection = thread.selection.clone();
+                    }
+                }
+                if !thread.unsent
+                    || previous.is_some_and(|t| {
+                        t.project != thread.project
+                            || (t.cwd != thread.cwd && thread.planned_worktree.is_none())
+                    })
+                {
+                    self.multiple_models.remove(&id);
+                    self.parked_worktrees.remove(&id);
+                } else if let Some(plan) = &thread.planned_worktree
+                    && let Some(choices) = self.multiple_models.get_mut(&id)
+                {
+                    choices.plan.clone_from(plan);
+                }
                 let restored =
                     previous.is_some_and(|t| t.last_file_rewind != thread.last_file_rewind);
                 let finished = previous.is_some_and(|t| t.running && !thread.running);
@@ -1875,9 +2099,10 @@ impl Workspace {
                     self.queue.landed = Some((id, std::time::Instant::now()));
                 }
                 if !thread.running {
-                    self.questions.remove(&id);
+                    self.close_unanswered(&thread, window, cx);
                 }
-                self.thread_undo.changed(id, thread.section, thread.wake);
+                self.thread_undo
+                    .changed(self.host_id, id, thread.section, thread.wake);
                 if thread.unsent || thread.section == Section::Archived {
                     self.thread_selection.remove(id);
                 }
@@ -1936,17 +2161,25 @@ impl Workspace {
                             .remember_draft(&self.state.threads[idx], automatic);
                     }
                     self.select(id, true, window, cx);
-                    if let Some((_, InitialDraft { text, source, pull })) =
-                        self.after_new.take_if(|(draft, ..)| *draft == id)
+                    if let Some((_, initial)) = self.after_new.take_if(|(draft, ..)| *draft == id)
                         && self.selected == Some(id)
                         && self.composer.read(cx).value().is_empty()
                     {
-                        self.apply_initial_draft(id, text, source, pull, window, cx);
+                        self.apply_initial_draft(id, initial, window, cx);
                     }
                     self.complete_pending_host_switch(id, window, cx);
                 }
                 if finished {
-                    self.notification(id, "Turn ended", window);
+                    if self.selected == Some(id)
+                        && self.is_foreground(cx)
+                        && window.is_window_active()
+                        && self.settings.is_none()
+                        && self.inbox.is_none()
+                        && self.workflows.is_none()
+                    {
+                        self.set_unread(id, false);
+                    }
+                    self.notification(id, None, window, cx);
                 }
                 let proactive = self.pref_on("proactive-diff", false)
                     && self.inbox.is_none()
@@ -1998,6 +2231,15 @@ impl Workspace {
                 self.creating.retain(|_, (draft, _)| *draft != id);
                 self.state.threads.retain(|t| t.id != id);
                 self.detach_workspace(id, true, cx);
+                if self
+                    .popout
+                    .as_ref()
+                    .is_some_and(|origin| origin.thread == id)
+                    && self.recovery.is_empty()
+                {
+                    window.remove_window();
+                    return false;
+                }
             }
             E::History(id, messages) if self.selected == Some(id) => {
                 let opening = self.messages.is_empty();
@@ -2041,17 +2283,32 @@ impl Workspace {
                 }
             }
             E::Question(q) => {
-                if !self.questions.contains_key(&q.thread) {
-                    self.notification(q.thread, "Input needed", window);
+                if self
+                    .questions
+                    .get(&q.thread)
+                    .is_none_or(|prior| prior.id != q.id)
+                {
+                    self.notification(q.thread, Some(&q), window, cx);
                 }
                 if self.selected == Some(q.thread) && self.near_bottom() {
                     self.timeline.scroll_to_bottom();
                 }
-                self.questions.insert(q.thread, q);
+                self.open_question(q, window, cx);
             }
             E::Answered(id, question) => {
                 if self.questions.get(&id).is_some_and(|q| q.id == question) {
-                    self.questions.remove(&id);
+                    let focus = self.answer_has_focus(question, window, cx);
+                    self.forget_question(id);
+                    if focus && self.selected == Some(id) {
+                        self.focus_composer(window, cx);
+                    }
+                }
+            }
+            E::QuestionExpired(id, question) => {
+                if self.questions.get(&id).is_some_and(|q| q.id == question)
+                    && let Some(thread) = self.state.threads.iter().find(|t| t.id == id).cloned()
+                {
+                    self.close_unanswered(&thread, window, cx);
                 }
             }
             E::Workspace(id, result) => {
@@ -2114,6 +2371,12 @@ impl Workspace {
                 }
             }
             E::Terminals(thread, ids, active) => {
+                // A new shell is announced to all viewers. Fetch its backlog
+                // only for the visible thread, and only for newly added tabs.
+                let announced = reply.serial.is_none();
+                if announced && self.selected != Some(thread) {
+                    return false;
+                }
                 self.consoles.retain(|t| {
                     t.thread != thread
                         || ids.contains(&t.id)
@@ -2126,11 +2389,11 @@ impl Workspace {
                     self.console = None;
                 }
                 for id in ids {
-                    if !self
+                    let known = self
                         .consoles
                         .iter()
-                        .any(|t| t.id == id && t.thread == thread)
-                    {
+                        .any(|t| t.id == id && t.thread == thread);
+                    if !known {
                         self.consoles.push(Console::new(id, thread, &self.consoles));
                     }
                     if let Some(term) = self
@@ -2140,9 +2403,19 @@ impl Workspace {
                     {
                         term.process = active.iter().find(|p| p.0 == id).map(|p| p.1.clone());
                     }
-                    self.request(Request::Scrollback(thread, id));
+                    if !announced || !known {
+                        self.request(Request::Scrollback(thread, id));
+                    }
                 }
                 self.reconcile_panel_terminals(thread);
+                if self.terminal_state.empty_drawer == Some(thread)
+                    && self.selected == Some(thread)
+                    && !self.terminal_in_panel()
+                    && let Some(id) = self.next_terminal()
+                {
+                    self.terminal_state.empty_drawer = None;
+                    self.console = Some(id);
+                }
             }
             E::Terminal(thread, id, start, bytes) => {
                 if let Some(term) = self
@@ -2167,14 +2440,24 @@ impl Workspace {
                     .consoles
                     .iter()
                     .map(|c| c.thread)
+                    .chain(self.selected)
                     .collect::<HashSet<_>>()
                 {
                     self.request(Request::Terminals(thread));
                 }
             }
             E::Disconnected(e) => {
+                self.popouts.waiting.clear();
+                self.sidebar_requests.clear();
                 self.pr_checkout = None;
+                self.link_checkout = None;
                 self.disconnected = true;
+                self.start_disconnect_delay(cx);
+                self.access_revoked = e.ends_with("Access to this environment was revoked.");
+                if self.access_revoked {
+                    self.forget_revoked_session(cx);
+                }
+                settings::Desktop::sidebar_membership_changed(true, cx);
                 self.stash_drawer.restoring.clear();
                 self.review_requests.clear();
                 self.pending_patch = None;
@@ -2211,19 +2494,19 @@ impl Workspace {
                         .or_default()
                         .push(serde_json::json!({"text":text, "files":files}));
                 }
-                let message = e.trim_end_matches('.');
-                self.toast = Some(
-                    if self.uncertain.is_empty()
-                        && self.drafts.is_empty()
-                        && self.docs.values().all(|doc| !doc.dirty(cx))
-                    {
-                        format!("{message}.")
-                    } else {
-                        format!(
-                            "{message}. Check pending sends before retrying. Quit to recover local edits."
-                        )
-                    },
-                );
+                self.toast = if !self.uncertain.is_empty()
+                    || self.can_operate_threads() && !self.drafts.is_empty()
+                    || self.docs.values().any(|doc| doc.dirty(cx))
+                {
+                    Some(format!(
+                        "{}. Check pending sends before retrying. Quit to recover local edits.",
+                        e.trim_end_matches('.')
+                    ))
+                } else if self.client.endpoint.is_none() || self.current().is_none() {
+                    Some(e)
+                } else {
+                    None
+                };
             }
             E::Error(e) => {
                 if let Some(detail) = e.strip_prefix("Could not generate a thread title: ") {
@@ -2269,6 +2552,7 @@ impl Workspace {
         // can contain a legacy blank selection until settings are saved.
         state.options.selection.resolve_model(&state.providers);
         self.device_colors(&mut state, window);
+        self.receive_sidebar_preferences(&mut state.options);
         let mode = if state.options.light {
             ThemeMode::Light
         } else {
@@ -2296,8 +2580,30 @@ impl Workspace {
         if self.state.options.workflow_keep() != state.options.workflow_keep() {
             self.workflow_count_changed();
         }
+        let refresh_references = foreground
+            && self
+                .completion
+                .as_ref()
+                .is_some_and(|menu| menu.prefix == '@')
+            && (refresh
+                || self.state.options.preferences.get("linked-environments")
+                    != state.options.preferences.get("linked-environments")
+                || !self
+                    .state
+                    .links
+                    .iter()
+                    .map(|link| (link.id, &link.name))
+                    .eq(state.links.iter().map(|link| (link.id, &link.name))));
         self.state = state;
+        self.reconcile_readers();
+        if refresh_references {
+            self.suggest(false, cx);
+        }
         if refresh {
+            self.multiple_models
+                .retain(|id, _| self.state.threads.iter().any(|t| t.id == *id && t.unsent));
+            self.parked_worktrees
+                .retain(|id, _| self.state.threads.iter().any(|t| t.id == *id && t.unsent));
             self.reconcile_queue(window, cx);
         }
         self.keybindings_snapshot();
@@ -2315,6 +2621,12 @@ impl Workspace {
             }
         }
         self.reconcile_project_scope();
+        if !self.loaded && self.popout.is_none() {
+            self.migrate_local_folders();
+        }
+        if self.popout.is_none() && (!self.loaded || !self.project_filter.is_empty()) {
+            settings::Desktop::sidebar_membership_changed(!self.loaded, cx);
+        }
         if refresh {
             let mut threads: HashSet<_> = self.consoles.iter().map(|c| c.thread).collect();
             if let Some(id) = self.selected {
@@ -2366,22 +2678,61 @@ impl Workspace {
             if !foreground {
                 return;
             }
+            if let Some((environment, id)) = self.resume_thread.take()
+                && self.state.environment_id == environment
+                && self
+                    .state
+                    .threads
+                    .iter()
+                    .any(|t| t.id == id && t.section != Section::Archived)
+            {
+                self.select_with_history(id, false, None, initial_open, window, cx);
+                return;
+            }
             let mut path = self.startup_path.take();
-            let link = path.take_if(|p| p.to_str().is_some_and(|s| s.starts_with("g3code://")));
+            let link = path.take_if(|p| {
+                p.to_str()
+                    .is_some_and(|s| s.starts_with("g3code://") || prompt_links::recognizes(s))
+            });
+            if let Some(raw) = link.as_deref().and_then(|p| p.to_str())
+                && self.popout.is_none()
+                && composer::thread::link_id(raw).is_none()
+                && prompt_links::recognizes(raw)
+            {
+                // Embedded snapshots arrive before the desktop has installed
+                // its route table. Defer resolution until all owners exist.
+                let action = Act::OpenLink(raw.to_owned());
+                let weak = cx.weak_entity();
+                window.defer(cx, move |w, cx| {
+                    let _ = weak.update(cx, |ws, cx| ws.act(action, w, cx));
+                });
+                return;
+            }
             let target = link
                 .as_ref()
                 .and_then(|p| p.to_str())
                 .and_then(composer::thread::link_id)
                 .filter(|id| self.state.threads.iter().any(|t| t.id == *id && !t.unsent));
             if link.is_some() && target.is_none() {
+                if self.popout.is_some() {
+                    window.remove_window();
+                    return;
+                }
                 self.toast = Some("This thread is no longer available.".into());
             }
             if let Some(id) = target {
                 let history = preloaded_history.and_then(|(hid, msgs)| (hid == id).then_some(msgs));
                 self.select_with_history(id, false, history, initial_open, window, cx);
+                if let Some(selection) = self
+                    .popout
+                    .as_mut()
+                    .and_then(|origin| origin.selection.take())
+                {
+                    self.selection = selection;
+                }
             } else if let Some(path) = path {
                 self.request(Request::AddProject(path));
-            } else if let Some(project) = self.writable_home_project() {
+            } else if let Some(project) = self.draft_home_project() {
                 // The index opens a clean composer in the most recent
                 // project. Keep populated drafts parked in the sidebar.
                 self.new_thread_with_initial(Some(project), initial_open, window, cx);
@@ -2408,23 +2759,18 @@ impl Workspace {
     fn near_bottom(&self) -> bool {
         self.timeline.max_offset().y + self.timeline.offset().y < px(60.)
     }
-    fn writable_home_project(&self) -> Option<Id> {
+    fn draft_home_project(&self) -> Option<Id> {
         use g3_server::transport::pairing::Scope;
 
-        // Landing on the project index creates a draft on this server. A
-        // read-only connection must be able to open it without mutating it.
+        // Viewer drafts stay on this device and never create a worktree.
         self.home_project().filter(|id| {
-            self.state.client_scopes.as_ref().is_none_or(|scopes| {
-                scopes.contains(&Scope::Operate)
-                    && (self.new_workspace(Some(*id)) != "New worktree"
-                        || scopes.contains(&Scope::Git))
-            })
+            !self.can_operate_threads()
+                || self.new_workspace(Some(*id)) != "New worktree"
+                || self.has_scope(Scope::Git)
         })
     }
     fn automatic_draft(&self, project: Option<Id>) -> bool {
-        !self.has_configured_model(project)
-            && self.conversation_model().is_none()
-            && self.last_available_model().is_none()
+        self.draft_model_seed(project).is_none()
     }
 
     fn new_thread(&mut self, project: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2443,6 +2789,8 @@ impl Workspace {
             && t.linked_pulls.is_empty()
             && t.draft.is_empty()
             && t.draft_files.is_empty()
+            && !self.attachment_transfers.pending(id)
+            && !self.multiple_models.contains_key(&id)
             && (self.selected == Some(id) || !t.has_checkout_selection())
             && self.draft_preview(t).is_none()
             && (self.selected != Some(id) || self.composer.read(cx).value().is_empty())
@@ -2466,16 +2814,20 @@ impl Workspace {
                 return false;
             };
             t.project == project
+                && t.group.is_none()
+                && !self.popouts.contains(id)
                 && self.clean_draft(t, cx)
                 && (self.selected == Some(id)
                     || (self
                         .docs
                         .get(&id)
                         .is_none_or(|d| !d.dirty(cx) && !d.reviewing(cx))
-                        && self.model_history.draft_permission(id).map_or(
-                            t.selection.permission == seed.permission,
-                            |saved| saved.explicit || saved.permission == seed.permission,
-                        )
+                        && self
+                            .model_history
+                            .draft_permission(id)
+                            .map_or(t.selection.permission == seed.permission, |saved| {
+                                saved.explicit || saved.permission == seed.permission
+                            })
                         && t.selection.plan == seed.plan
                         && t.planned_worktree == self.default_draft_workspace(project)
                         && project.is_none_or(|project| {
@@ -2501,17 +2853,28 @@ impl Workspace {
     pub(in crate::ui) fn apply_initial_draft(
         &mut self,
         id: Id,
-        text: String,
-        source: Option<(EntityId, Id)>,
-        pull: Option<String>,
+        initial: InitialDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let InitialDraft {
+            text,
+            source,
+            pull,
+            link,
+            playbook,
+        } = initial;
+        if let Some(file) = &playbook {
+            self.attachments.insert(id, vec![file.clone()]);
+        }
+        if let Some(details) = link {
+            self.apply_link_details(id, details, cx);
+        }
         self.replace_draft(text.clone(), window, cx);
         if let Some(url) = pull {
             self.workspace(WorkspaceAction::LinkPull(url));
         }
-        if let Some((source, original)) = source
+        if let Some((source, original, previous)) = source
             && let Some(save) = self.drafts.get(&id).and_then(|d| d.saving)
         {
             self.transfers.insert(
@@ -2519,7 +2882,8 @@ impl Workspace {
                 DraftTransfer {
                     source,
                     original,
-                    expected: text,
+                    previous,
+                    expected: DraftContents { text, playbook },
                 },
             );
             self.refresh_foreground(cx);
@@ -2557,7 +2921,11 @@ impl Workspace {
                 .remember_permission(id, &seed.permission, false);
             self.selection.permission = seed.permission;
         }
-        if !self.model_history.has_draft(id) && self.has_configured_model(project) {
+        if !self.model_history.has_draft(id)
+            && (self.has_configured_model(project)
+                || (self.model_history.follows_default(id)
+                    && self.draft_model_seed(project).is_some()))
+        {
             self.selection = Selection {
                 permission: self.selection.permission.clone(),
                 plan: self.selection.plan,
@@ -2600,14 +2968,14 @@ impl Workspace {
         if self.selected != Some(id) {
             return false;
         }
-        if let Some(InitialDraft { text, source, pull }) = initial
+        if let Some(initial) = initial
             && self.composer.read(cx).value().is_empty()
         {
-            self.apply_initial_draft(id, text, source, pull, window, cx);
+            self.apply_initial_draft(id, initial, window, cx);
         }
         if attachments {
             self.temporary_notice(
-                "Files remain attached on the original machine.".into(),
+                "The original draft keeps its local context. Only text was copied.".into(),
                 cx,
             );
         }
@@ -2660,7 +3028,9 @@ impl Workspace {
         self.new_thread_in(project, None);
     }
     fn default_draft_workspace(&self, project: Option<Id>) -> Option<WorktreePlan> {
-        (project.is_some() && self.new_workspace(project) == "New worktree")
+        (self.can_operate_threads()
+            && project.is_some()
+            && self.new_workspace(project) == "New worktree")
             .then(|| self.default_worktree_for(project))
     }
     // An untouched draft can be reused instead of allocating a new thread.
@@ -2684,7 +3054,35 @@ impl Workspace {
         checkout_from: Option<Id>,
         initial: Option<InitialDraft>,
     ) -> Option<Id> {
-        if checkout_from.is_none()
+        let plan = checkout_from
+            .is_none()
+            .then(|| self.default_draft_workspace(project))
+            .flatten();
+        self.create_configured_draft(project, checkout_from, initial, None, plan)
+    }
+    fn create_group_draft(&mut self, project: Option<Id>, group: ThreadGroup) -> Option<Id> {
+        if !self.groups_enabled() {
+            self.toast = Some("Turn on Thread groups on the destination machine.".into());
+            return None;
+        }
+        self.create_configured_draft(
+            project,
+            None,
+            None,
+            Some(group),
+            self.default_draft_workspace(project),
+        )
+    }
+    fn create_configured_draft(
+        &mut self,
+        project: Option<Id>,
+        checkout_from: Option<Id>,
+        initial: Option<InitialDraft>,
+        group: Option<ThreadGroup>,
+        planned_worktree: Option<WorktreePlan>,
+    ) -> Option<Id> {
+        let ordinary = checkout_from.is_none() && group.is_none();
+        if ordinary
             && let Some(&(id, _)) = self
                 .creating
                 .values()
@@ -2696,13 +3094,11 @@ impl Workspace {
             return Some(id);
         }
         let id = Id::new_v4();
-        let planned_worktree = checkout_from
-            .is_none()
-            .then(|| self.default_draft_workspace(project))
-            .flatten();
         let selection = self.selection_for_new_thread(project);
         self.inherit_unavailable_model(id, &selection);
         match self.client.send(Request::New {
+            title: None,
+            group,
             planned_worktree,
             checkout_from,
             id,
@@ -2711,10 +3107,12 @@ impl Workspace {
         }) {
             Ok(serial) => {
                 self.creating
-                    .insert(serial, (id, checkout_from.is_none().then_some(project)));
+                    .insert(serial, (id, ordinary.then_some(project)));
                 self.after_new = initial.map(|draft| (id, draft));
                 self.pending = Some(id);
-                self.project_drafts.insert(project, id);
+                if ordinary {
+                    self.project_drafts.insert(project, id);
+                }
                 Some(id)
             }
             Err(e) => {
@@ -2862,12 +3260,7 @@ impl Workspace {
             }
         }
         if remember {
-            if close_unused_side.is_none()
-                && (self.selected.is_some() || self.state.projects.is_empty())
-            {
-                self.back.push(self.selected);
-            }
-            self.forward.clear();
+            self.remember_visit(close_unused_side.is_some());
         }
         if let Some(id) = close_unused_side {
             self.request(Request::Edit(id, Edit::CloseUnusedSideChat));
@@ -2890,6 +3283,7 @@ impl Workspace {
         self.recall = 0;
         self.panel = None;
         self.console = None;
+        self.terminal_state.empty_drawer = None;
         self.status = Default::default();
         self.status_loaded = false;
         self.files.clear();
@@ -2935,13 +3329,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .popout
+            .as_ref()
+            .is_some_and(|origin| origin.thread != id)
+        {
+            self.open_in_parent(Act::Open(id), cx);
+            return;
+        }
         self.thread_selection.clear();
         if !self.finish_quote(window, cx) {
             return;
         }
         self.leave_workflows();
         self.inbox = None;
+        if (remember || self.is_foreground(cx))
+            && self
+                .state
+                .threads
+                .iter()
+                .any(|t| t.id == id && !t.unsent && t.section != Section::Archived)
+        {
+            self.recent_threads.visit(id);
+        }
         if self.selected == Some(id) {
+            if remember {
+                self.set_unread(id, false);
+            }
             self.focus_composer(window, cx);
             return;
         }
@@ -2951,15 +3365,7 @@ impl Workspace {
         // Initial restoration selects a conversation without a user visit.
         if !t.unsent && !t.side_chat && (remember || self.selected.is_some()) {
             self.thread_search.usage.record(id, None);
-            if self
-                .state
-                .options
-                .preferences
-                .remove(&format!("unread.{id}"))
-                .is_some()
-            {
-                self.save_settings();
-            }
+            self.set_unread(id, false);
         }
         self.leave_conversation(remember);
         self.selected_draft_preview = t

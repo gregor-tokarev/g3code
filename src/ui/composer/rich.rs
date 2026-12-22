@@ -293,11 +293,12 @@ pub(in crate::ui) fn observe(
                     || text.contains("](/")
                     || text.contains("-context://v1/image/")
                     || text.contains("-context://v1/thread/")
+                    || text.contains("-context://v1/environment/")
                     || text.contains("-citation://v1/")
                     || text.contains("[[terminal:");
                 let needs_format = has_links
                     || rich
-                    || !state.decorations().is_empty()
+                    || state.decorations().iter().any(|d| !broadcast::is_mask(d))
                     || references.active()
                     || text.contains("](")
                     || (!this.skills_for(owner).is_empty() && trigger::has_symbol(&text))
@@ -461,7 +462,7 @@ fn copy_fragment(input: &TextareaState) -> Option<String> {
         }
     }
     let text = input.value();
-    let emphasis = if input.decorations().is_empty() {
+    let emphasis = if input.decorations().iter().all(broadcast::is_mask) {
         None
     } else {
         copy_emphasis(&text, &range)
@@ -583,10 +584,9 @@ fn extend_selection(state: &TextareaState, left: bool, word: bool) -> Option<Ran
         }
     } else if word {
         // Word selection treats a revealed ** or ~~ as one punctuation run.
-        let marker = state
-            .decorations()
-            .iter()
-            .find(|d| d.style.fade_out.is_some() && adjacent(d.range.clone()) == at)?;
+        let marker = state.decorations().iter().find(|d| {
+            !broadcast::is_mask(d) && d.style.fade_out.is_some() && adjacent(d.range.clone()) == at
+        })?;
         *head = far(marker.range.clone());
     } else {
         return None;
@@ -616,6 +616,7 @@ fn extend<A>(
 
 fn copy<A>(
     input: &Entity<TextareaState>,
+    environment: Id,
     cut: bool,
 ) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
     let input = input.downgrade();
@@ -633,8 +634,19 @@ fn copy<A>(
         }
         let text = state.value();
         let fragment = copy_fragment(state);
-        if let Some(item) = super::thread::clipboard(fragment.as_deref().unwrap_or(&text[range]))
-            .or_else(|| fragment.map(ClipboardItem::new_string))
+        let selected = state
+            .tokens()
+            .iter()
+            .filter(|token| range.start <= token.range().start && token.range().end <= range.end)
+            .filter_map(|token| super::thread::token_reference(token.token().id()))
+            .collect();
+        if let Some(item) = super::thread::clipboard(
+            fragment.as_deref().unwrap_or(&text[range]),
+            environment,
+            &selected,
+            cx,
+        )
+        .or_else(|| fragment.map(ClipboardItem::new_string))
         {
             cx.write_to_clipboard(item);
             if cut {
@@ -663,16 +675,26 @@ pub(super) fn paste(
     }
     let current = state.value();
     let selection = state.selected_range();
-    let restore = bound.is_some();
-    let Some(text) = bound.or_else(|| item.text()) else {
+    let restore = bound.is_some() && !inside_code(&current, selection.start);
+    let Some(text) = bound.filter(|_| restore).or_else(|| item.text()) else {
         return false;
+    };
+    let cleaned = if restore {
+        std::borrow::Cow::Borrowed(text.as_str())
+    } else {
+        super::thread::unbound(&text)
+    };
+    let sanitized = matches!(&cleaned, std::borrow::Cow::Owned(_));
+    let text = match cleaned {
+        std::borrow::Cow::Owned(value) => value,
+        std::borrow::Cow::Borrowed(_) => text,
     };
     let caret = if rich && current.len() - selection.len() + text.len() <= 16384 {
         fence::paste_caret(&current, &selection, &text)
     } else {
         None
     };
-    if caret.is_none() && (!restore || inside_code(&current, selection.start)) {
+    if caret.is_none() && !restore && !sanitized {
         return false;
     }
     input.update(cx, |state, cx| {
@@ -819,7 +841,10 @@ struct ListMarker {
 }
 
 fn parse_list_marker(line: &str) -> Option<ListMarker> {
-    let indent_len = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent_len = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let indent = &line[..indent_len];
     let rest = &line[indent_len..];
 
@@ -950,7 +975,12 @@ fn list_enter(
                 return;
             }
             if text[marker_end..line_end].trim().is_empty() {
-                (line_start, Some(cursor.max(marker_end)), String::new(), line_start)
+                (
+                    line_start,
+                    Some(cursor.max(marker_end)),
+                    String::new(),
+                    line_start,
+                )
             } else {
                 let replacement = format!("\n{}", parsed.next_prefix);
                 let next_caret = cursor + replacement.len();
@@ -1126,6 +1156,7 @@ fn history<A>(
             id == "md:fence"
                 || id.starts_with("terminal:")
                 || id.starts_with("thread:")
+                || id.starts_with("machine:")
                 || id.starts_with("unbound-thread:")
         });
         cx.defer(move |cx| {
@@ -1158,15 +1189,15 @@ fn history<A>(
     }
 }
 
-pub(in crate::ui) fn editor(field: &Entity<TextareaState>) -> Div {
-    editor_actions(field).child(fence_background(field))
+pub(in crate::ui) fn editor(field: &Entity<TextareaState>, environment: Id) -> Div {
+    editor_actions(field, environment).child(fence_background(field))
 }
 
 pub(in crate::ui) fn fence_background(field: &Entity<TextareaState>) -> impl IntoElement {
     fence::background(field)
 }
 
-pub(in crate::ui) fn editor_actions(field: &Entity<TextareaState>) -> Div {
+pub(in crate::ui) fn editor_actions(field: &Entity<TextareaState>, environment: Id) -> Div {
     use kit::base::{
         actions::{SelectLeft, SelectRight},
         input::{
@@ -1194,8 +1225,8 @@ pub(in crate::ui) fn editor_actions(field: &Entity<TextareaState>) -> Div {
         .capture_action(extend::<SelectRight>(field, false, false))
         .capture_action(extend::<SelectToPreviousWordStart>(field, true, true))
         .capture_action(extend::<SelectToNextWordEnd>(field, false, true))
-        .capture_action(copy::<kit::base::input::Copy>(field, false))
-        .capture_action(copy::<kit::base::input::Cut>(field, true))
+        .capture_action(copy::<kit::base::input::Copy>(field, environment, false))
+        .capture_action(copy::<kit::base::input::Cut>(field, environment, true))
         .capture_action(history::<kit::base::input::Undo>(field, true))
         .capture_action(history::<kit::base::input::Redo>(field, false))
 }

@@ -100,6 +100,7 @@ impl Network {
         let app = Router::new()
             .route("/ws", get(upgrade))
             .route("/link", axum::routing::post(peers::incoming))
+            .route("/link/move", axum::routing::post(peers::incoming_move))
             .with_state(host);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {

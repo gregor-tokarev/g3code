@@ -329,6 +329,15 @@ impl Workspace {
             .unwrap_or_else(|| self.composer_selection())
     }
 
+    fn draft_model_picker(&self) -> bool {
+        self.menu == Some(Menu::Models)
+            && self.model_picker.setting.is_none()
+            && self.model_picker.side.is_none()
+            && self
+                .current()
+                .is_some_and(|t| t.unsent && !t.side_chat && self.queue.editing(t.id).is_none())
+    }
+
     pub(in crate::ui) fn permission_mode(permission: &Permission) -> (&'static str, &'static str) {
         MODES
             .iter()
@@ -1076,10 +1085,18 @@ impl Workspace {
                 None
             };
             let chosen = sel.as_ref().is_some_and(|s| {
-                s.provider == self.picker_selection().provider
-                    && s.model == self.picker_selection().model
+                if self.draft_model_picker()
+                    && let Some(models) = self.selected.and_then(|id| self.multiple_models.get(&id))
+                {
+                    models
+                        .selections
+                        .iter()
+                        .any(|choice| multiple_models::same_model(choice, s))
+                } else {
+                    multiple_models::same_model(s, self.picker_selection())
+                }
             });
-            let unavailable = chosen && self.unavailable_model(self.picker_selection());
+            let unavailable = chosen && sel.as_ref().is_some_and(|s| self.unavailable_model(s));
             let inactive = unavailable && setting.is_some();
             let keyboard_in_options =
                 self.model_picker.keyboard && matches!(focus, PickerFocus::Effort(_));
@@ -1172,6 +1189,7 @@ impl Workspace {
                     }
                     this.cursor = i;
                     match &item.action {
+                        Act::Choose(sel) if matches!(click,ClickEvent::Mouse(m) if m.down.modifiers.shift) => this.toggle_picker_model(sel.clone(),window,cx),
                         Act::Choose(sel) => this.apply_picker_choice(sel.clone(), None, window, cx),
                         action => this.activate(action.clone(), window, cx),
                     }
@@ -1823,10 +1841,7 @@ impl Workspace {
                                     } else {
                                         Anchor::TopRight
                                     })
-                                    .offset(point(
-                                        px(if access_right { 12. } else { -4. }),
-                                        px(0.),
-                                    ))
+                                    .offset(point(px(if access_right { 12. } else { -4. }), px(0.)))
                                     .snap_to_window_with_margin(px(8.))
                                     .child(choice),
                             ),

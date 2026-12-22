@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 // drops the pending task, and moving between recently open cards is instant.
 #[derive(Default)]
 pub(in crate::ui) struct ThreadHint {
-    pub(super) current: Option<Id>,
+    pub(super) current: Option<Row>,
     delay: Option<Task<()>>,
     last_closed: Option<Instant>,
     pressed: bool,
@@ -61,15 +61,15 @@ impl Workspace {
             && self.settings.is_none()
             && self.renaming.is_none()
         {
-            self.start_thread_hint(id, cx);
+            self.start_thread_hint(Row::Thread(id), cx);
             self.thread_hint.returned = true;
         }
     }
 
-    fn start_thread_hint(&mut self, id: Id, cx: &mut Context<Self>) {
+    fn start_thread_hint(&mut self, key: Row, cx: &mut Context<Self>) {
         let hint = &mut self.thread_hint;
         hint.clear();
-        hint.current = Some(id);
+        hint.current = Some(key);
         cx.notify();
         if hint
             .last_closed
@@ -80,7 +80,7 @@ impl Workspace {
                     .timer(Duration::from_millis(600))
                     .await;
                 let _ = weak.update(cx, |this, cx| {
-                    if this.thread_hint.current == Some(id) {
+                    if this.thread_hint.current == Some(key) {
                         this.thread_hint.delay = None;
                         cx.notify();
                     }
@@ -92,11 +92,14 @@ impl Workspace {
     pub(in crate::ui) fn with_thread_hint(
         &self,
         row: Stateful<Div>,
+        owner: &Workspace,
         thread: &Thread,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let id = thread.id;
+        let host = (owner.host_id != self.host_id).then_some(owner.host_id);
+        let key = host.map_or(Row::Thread(id), |host| Row::Host(host, id));
         let keep_search = self.thread_search.active(cx)
             && self
                 .thread_search
@@ -104,12 +107,17 @@ impl Workspace {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window);
-        let focused = self.thread_focus_visible(id, window) && self.dragging_thread().is_none();
+        let focused = self.dragging_thread().is_none()
+            && if host.is_some() {
+                window.last_input_was_keyboard() && self.area_focus.rows.has_row_focus(key, window)
+            } else {
+                self.thread_focus_visible(id, window)
+            };
         let show = if self.thread_hint.visible() {
-            self.thread_hint.current == Some(id)
+            self.thread_hint.current == Some(key)
         } else {
-            ((focused && self.thread_selection.pointer_row != Some(id))
-                || self.area_focus.rows.has_control_focus(id, window))
+            ((focused && (host.is_some() || self.thread_selection.pointer_row != Some(id)))
+                || self.area_focus.rows.has_control_focus(key, window))
                 && !self
                     .custom_snooze
                     .origin
@@ -120,7 +128,7 @@ impl Workspace {
             show && !self.hint.as_ref().is_some_and(|h| {
                 h.trigger.starts_with("running-terminal-")
                     || h.trigger.starts_with("thread-control-")
-            }) && self.renaming != Some((id, false))
+            }) && (self.rename_host != host || self.renaming != Some((id, false)))
                 && (self.menu.is_none()
                     || (focused
                         && self.menu == Some(Menu::Thread(id))
@@ -137,15 +145,19 @@ impl Workspace {
                         w.prevent_default();
                         this.thread_search.input.update(cx, |i, cx| i.focus(w, cx));
                     }
-                    if this.thread_hint.current == Some(id) {
+                    if this.thread_hint.current == Some(key) {
                         this.thread_hint.pressed = true;
                         this.thread_hint.delay = None;
                         cx.notify();
                     }
-                    this.press_thread(id, e, false, cx);
+                    if let Some(host) = host {
+                        this.press_host_thread(host, id, e, cx);
+                    } else {
+                        this.press_thread(id, e, false, cx);
+                    }
                 }),
             )
-            .when(focused, |r| {
+            .when(focused && host.is_none(), |r| {
                 r.child(
                     div()
                         .absolute()
@@ -161,7 +173,7 @@ impl Workspace {
                 }
                 let hint = &mut this.thread_hint;
                 if !*hover {
-                    if hint.current == Some(id) {
+                    if hint.current == Some(key) {
                         hint.clear();
                         cx.notify();
                     }
@@ -170,7 +182,7 @@ impl Workspace {
                 if this.settings.is_some() || this.menu.is_some() || this.renaming.is_some() {
                     return;
                 }
-                this.start_thread_hint(id, cx);
+                this.start_thread_hint(key, cx);
             }))
             .when(visible, |item| {
                 // The lower shelves sit just above the footer. Align the end of
@@ -178,7 +190,7 @@ impl Workspace {
                 let top = self
                     .area_focus
                     .rows
-                    .row_top(id, &self.area_focus.row_scroll)
+                    .row_top(key, &self.area_focus.row_scroll)
                     .unwrap_or(window.mouse_position().y);
                 let above = if self.sidebar_drawer {
                     top + px(170.) > window.viewport_size().height
@@ -205,7 +217,7 @@ impl Workspace {
                                         Anchor::TopLeft
                                     })
                                     .snap_to_window_with_margin(px(5.))
-                                    .child(self.thread_metadata(thread, true)),
+                                    .child(owner.thread_metadata(thread, true)),
                             ),
                     )
                     .priority(6),
@@ -220,7 +232,12 @@ impl Workspace {
                 .min_w_0()
                 .text_color(self.fg().opacity(0.75))
                 .child(image)
-                .child(div().min_w_0().truncate().child(text))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(self.screen_label(text.into())),
+                )
         };
         let glyph = |name| {
             icon(name)
@@ -243,7 +260,7 @@ impl Workspace {
                     .into(),
             ))
             .when(detailed, |s| {
-                s.child(line(glyph("monitor"), self.machine().to_owned()))
+                s.child(line(glyph(self.machine_glyph()), self.machine().to_owned()))
             });
         if detailed
             && t.has_checkout_selection()
@@ -393,7 +410,7 @@ impl Workspace {
                     .truncate()
                     .line_height(px(15.))
                     .font_weight(weight())
-                    .child(t.title.clone()),
+                    .child(self.screen_label(t.title.clone().into())),
             )
             .child(body)
     }

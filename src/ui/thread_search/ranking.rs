@@ -2,7 +2,6 @@
 //! The command palette additionally remembers what a query opened.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
 
 const DAY: i64 = 86_400;
 const PICK_WINDOW: i64 = 21 * DAY;
@@ -41,6 +40,8 @@ pub(in crate::ui) struct Usage {
     path: PathBuf,
 }
 
+pub(super) type MessageRank = (u8, i64, u16, u64, i64);
+
 impl Usage {
     pub(super) fn load(path: PathBuf) -> Self {
         let visits = std::fs::read(&path)
@@ -51,7 +52,10 @@ impl Usage {
     }
 
     pub(in crate::ui) fn recent_use(&self, thread: &Thread) -> i64 {
-        let activity = thread.updated.saturating_mul(1000);
+        let activity = thread
+            .latest_user_at
+            .unwrap_or(thread.updated)
+            .saturating_mul(1000);
         self.visits.get(&thread.id).map_or(activity, |visit| {
             activity
                 .max(visit.opened_at_ms)
@@ -93,7 +97,9 @@ impl Usage {
             Section::Settled => -0.15,
             _ => 0.,
         };
-        1. + decay(t.updated, time) + 0.5 * (1. + opens).log2() + lifecycle
+        1. + decay(t.latest_user_at.unwrap_or(t.updated), time)
+            + 0.5 * (1. + opens).log2()
+            + lifecycle
     }
 
     fn pick(&self, id: Id, query: Option<&str>, time: i64) -> (bool, i64) {
@@ -135,41 +141,31 @@ impl Usage {
             quality >= 1000,
             (f64::from(quality) * weight.min(2.5)).to_bits(),
             weight.to_bits(),
-            t.updated,
+            t.latest_user_at.unwrap_or(t.updated),
         )
     }
 
-    pub(in crate::ui) fn rank_messages(
+    pub(super) fn message_rank(
         &self,
-        hits: &mut [MessageMatch],
-        threads: &[Thread],
+        hit: &MessageMatch,
+        thread: &Thread,
+        time: i64,
         palette: Option<&str>,
-    ) {
-        if hits.len() < 2 || hits[0].hits == 0 {
-            return;
-        }
-        let time = now();
+    ) -> MessageRank {
         let query = palette.map(pick_key);
-        let threads = threads.iter().map(|t| (t.id, t)).collect::<HashMap<_, _>>();
-        // Rank on receipt so opening a row cannot move the message list
-        // while the same query is still visible.
-        hits.sort_by_cached_key(|hit| {
-            let weight = threads
-                .get(&hit.thread)
-                .map_or(1., |t| self.weight(t, time).min(2.5));
-            let (_, picked) = self.pick(hit.thread, query.as_deref(), time);
-            let source = if matches!(hit.role, api::Role::User) {
-                1.35
-            } else {
-                1.
-            };
-            let score = (1. + (1. + hit.hits as f64).log2()) * weight * source;
-            let tier = match hit.quality {
-                125.. => 2,
-                80.. => 1,
-                _ => 0,
-            };
-            Reverse((tier, picked, hit.quality, score.to_bits(), hit.timestamp))
-        });
+        let weight = self.weight(thread, time).min(2.5);
+        let (_, picked) = self.pick(hit.thread, query.as_deref(), time);
+        let source = if matches!(hit.role, api::Role::User) {
+            1.35
+        } else {
+            1.
+        };
+        let score = (1. + (1. + hit.hits as f64).log2()) * weight * source;
+        let tier = match hit.quality {
+            125.. => 2,
+            80.. => 1,
+            _ => 0,
+        };
+        (tier, picked, hit.quality, score.to_bits(), hit.timestamp)
     }
 }

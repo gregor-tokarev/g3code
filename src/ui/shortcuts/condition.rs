@@ -28,6 +28,13 @@ pub(in crate::ui) const VARIABLES: &[&str] = &[
 
 pub(in crate::ui) fn default_condition(id: &str) -> &'static str {
     match id {
+        "thread.stop" => {
+            "!terminalFocus && !previewFocus && (!editableFocus || (composerFocus && composerEmpty))"
+        }
+        "composer.increaseEffort" | "composer.decreaseEffort" => {
+            "!terminalFocus && !previewFocus && (!editableFocus || composerFocus)"
+        }
+        "thread.nextTab" | "thread.previousTab" => "isDesktop",
         "thread.editQueuedMessage" => "composerFocus",
         "thread.steerQueuedMessageAlternate" => {
             "(!terminalFocus && (!editableFocus || composerFocus)) && ((isMac || !composerFocus) || composerEmpty)"
@@ -55,8 +62,10 @@ pub(in crate::ui) fn default_condition(id: &str) -> &'static str {
         | "rightPanel.toggleMaximized"
         | "" => "",
         "rightPanel.new" => "rightPanelOpen && !terminalFocus",
-        s if s.starts_with("thread.jump.") => "!modelPickerOpen && isDesktop && !terminalFocus",
+        s if s.starts_with("thread.jump.") => "!modelPickerOpen && isDesktop",
         s if s.starts_with("preview.") => "previewFocus",
+        "usage.period.month" | "usage.period.quarter" => "usagePageOpen && !isMac",
+        "usage.period.monthMac" | "usage.period.quarterMac" => "usagePageOpen && isMac",
         s if s.starts_with("usage.") && s != "usage.open" => "usagePageOpen",
         "terminal.previousMac" | "terminal.nextMac" => "terminalFocus && isMac",
         "terminal.previous" | "terminal.next" => "terminalFocus && !isMac",

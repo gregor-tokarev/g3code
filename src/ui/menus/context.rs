@@ -2,11 +2,54 @@ use super::*;
 mod desktop;
 pub(in crate::ui) use desktop::DesktopMenu;
 
-fn separator(title: &str) -> bool {
-    matches!(
-        title,
-        "Rename thread" | "Copy" | "Copy link" | "Archive thread" | "Discard draft" | "Custom…"
-    ) || title.starts_with("Delete (")
+fn separator(menu: Menu, index: usize, items: &[Item]) -> bool {
+    if index == 0 {
+        return false;
+    }
+    let item = &items[index];
+    match menu {
+        Menu::Group(GroupMenu::Heading) => {
+            index == 1 || matches!(item.action, Act::Menu(Menu::Group(GroupMenu::Edit)))
+        }
+        Menu::CopyThread(_) => index == 1,
+        Menu::SelectionGroups | Menu::ThreadGroups(_) => {
+            matches!(item.action, Act::Group(GroupAction::Choose(_)))
+        }
+        Menu::Snooze(_) | Menu::Group(GroupMenu::Snooze) => item.title == "Custom…",
+        Menu::Thread(_) | Menu::HostThread(..)
+            if matches!(
+                item.title.as_str(),
+                "Pop out into window" | "Return to main window"
+            ) =>
+        {
+            true
+        }
+        Menu::Thread(_) | Menu::HostThread(..)
+            if item.title == "Copy link"
+                && matches!(
+                    items[index - 1].title.as_str(),
+                    "Pop out into window"
+                        | "Return to main window"
+                        | "Continue on another machine…"
+                ) =>
+        {
+            false
+        }
+        Menu::Thread(_) | Menu::HostThread(..) | Menu::Title(_) | Menu::Header(_) => {
+            matches!(
+                item.title.as_str(),
+                "Rename…"
+                    | "Rename thread"
+                    | "Copy"
+                    | "Copy link"
+                    | "Archive"
+                    | "Archive thread"
+                    | "Discard draft"
+            ) || item.title.starts_with("Delete (")
+                || item.title.starts_with("Regenerate titles (")
+        }
+        _ => false,
+    }
 }
 
 // Thread context menus use the desktop face. The card's clock instead opens
@@ -21,19 +64,36 @@ pub(super) const MENU_FACE: &str = if cfg!(target_os = "linux") {
 
 fn submenu(item: &Item) -> Option<Menu> {
     match item.action {
-        Act::Menu(menu @ (Menu::Snooze(_) | Menu::CopyThread(_) | Menu::AutoSettle(_))) => {
-            Some(menu)
-        }
+        Act::Menu(
+            menu @ (Menu::Snooze(_)
+            | Menu::CopyThread(_)
+            | Menu::AutoSettle(_)
+            | Menu::Organize(_)
+            | Menu::ThreadGroups(_)
+            | Menu::SelectionGroups
+            | Menu::Group(GroupMenu::Snooze | GroupMenu::NewThread)),
+        ) => Some(menu),
         _ => None,
     }
 }
 
-fn label(menu: Menu, item: &Item) -> String {
-    if matches!(menu, Menu::Snooze(_)) && !item.hint.is_empty() {
-        format!("{} ({})", item.title, item.hint)
+fn detail(item: &Item) -> &str {
+    if submenu(item).is_some() {
+        ""
     } else {
-        item.title.clone()
+        &item.hint
     }
+}
+
+fn compact(menu: Menu) -> bool {
+    !cfg!(target_os = "linux") || matches!(menu, Menu::Group(_) | Menu::Folder(_))
+}
+
+fn show_icon(menu: Menu, item: &Item) -> bool {
+    matches!(
+        menu,
+        Menu::Group(GroupMenu::Heading) | Menu::Folder(_) | Menu::Title(_) | Menu::Header(_)
+    ) && !item.icon.is_empty()
 }
 
 // Linux desktop menus use a square-ended tick and a smaller, heavier arrow
@@ -51,19 +111,108 @@ fn menu_mark(check: bool) -> Svg {
 }
 
 impl Workspace {
+    pub(super) fn available_thread_groups(&self, t: &Thread, cx: &App) -> Vec<api::ThreadGroup> {
+        self.listed_groups(cx)
+            .into_iter()
+            .filter(|group| t.group.as_ref().is_none_or(|g| g.id != group.id))
+            .collect()
+    }
+
+    pub(super) fn thread_group_items(
+        &self,
+        t: &Thread,
+        header: bool,
+        cx: &App,
+        mut add: impl FnMut(&'static str, &str, &str, Act),
+    ) {
+        let id = t.id;
+        if self.groups_enabled() && t.can_group() {
+            let grouped = t.group.is_some();
+            if header && !self.available_thread_groups(t, cx).is_empty() {
+                add(
+                    "list-tree",
+                    if grouped {
+                        "Move to group"
+                    } else {
+                        "Add to group"
+                    },
+                    "›",
+                    Act::Menu(Menu::ThreadGroups(id)),
+                );
+            } else {
+                add(
+                    "list-tree",
+                    if grouped {
+                        "Move to group…"
+                    } else {
+                        "Add to group…"
+                    },
+                    "",
+                    GroupAction::Choose(vec![(None, id)]).into(),
+                );
+            }
+            if grouped {
+                add(
+                    "ungroup",
+                    "Remove from group",
+                    "",
+                    GroupAction::Remove(vec![(None, id)]).into(),
+                );
+            }
+        }
+    }
+
+    pub(super) fn thread_project_items(
+        &self,
+        t: &Thread,
+        mut add: impl FnMut(&'static str, &str, &str, Act),
+    ) {
+        if t.conversation_locked() {
+            return;
+        }
+        let id = t.id;
+        if self.selected == Some(id) && self.status.missing {
+            if let Some(label) = self.replacement_folder_label(t) {
+                add("folder", label, "", Act::RecoverFolder(id));
+            }
+            if self.can_leave_missing(t) {
+                add(
+                    "folder",
+                    "Continue without project",
+                    "",
+                    Act::LeaveMissing(id),
+                );
+            }
+            add(
+                "refresh-cw",
+                "Check again",
+                "",
+                Act::Work(WorkspaceAction::Status),
+            );
+        }
+        add("folder", "Move to project…", "", Act::Menu(Menu::Move(id)));
+        if self.state.can_promote_thread(t) {
+            add(
+                "folder",
+                "Turn into project",
+                "",
+                Act::Menu(Menu::Field(Field::Promote(None, id))),
+            );
+        }
+    }
+
     fn thread_option_enabled(&self, item: &Item) -> bool {
+        if self.menu.is_some_and(|m| {
+            matches!(m, Menu::HostThread(..)) || self.thread_selection.is_bulk_menu(m)
+        }) {
+            return !matches!(item.action, Act::Unavailable);
+        }
         self.thread_action_enabled(&item.action)
     }
 
     pub(super) fn thread_action_enabled(&self, action: &Act) -> bool {
         let id = match *action {
-            Act::ApplySelection(op @ sidebar::selection::Operation::Settle) => {
-                return self
-                    .state
-                    .threads
-                    .iter()
-                    .any(|t| self.thread_selection.has_targets(t.id) && op.applies(t));
-            }
+            Act::Unavailable => return false,
             Act::Menu(
                 Menu::Snooze(id)
                 | Menu::PaletteThread(id, ThreadSubmenu::Snooze)
@@ -74,7 +223,8 @@ impl Workspace {
             }
             Act::Menu(
                 Menu::Move(id)
-                | Menu::Field(Field::Promote(id))
+                | Menu::Transfer(id)
+                | Menu::Field(Field::Promote(_, id))
                 | Menu::ConfirmOrganize(id, Section::Archived),
             )
             | Act::Request(Request::Edit(id, Edit::Organize(Section::Archived, _))) => id,
@@ -83,9 +233,9 @@ impl Workspace {
         self.state.threads.iter().any(|t| t.id == id && !t.running)
     }
 
-    pub(in crate::ui) fn focus_first_thread_option(&mut self, id: Id, cx: &App) {
+    pub(in crate::ui) fn focus_first_thread_option(&mut self, menu: Menu, cx: &App) {
         self.cursor = self
-            .items_for(Menu::Thread(id), cx)
+            .items_for(menu, cx)
             .iter()
             .position(|item| self.thread_option_enabled(item))
             .unwrap_or(usize::MAX);
@@ -100,6 +250,9 @@ impl Workspace {
     ) -> bool {
         let Some(
             menu @ (Menu::Thread(_)
+            | Menu::HostThread(..)
+            | Menu::Folder(_)
+            | Menu::Group(GroupMenu::Heading)
             | Menu::Title(_)
             | Menu::Header(_)
             | Menu::Snooze(_)
@@ -222,7 +375,8 @@ impl Workspace {
                 .iter()
                 .take(self.cursor + 1)
                 .skip(1)
-                .filter(|item| separator(&item.title))
+                .enumerate()
+                .filter(|(i, _)| separator(menu, i + 1, &items))
                 .count();
             self.menu_scroll.scroll_to_item(self.cursor + dividers);
         }
@@ -244,19 +398,31 @@ impl Workspace {
             .iter()
             .map(|item| {
                 // Native Linux menus measure each glyph on the pixel grid.
-                let width: f32 = label(menu, item)
+                let width: f32 = item
+                    .title
                     .chars()
+                    .chain(detail(item).chars())
                     .map(|ch| {
                         text.advance(face, px(size), ch)
                             .map_or(7., |a| unscale_px(a.width).round())
                     })
                     .sum();
-                width + 40.
+                let icons = if show_icon(menu, item) { 23. } else { 0. };
+                width
+                    + if compact(menu) { 30. } else { 40. }
+                    + icons
+                    + if submenu(item).is_some() {
+                        26.
+                    } else if detail(item).is_empty() {
+                        0.
+                    } else {
+                        24.
+                    }
             })
-            .fold(0., f32::max)
+            .fold(if compact(menu) { 160. } else { 0. }, f32::max)
     }
 
-    fn sidebar_snooze_menu(
+    pub(super) fn sidebar_action_menu(
         &self,
         entries: Vec<Item>,
         width: f32,
@@ -307,7 +473,7 @@ impl Workspace {
         let light = self.state.options.light;
         let highlight = self.scheme_color("over", rgb(if light { 0xf4f4f5 } else { 0x181818 }));
         let mut popup = col()
-            .id("sidebar-snooze-menu")
+            .id("sidebar-action-menu")
             .absolute()
             .left(px(x))
             .top(px(y.max(4.)))
@@ -384,7 +550,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         if matches!(menu, Menu::Snooze(_)) {
-            return self.sidebar_snooze_menu(items, width, height, cx);
+            return self.sidebar_action_menu(items, width, height, cx);
         }
         // A pointer outside the options clears the current selection. Keep
         // the flyout itself open so an arrow starts at its first or last row.
@@ -413,6 +579,7 @@ impl Workspace {
     ) -> Stateful<Div> {
         let light = panel.light;
         let current = panel.menu;
+        let compact = compact(current);
         let level = panel.level;
         let size = self
             .preference("interface-size", "16")
@@ -424,6 +591,11 @@ impl Workspace {
         let divider = rgb(if light { 0xe1e1e1 } else { 0x464646 });
         let bg = if light { rgb(0xfafafa) } else { rgb(0x1d1d1d) };
         let hovered = if light { rgb(0xdddddd) } else { rgb(0x3d3d3d) };
+        let (bg, hovered, divider) = if compact {
+            (self.surface(), self.over(), self.edge())
+        } else {
+            (bg, hovered, divider)
+        };
         let gap_owner = owner.clone();
         let mut block = col()
             .id(("thread-context", level))
@@ -442,6 +614,13 @@ impl Workspace {
             .text_color(foreground)
             .bg(bg)
             .py(px(4.))
+            .when(compact, |r| {
+                r.px(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(divider)
+                    .shadow_lg()
+            })
             .overflow_y_scroll()
             .when(level == 0, |r| r.track_scroll(&self.menu_scroll))
             .occlude()
@@ -451,12 +630,23 @@ impl Workspace {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation());
         for (index, item) in panel.items.iter().enumerate() {
-            if index > 0 && separator(&item.title) {
-                block = block.child(div().my(px(8.)).h(px(1.)).flex_none().bg(divider));
+            if separator(current, index, &panel.items) {
+                block = block.child(
+                    div()
+                        .my(px(if compact { 4. } else { 8. }))
+                        .when(compact, |r| r.mx(px(8.)))
+                        .h(px(1.))
+                        .flex_none()
+                        .bg(divider),
+                );
             }
             let enabled = self.thread_option_enabled(item);
+            let action = match &item.action {
+                Act::OnHost(_, action) => action.as_ref(),
+                other => other,
+            };
             let destructive = matches!(
-                item.action,
+                action,
                 Act::Menu(Menu::ConfirmDelete(_))
                     | Act::Request(Request::Edit(_, Edit::Delete))
                     | Act::DiscardDraft(_)
@@ -467,7 +657,7 @@ impl Workspace {
             );
             let has_submenu = submenu(item).is_some();
             let submenu = submenu(item).filter(|_| enabled).map(|m| (m, index));
-            let label = label(current, item);
+            let label = item.title.clone();
             let open = level == 0 && submenu.is_some() && self.flyout == submenu;
             let focused = self.menu_navigated
                 && self.cursor == index
@@ -479,7 +669,7 @@ impl Workspace {
             block = block.child(
                 row()
                     .id(("thread-option", level * 100 + index))
-                    .h(px(32.))
+                    .h(px(if compact { 28. } else { 32. }))
                     .w_full()
                     .flex_none()
                     .pl(px(20.))
@@ -495,6 +685,7 @@ impl Workspace {
                     } else {
                         6.
                     }))
+                    .when(compact, |r| r.px(px(8.)).rounded(px(4.)))
                     .when(destructive, |r| r.text_color(destructive_fg))
                     .when(!enabled, |r| r.opacity(0.5).cursor_default())
                     .when(enabled && !self.menu_navigated, |r| {
@@ -550,7 +741,23 @@ impl Workspace {
                                 .opacity(if item.icon == "check" { 1. } else { 0. }),
                         )
                     })
-                    .child(div().truncate().child(label))
+                    .when(show_icon(current, item), |r| {
+                        r.child(icon(item.icon).size(px(15.)).text_color(if destructive {
+                            destructive_fg
+                        } else {
+                            self.dim()
+                        }))
+                    })
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(!detail(item).is_empty(), |r| {
+                        r.child(spacer()).child(
+                            div()
+                                .flex_none()
+                                .text_color(foreground.opacity(0.6))
+                                .text_size(px(size * 0.765))
+                                .child(detail(item).to_owned()),
+                        )
+                    })
                     .when(has_submenu, |r| {
                         r.child(spacer()).child(
                             menu_mark(false)

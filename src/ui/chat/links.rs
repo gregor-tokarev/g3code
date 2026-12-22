@@ -66,7 +66,6 @@ struct Target {
 struct LocalFile {
     path: PathBuf,
     name: SharedString,
-    caption: Option<SharedString>,
 }
 
 struct FileHint {
@@ -149,21 +148,15 @@ impl LocalFile {
             return None;
         }
         let name = path.file_name()?.to_str()?;
-        let caption =
-            (!label.is_empty() && label != name && label != relative && label != &link.url)
-                .then(|| SharedString::from(label.clone()));
+        // A descriptive caption is already the complete link. Let Markdown
+        // handle its wrapping, selection and click target like any other link.
+        if !label.is_empty() && label != name && label != relative && label != &link.url {
+            return None;
+        }
         Some(Self {
             name: name.to_owned().into(),
             path: path.to_owned(),
-            caption,
         })
-    }
-
-    fn text(&self) -> SharedString {
-        match &self.caption {
-            Some(label) => format!("{label} {}", self.name).into(),
-            None => self.name.clone(),
-        }
     }
 
     fn render(
@@ -292,13 +285,7 @@ impl LocalFile {
                     }
                 });
             });
-        InlineElement::new(
-            row()
-                .h(context.line_height())
-                .gap(px(4.))
-                .when_some(self.caption.clone(), |s, label| s.child(label))
-                .child(button),
-        )
+        InlineElement::new(button)
     }
 }
 
@@ -549,11 +536,15 @@ impl Globes {
             .bounds(url, at, cx)
             .unwrap_or_else(|| Bounds::new(at - point(px(0.), px(8.)), size(px(1.), px(16.))));
         bounds.origin.y += px(3.);
-        cx.new(|_| ActionHint {
-            bounds,
-            label: url.clone(),
-        })
-        .into()
+        let label = prompt_links::thread_address(url)
+            .and_then(|address| {
+                let view = self.workspace.upgrade()?;
+                let ws = view.read(cx);
+                let machine = ws.reference_machine(address.environment?)?;
+                Some(broadcast::label(format!("Read the thread on {}", machine.name), cx).into())
+            })
+            .unwrap_or_else(|| url.clone());
+        cx.new(|_| ActionHint { bounds, label }).into()
     }
 }
 
@@ -567,7 +558,7 @@ impl MarkdownPlugin for Globes {
         let raw = cx.node_source(node)?;
         if raw != ICON.trim_end_matches(BREAK) {
             let file = LocalFile::parse(link)?;
-            let text = file.text();
+            let text = file.name.clone();
             return Some(
                 MarkdownNode::new(self.name().to_owned(), file)
                     .text(text)
@@ -654,9 +645,13 @@ impl MarkdownPlugin for Globes {
             })
             .tooltip(move |window, cx| hint.hint(&destination, window, cx))
             .child(
-                icon("globe")
-                    .size(size)
-                    .text_color(color(Theme::global(cx))),
+                icon(if prompt_links::thread_address(&url).is_some() {
+                    "messages-square"
+                } else {
+                    "globe"
+                })
+                .size(size)
+                .text_color(color(Theme::global(cx))),
             );
         Some(InlineElement::new(button.on_click(
             move |event, window, cx| {
@@ -888,9 +883,7 @@ fn parse_file_link(url: &str, cwd: Option<&Path>, remote: bool) -> Option<FileLi
     }
     let expanded = if let Some(rest) = path_str.strip_prefix("~/") {
         infer_home(cwd, remote)?.join(rest)
-    } else if path_str.starts_with('/')
-        || path_str.starts_with("./")
-        || path_str.starts_with("../")
+    } else if path_str.starts_with('/') || path_str.starts_with("./") || path_str.starts_with("../")
     {
         PathBuf::from(path_str)
     } else {
@@ -1119,9 +1112,8 @@ impl Workspace {
             }
             ResolvedLink::External(path) => {
                 if self.client.remote {
-                    self.toast = Some(
-                        "Cannot open files outside the project on a remote workspace.".into(),
-                    );
+                    self.toast =
+                        Some("Cannot open files outside the project on a remote workspace.".into());
                     cx.notify();
                     return;
                 }

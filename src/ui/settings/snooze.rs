@@ -161,7 +161,11 @@ impl Preset {
                 }
             };
             let at = (now.date_naive() + Duration::days(gap as i64)).and_time(self.time);
-            let wake = Local.from_local_datetime(&at).earliest()?;
+            let occurrence = Local.from_local_datetime(&at);
+            let wake = occurrence
+                .earliest()
+                .filter(|t| *t > now)
+                .or_else(|| occurrence.latest())?;
             if wake <= now {
                 return None;
             }
@@ -179,16 +183,26 @@ impl Preset {
             };
             (wake, label, gap <= 1 || self.day != 3)
         };
-        let fmt = match (day_named || now.date_naive() == wake.date_naive(), twenty_four) {
-            (true, true) => "%H:%M",
-            (false, true) => "%a %H:%M",
-            (true, false) => "%-I:%M %p",
-            (false, false) => "%a %-I:%M %p",
+        let when = wake
+            .format(if twenty_four { "%H:%M" } else { "%-I:%M %p" })
+            .to_string();
+        let days = (wake.date_naive() - now.date_naive()).num_days();
+        let when = if day_named || days == 0 {
+            when
+        } else {
+            let format = if days < 7 {
+                "%a"
+            } else if wake.year() == now.year() {
+                "%b %-d"
+            } else {
+                "%b %-d, %Y"
+            };
+            format!("{} {when}", wake.format(format))
         };
         Some(Wake {
             time: wake.timestamp(),
             label,
-            when: wake.format(fmt).to_string(),
+            when,
         })
     }
 }

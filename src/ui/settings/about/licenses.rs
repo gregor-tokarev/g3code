@@ -26,6 +26,13 @@ static NOTICES: LazyLock<Vec<Notice>> = LazyLock::new(|| {
             include_str!("../../../../assets/Inter-LICENSE.txt"),
         ),
         (
+            "LiteLLM model prices",
+            "MIT",
+            "Desktop, Server",
+            "https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json",
+            include_str!("../../../../assets/files/LiteLLM-LICENSE.txt"),
+        ),
+        (
             "Lucide",
             "ISC and MIT",
             "Assets",
@@ -438,10 +445,12 @@ impl Workspace {
             .gap_y(px(4.))
             .child(self.settings_title(title).flex_none().line_height(px(28.)))
             .child(action);
-        vec![col()
-            .flex_none()
-            .gap(px(10.))
-            .child(self.settings_destination(header, title))
-            .child(card)]
+        vec![
+            col()
+                .flex_none()
+                .gap(px(10.))
+                .child(self.settings_destination(header, title))
+                .child(card),
+        ]
     }
 }

@@ -4,6 +4,12 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum DraftRoute {
+    Waiting,
+    Selected,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct DraftPermission {
     pub permission: Permission,
@@ -36,6 +42,10 @@ pub(super) struct ModelHistory {
     /// Older profiles lack this information, so preserve their saved model.
     #[serde(default)]
     automatic_drafts: HashSet<Id>,
+    /// An automatic draft stays on the chosen machine. Reopening a draft
+    /// with text must never move its contents to a different server.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    routing: HashMap<Id, DraftRoute>,
     /// Built-in choice at startup, for recognizing an older draft carrying
     /// a different model even when its local origin was lost.
     #[serde(skip)]
@@ -70,7 +80,16 @@ impl ModelHistory {
         history
     }
 
+    // The primary window owns the per-machine file. The pop-out hands
+    // back only its own thread's model choice, never a stale copy of it.
+    pub(super) fn for_window(&mut self) {
+        self.path.clear();
+    }
+
     fn save(&self) -> anyhow::Result<()> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
         let Some(dir) = self.path.parent() else {
             return Ok(());
         };
@@ -188,8 +207,27 @@ impl ModelHistory {
         }
     }
 
+    pub(super) fn route(&self, id: Id) -> Option<DraftRoute> {
+        self.routing.get(&id).copied()
+    }
+
+    pub(super) fn set_route(&mut self, id: Id, route: Option<DraftRoute>) {
+        if self.route(id) == route {
+            return;
+        }
+        if let Some(route) = route {
+            self.routing.insert(id, route);
+        } else {
+            self.routing.remove(&id);
+        }
+        if let Err(error) = self.save() {
+            eprintln!("Could not save draft routing: {error}");
+        }
+    }
+
     pub(super) fn accepted(&mut self, id: Id, choice: &Selection) {
         self.inherited.remove(&id);
+        let routed = self.routing.remove(&id).is_some();
         let automatic = self.automatic_drafts.remove(&id);
         let seeded = self.reseeded.remove(&id).is_some();
         let accepted = self
@@ -199,7 +237,11 @@ impl ModelHistory {
         if accepted {
             self.drafts.remove(&id);
         }
-        if (self.draft_permissions.remove(&id).is_some() || automatic || seeded || accepted)
+        if (self.draft_permissions.remove(&id).is_some()
+            || automatic
+            || seeded
+            || accepted
+            || routed)
             && let Err(e) = self.save()
         {
             eprintln!("Could not save model history: {e}");
@@ -208,10 +250,11 @@ impl ModelHistory {
 
     pub(super) fn clear_draft(&mut self, id: Id) {
         self.inherited.remove(&id);
+        let routed = self.routing.remove(&id).is_some();
         let was_automatic = self.automatic_drafts.remove(&id);
         let seeded = self.reseeded.remove(&id).is_some();
         let permission = self.draft_permissions.remove(&id).is_some();
-        if (self.drafts.remove(&id).is_some() || was_automatic || seeded || permission)
+        if (self.drafts.remove(&id).is_some() || was_automatic || seeded || permission || routed)
             && let Err(e) = self.save()
         {
             eprintln!("Could not clear saved model: {e}");
@@ -286,8 +329,12 @@ impl Workspace {
     }
 
     pub(super) fn remember_model(&mut self, selection: &Selection) {
+        self.remember_window_model(self.selected, selection);
+    }
+
+    pub(super) fn remember_window_model(&mut self, id: Option<Id>, selection: &Selection) {
         let choice = model_only(selection.clone());
-        if choice == model_only(self.selection.clone()) {
+        if id == self.selected && choice == model_only(self.selection.clone()) {
             return;
         }
         let history = &mut self.model_history;
@@ -301,7 +348,7 @@ impl Workspace {
         history.recent.retain(|s| s.provider != choice.provider);
         history.recent.insert(0, choice.clone());
         history.recent.truncate(32);
-        if let Some(id) = self.selected {
+        if let Some(id) = id {
             history.drafts.insert(id, choice);
         }
         if let Err(e) = history.save() {

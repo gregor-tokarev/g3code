@@ -180,6 +180,7 @@ pub(super) struct ProviderForm {
     identity_for: String,
     suggested_id: String,
     id_taken: Vec<String>,
+    available_drivers: Vec<String>,
     attempted_identity: bool,
     pub id: Entity<InputState>,
     pub label: Entity<InputState>,
@@ -223,6 +224,21 @@ impl ProviderForm {
         }
     }
 
+    fn activates_driver(&self, id: &str) -> bool {
+        !self.manual
+            && id.eq_ignore_ascii_case(self.provider)
+            && self
+                .available_drivers
+                .iter()
+                .any(|driver| driver == self.provider)
+    }
+    fn id_in_use(&self, id: &str) -> bool {
+        !self.activates_driver(id)
+            && self
+                .id_taken
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(id))
+    }
     fn suggested_id(&self, label: &str) -> String {
         let driver = if self.manual {
             "acpRegistry".to_string()
@@ -236,7 +252,11 @@ impl ProviderForm {
                 .collect::<Vec<_>>()
                 .join("_")
                 .to_ascii_lowercase();
-            if clean.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            if clean
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            {
                 clean
             } else {
                 format!("provider_{clean}")
@@ -258,11 +278,7 @@ impl ProviderForm {
         };
         let mut id = base.to_owned();
         let mut serial = 1;
-        while self
-            .id_taken
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&id))
-        {
+        while self.id_in_use(&id) {
             serial += 1;
             let suffix = format!("_{serial}");
             id = format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())]);
@@ -388,11 +404,7 @@ impl ProviderForm {
                 "Instance ID must start with a letter and use only letters, digits, '-', or '_'."
                     .into(),
             )
-        } else if self
-            .id_taken
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&id))
-        {
+        } else if self.id_in_use(&id) {
             Some(format!("An instance named '{id}' already exists."))
         } else {
             None
@@ -509,6 +521,13 @@ impl Workspace {
             identity_for: String::new(),
             suggested_id: String::new(),
             attempted_identity: false,
+            available_drivers: self
+                .state
+                .providers
+                .iter()
+                .filter(|p| !self.provider_enabled(&p.name) && self.state.can_activate(p))
+                .map(|p| p.name.clone())
+                .collect(),
             id_taken: self
                 .state
                 .providers
@@ -582,8 +601,7 @@ impl Workspace {
                     .iter()
                     .any(|p| !p.custom && p.name == form.provider)
             {
-                form.error =
-                    Some("No native driver is installed. Use a local ACP command.".into());
+                form.error = Some("No native driver is installed. Use a local ACP command.".into());
                 return;
             }
             match form.prepare(cx, &self.preferences.registry) {
@@ -593,22 +611,22 @@ impl Workspace {
             return;
         }
         form.attempted_identity = true;
-        let identity = match form.identity(cx) {
+        let mut identity = match form.identity(cx) {
             Ok(value) => value,
             Err(e) => {
                 form.error = Some(e.to_string());
                 return;
             }
         };
-        if form
-            .id_taken
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(&identity.id))
-            || self
-                .state
-                .providers
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&identity.id))
+        let activate_builtin = form.activates_driver(&identity.id);
+        if activate_builtin {
+            identity.id = form.provider.to_owned();
+        }
+        if form.id_in_use(&identity.id)
+            || self.state.providers.iter().any(|p| {
+                p.name.eq_ignore_ascii_case(&identity.id)
+                    && !(activate_builtin && self.state.can_activate(p))
+            })
         {
             form.error = Some("That ID is already in use. Choose a different one.".into());
             return;
@@ -676,6 +694,7 @@ impl Workspace {
             }
         };
         match self.client.send(Request::AddAgent {
+            activate_builtin,
             name: identity.id.clone(),
             executable,
             arguments,

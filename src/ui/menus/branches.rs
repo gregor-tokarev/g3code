@@ -50,7 +50,7 @@ impl Workspace {
             } else {
                 ""
             };
-            let action = if let Some(plan) = &t.planned_worktree {
+            let action = if let Some(plan) = self.draft_worktree_plan(t) {
                 let selected = WorktreePlan {
                     start_ref: Some(b.name.clone()),
                     start_remote: b.remote.clone(),
@@ -73,7 +73,7 @@ impl Workspace {
                 action,
             });
         }
-        if t.planned_worktree.is_none()
+        if self.draft_worktree_plan(t).is_none()
             && !name.is_empty()
             && !self.branches.iter().any(|b| b.name == name)
         {
@@ -92,7 +92,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn draft_branch<'a>(&'a self, t: &'a api::Thread) -> &'a str {
-        if let Some(plan) = &t.planned_worktree {
+        if let Some(plan) = self.draft_worktree_plan(t) {
             if let Some(start) = plan.start_ref.as_deref() {
                 return start;
             }
@@ -101,9 +101,7 @@ impl Workspace {
                 .projects
                 .iter()
                 .any(|p| Some(p.id) == t.project && p.path != t.cwd);
-            if !linked
-                && let Some(default) = self.default_worktree_base()
-            {
+            if !linked && let Some(default) = self.default_worktree_base() {
                 return &default.name;
             }
         }
@@ -115,7 +113,7 @@ impl Workspace {
         if name.starts_with("HEAD ") {
             return "Select ref".into();
         }
-        let Some(plan) = &t.planned_worktree else {
+        let Some(plan) = self.draft_worktree_plan(t) else {
             return name.into();
         };
         let has_remote = plan.start_remote.is_some()
@@ -342,6 +340,16 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn toggle_start_from_remote(&mut self) {
+        if let Some(id) = self
+            .current()
+            .filter(|t| t.planned_worktree.is_none())
+            .map(|t| t.id)
+            && let Some(choices) = self.multiple_models.get_mut(&id)
+        {
+            choices.plan.from_remote = !choices.plan.from_remote;
+            self.parked_worktrees.insert(id, choices.plan.clone());
+            return;
+        }
         if let Some(t) = self.current().filter(|t| t.unsent)
             && let Some(mut plan) = t.planned_worktree.clone()
         {
@@ -367,12 +375,16 @@ impl Workspace {
             "tab" if !k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt => {
                 if k.modifiers.shift && on_trigger {
                     self.act(Act::Dismiss, window, cx);
-                    self.area_focus.navigation["workspace"].focus(window, cx);
+                    if self.has_multiple_models() {
+                        self.area_focus.rest_model.focus(window, cx);
+                    } else {
+                        self.area_focus.navigation["workspace"].focus(window, cx);
+                    }
                 } else if on_trigger || k.modifiers.shift && on_toggle {
                     self.query.update(cx, |q, cx| q.focus(window, cx));
                 } else if k.modifiers.shift {
                     nav["branch"].focus(window, cx);
-                } else if t.planned_worktree.is_some() && !on_toggle {
+                } else if self.draft_worktree_plan(t).is_some() && !on_toggle {
                     toggle.focus(window, cx);
                 } else {
                     self.act(Act::Dismiss, window, cx);

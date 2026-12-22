@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) enum Tab {
     Side(Id),
+    LinkedThread(Id, Id),
     Browser(Id),
     Terminal(Id),
     Device,
@@ -25,6 +26,7 @@ impl Tab {
     fn saved(panel: Panel) -> Option<Self> {
         match panel {
             Panel::Side(id) => Some(Self::Side(id)),
+            Panel::LinkedThread(machine, thread) => Some(Self::LinkedThread(machine, thread)),
             Panel::BrowserTab(id) => Some(Self::Browser(id)),
             Panel::TerminalTab(group) => Some(Self::Terminal(group)),
             Panel::Device => Some(Self::Device),
@@ -42,6 +44,7 @@ impl Tab {
     pub(super) fn panel(self) -> Panel {
         match self {
             Self::Side(id) => Panel::Side(id),
+            Self::LinkedThread(machine, thread) => Panel::LinkedThread(machine, thread),
             Self::Browser(id) => Panel::BrowserTab(id),
             Self::Terminal(group) => Panel::TerminalTab(group),
             Self::Device => Panel::Device,
@@ -183,6 +186,14 @@ pub(in crate::ui) enum FileOpenReply {
     Ignore,
 }
 
+struct Opening {
+    serial: u64,
+    thread: Id,
+    path: PathBuf,
+    temporary: bool,
+    origin: Option<Panel>,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     directory: PathBuf,
@@ -193,7 +204,7 @@ pub(super) struct Navigation {
     waiting: HashMap<u64, (Id, PathBuf, Panel)>,
     active: Option<u64>,
     // Only the most recent user selection can replace the active editor.
-    opening: Option<(u64, bool, Option<Panel>)>,
+    opening: Option<Opening>,
     pub(super) returning: Option<(PathBuf, PathBuf)>,
     pub(super) from_tab: bool,
     reads: HashSet<u64>,
@@ -378,19 +389,25 @@ impl Workspace {
         let request = if self.client.local.is_some()
             && let Some(root) = self.panel_state.files.local_documents.get(&path)
         {
-            Request::DesktopRead(id, root.clone(), path)
+            Request::DesktopRead(id, root.clone(), path.clone())
         } else {
             Self::file_request(
                 &self.state.projects,
                 id,
-                WorkspaceAction::Read(path),
+                WorkspaceAction::Read(path.clone()),
                 &provider,
             )
         };
         match self.client.send(request) {
             Ok(serial) => {
                 nav.loaded(Panel::Document);
-                nav.opening = Some((serial, temporary, self.panel));
+                nav.opening = Some(Opening {
+                    serial,
+                    thread: id,
+                    path,
+                    temporary,
+                    origin: self.panel,
+                });
                 nav.reads.insert(serial);
             }
             Err(error) => {
@@ -411,6 +428,7 @@ impl Workspace {
         &mut self,
         serial: Option<u64>,
         event: &mut api::Event,
+        cx: &App,
     ) -> FileOpenReply {
         if let Some(serial) = serial
             && let Some((owner, path, local_text, editor)) =
@@ -482,14 +500,18 @@ impl Workspace {
         let Some(serial) = serial.filter(|s| nav.reads.remove(s)) else {
             return FileOpenReply::Proceed(FileOpenMode::Open { temporary: false });
         };
-        let Some((latest, temporary, origin)) = nav.opening else {
+        let Some(Opening {
+            thread,
+            path,
+            temporary,
+            origin,
+            ..
+        }) = nav.opening.take_if(|request| request.serial == serial)
+        else {
             return FileOpenReply::Ignore;
         };
-        if serial != latest {
-            return FileOpenReply::Ignore;
-        }
-        nav.opening = None;
-        if origin != self.panel
+        if self.selected != Some(thread)
+            || origin != self.panel
             || nav
                 .returning
                 .as_ref()
@@ -500,18 +522,39 @@ impl Workspace {
             return FileOpenReply::Ignore;
         }
         if let api::Event::Error(reason) = &*event {
+            if files::preview_reason(reason).is_some()
+                && !self
+                    .docs
+                    .get(&thread)
+                    .is_some_and(|doc| doc.dirty(cx) || doc.reviewing(cx))
+                && let Some(cwd) = self.current().map(|t| t.cwd.clone())
+            {
+                self.jump = None;
+                self.docs.remove(&thread);
+                self.panel_state.set_owner((thread, cwd));
+                self.finish_crumb(&path);
+                if !self.panel_state.navigation.from_tab {
+                    self.panel_state.remove_root_explorer();
+                }
+                self.panel_state.reveal_file(&path, false, temporary);
+                self.panel_state.files.unavailable = Some((path, reason.clone()));
+                self.panel_state.last = None;
+                self.panel = Some(Panel::Document);
+                self.remember_panels();
+                return FileOpenReply::Handled;
+            }
             let state = &mut self.panel_state.files;
             // A just-removed file may still be referenced by the breadcrumb.
             // Keep its original revision for the normal stale-save guard.
             if !self.client.remote
                 && reason.contains("No such file or directory")
-                && let Some((_, target)) = &nav.returning
+                && let Some((_, target)) = &self.panel_state.navigation.returning
                 && let Some(id) = self.selected
                 && let Some((path, text, hash)) = state.previous.take_if(|(p, ..)| p == target)
             {
                 *event = api::Event::Workspace(id, WorkspaceResult::File(path, text, hash));
             } else {
-                nav.returning = None;
+                self.panel_state.navigation.returning = None;
             }
         }
         FileOpenReply::Proceed(FileOpenMode::Open { temporary })
@@ -629,6 +672,9 @@ impl Workspace {
         let Some((id, cwd)) = &state.owner else {
             return;
         };
+        if self.popouts.contains(*id) {
+            return;
+        }
         if self.selected != Some(*id) || self.current().is_none_or(|t| t.cwd != *cwd) {
             return;
         }
@@ -714,11 +760,13 @@ impl Workspace {
                 let bookmark = state
                     .browser_tab(bid)
                     .map(browser::Browser::bookmark)
-                    .or_else(|| state.pending_browsers.get(&bid).map(|b| browser::Bookmark {
-                        chosen: b.chosen.clone(),
-                        url: b.url.clone(),
-                        file: None,
-                    }))
+                    .or_else(|| {
+                        state.pending_browsers.get(&bid).map(|b| browser::Bookmark {
+                            chosen: b.chosen.clone(),
+                            url: b.url.clone(),
+                            file: None,
+                        })
+                    })
                     .unwrap_or_default();
                 let url = if bookmark.file.is_some() {
                     String::new()
@@ -1254,7 +1302,9 @@ impl Workspace {
                 && let Some(path) = self.panel_state.navigation.document.take()
                 && !self.docs.contains_key(&id)
             {
-                let label = if error.contains("binary") || error.contains("inside this project") {
+                let label = if files::preview_reason(error).is_some()
+                    || error.contains("inside this project")
+                {
                     error.to_owned()
                 } else {
                     "The file could not be accessed or read. It may be missing or inaccessible."

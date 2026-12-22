@@ -15,6 +15,8 @@ enum Focus {
 
 #[derive(Default)]
 pub(in crate::ui) struct MoveThread {
+    leave_missing: Option<PathBuf>,
+    pub(in crate::ui) host: Option<EntityId>,
     // No selection is different from deliberately moving to No project.
     target: Option<Id>,
     focus: Focus,
@@ -26,17 +28,84 @@ pub(in crate::ui) struct MoveThread {
 impl Workspace {
     pub(in crate::ui) const MOVE_SUCCESS: &'static str = "Thread workspace updated";
 
+    pub(in crate::ui) fn leave_missing_workspace(
+        &mut self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.current().filter(|t| t.id == id && self.status.missing) else {
+            return;
+        };
+        let previous = t.cwd.clone();
+        self.show_menu(Menu::Move(id), window, cx);
+        self.move_thread.leave_missing = Some(previous);
+        self.move_thread.target = Some(Id::nil());
+        self.move_thread.focus = Focus::Cancel;
+        self.move_thread.keyboard = true;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn move_into_folder(
+        &mut self,
+        (host, id): sidebar::selection::ThreadKey,
+        target: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = host.and_then(|h| self.other_host(h, cx));
+        if host.is_some() && view.is_none() {
+            return;
+        }
+        let owner = view.as_ref().map_or(&*self, |v| v.read(cx));
+        if !owner.state.threads.iter().any(|t| {
+            t.id == id
+                && !t.running
+                && !t.unsent
+                && t.project
+                    .map(|id| owner.project_group_id(id))
+                    .unwrap_or_default()
+                    != target
+        }) {
+            return;
+        }
+        self.act(Act::Menu(Menu::Move(id)).on_host(host), window, cx);
+        if self.menu == Some(Menu::Move(id)) && self.move_targets(id, cx).contains(&target) {
+            self.move_thread.target = Some(target);
+            self.move_thread.focus = Focus::Submit;
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn move_targets(&self, id: Id, cx: &App) -> Vec<Id> {
-        let Some(t) = self.state.threads.iter().find(|t| t.id == id) else {
+        let view = self
+            .move_thread
+            .host
+            .and_then(|host| self.other_host(host, cx));
+        if self.move_thread.host.is_some() && view.is_none() {
+            return vec![];
+        }
+        let owner = view.as_ref().map_or(self, |v| v.read(cx));
+        let Some(t) = owner
+            .state
+            .threads
+            .iter()
+            .find(|t| t.id == id && !t.running && !t.unsent && t.section != Section::Archived)
+        else {
             return vec![];
         };
+        if self.move_thread.leave_missing.is_some() {
+            return vec![Id::nil()];
+        }
         let q = search_text(self.query.read(cx).value().trim());
-        let mut targets: Vec<_> = self
+        let mut targets: Vec<_> = owner
             .state
             .projects
             .iter()
             .filter(|p| {
-                !self.project_archived(p.id)
+                !owner.project_archived(p.id)
                     && (Some(p.id) != t.project || p.path != t.cwd)
                     && (q.is_empty()
                         || search_text(&p.name).contains(&q)
@@ -44,7 +113,7 @@ impl Workspace {
             })
             .map(|p| p.id)
             .collect();
-        if q.is_empty() && t.project.is_some() && self.state.scratch_workspace_root.is_some() {
+        if q.is_empty() && t.project.is_some() && owner.state.scratch_workspace_root.is_some() {
             targets.push(Id::nil());
         }
         targets
@@ -66,13 +135,47 @@ impl Workspace {
         else {
             return;
         };
+        let edit = match self.move_thread.leave_missing.clone() {
+            Some(path) => Edit::LeaveMissing(path),
+            None => Edit::Move((!target.is_nil()).then_some(target)),
+        };
+        if let Some(host) = self.move_thread.host {
+            let Some(view) = self.other_host(host, cx) else {
+                return;
+            };
+            if view
+                .read(cx)
+                .docs
+                .get(&id)
+                .is_some_and(|d| d.dirty(cx) || d.reviewing(cx))
+            {
+                self.move_thread.error =
+                    Some("Save or discard the open file on that machine first.".into());
+                cx.notify();
+                return;
+            }
+            let origin = cx.weak_entity();
+            self.move_thread.error = None;
+            match view.update(cx, |owner, _| {
+                owner
+                    .client
+                    .send(Request::Edit(id, edit))
+                    .inspect(|serial| {
+                        owner.routed_moves.insert(*serial, origin);
+                    })
+            }) {
+                Ok(serial) => self.move_thread.pending = Some(serial),
+                Err(error) => self.move_thread.error = Some(error.to_string()),
+            }
+            cx.notify();
+            return;
+        }
         if !self.guard_document(id, window, cx) {
             self.menu = None;
             self.back_menu.clear();
             return;
         }
         self.move_thread.error = None;
-        let edit = Edit::Move((!target.is_nil()).then_some(target));
         match self.client.send(Request::Edit(id, edit)) {
             Ok(serial) => self.move_thread.pending = Some(serial),
             Err(error) => self.move_thread.error = Some(error.to_string()),
@@ -87,6 +190,38 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let host = self.host_id;
+        if matches!(event, api::Event::Disconnected(_)) {
+            for (serial, origin) in std::mem::take(&mut self.routed_moves) {
+                let _ = origin.update(cx, |win, cx| {
+                    if win.move_thread.host == Some(host) && win.move_thread.pending == Some(serial)
+                    {
+                        win.move_thread.pending = None;
+                        win.move_thread.error = Some(
+                            "This machine disconnected. Check the thread before trying again."
+                                .into(),
+                        );
+                        cx.notify();
+                    }
+                });
+            }
+        } else if let Some(serial) = serial
+            && let Some(origin) = self.routed_moves.remove(&serial)
+        {
+            let event = event.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = origin.update(cx, |win, cx| {
+                    if win.move_thread.host == Some(host) && win.move_thread.pending == Some(serial)
+                    {
+                        win.finish_thread_move(&event, window, cx);
+                    }
+                });
+            });
+            return true;
+        }
+        if self.move_thread.host.is_some() {
+            return false;
+        }
         let Some(waiting) = self.move_thread.pending else {
             return false;
         };
@@ -97,6 +232,14 @@ impl Workspace {
         if serial != Some(waiting) {
             return false;
         }
+        self.finish_thread_move(event, window, cx)
+    }
+    fn finish_thread_move(
+        &mut self,
+        event: &api::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.move_thread.pending = None;
         if !matches!(self.menu, Some(Menu::Move(_))) {
             return false;
@@ -200,12 +343,15 @@ impl Workspace {
                 }
             }
             "tab" => {
-                let mut stops = vec![Focus::Search];
-                if self.menu_scroll.max_offset().y > px(1.) || focus == Focus::List {
-                    stops.push(Focus::List);
-                }
-                if !targets.is_empty() {
-                    stops.push(Focus::Destination);
+                let mut stops = Vec::new();
+                if self.move_thread.leave_missing.is_none() {
+                    stops.push(Focus::Search);
+                    if self.menu_scroll.max_offset().y > px(1.) || focus == Focus::List {
+                        stops.push(Focus::List);
+                    }
+                    if !targets.is_empty() {
+                        stops.push(Focus::Destination);
+                    }
                 }
                 stops.push(Focus::Cancel);
                 if selected.is_some() {
@@ -268,6 +414,7 @@ impl Workspace {
             512.
         };
         let state = &self.move_thread;
+        let leaving = state.leave_missing.is_some();
         let busy = state.pending.is_some();
         let targets = self.move_targets(id, cx);
         let selected = state.target.filter(|t| targets.contains(t));
@@ -277,12 +424,20 @@ impl Workspace {
         let active = !self.sheet_over_query(window, cx);
         let highlighted = |f| active && state.keyboard && focus == f;
         let search_focused = active && focus == Focus::Search;
-        let source = self
-            .state
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| &t.cwd);
+        let view = state.host.and_then(|host| self.other_host(host, cx));
+        let owner = if state.host.is_some() {
+            view.as_ref().map(|v| v.read(cx))
+        } else {
+            Some(self)
+        };
+        let source = owner.and_then(|owner| {
+            owner
+                .state
+                .threads
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| &t.cwd)
+        });
         let path_label = |path: &PathBuf, available: f32| {
             // The desktop uses break-all. Once we break the monospace path at
             // the column edge, don't let the text engine wrap it again at '/'.
@@ -348,14 +503,20 @@ impl Workspace {
             .pb(px(if narrow { 16. } else { 12. }))
             .gap(px(8.))
             .child(
-                title("Move thread to project")
-                    .text_size(px(20.))
-                    .line_height(px(28.)),
+                title(if leaving {
+                    "Continue without project"
+                } else {
+                    "Move thread to project"
+                })
+                .text_size(px(20.))
+                .line_height(px(28.)),
             )
-            .child(div().text_color(self.dim()).child(
-                "The conversation stays with the thread. Files stay in their current folder.",
-            ))
-            .child(search);
+            .child(div().text_color(self.dim()).child(if leaving {
+                "This thread will continue in an empty folder. Its conversation stays here."
+            } else {
+                "The conversation stays with the thread. Files stay in their current folder."
+            }))
+            .when(!leaving, |h| h.child(search));
         let mut body = col()
             .id("move-destinations")
             .min_h_0()
@@ -365,7 +526,7 @@ impl Workspace {
             .gap(px(12.))
             .overflow_y_scroll()
             .track_scroll(&self.menu_scroll)
-            .when_some(source, |s, path| {
+            .when_some(source.filter(|_| !leaving), |s, path| {
                 s.child(
                     col()
                         .gap(px(4.))
@@ -376,10 +537,14 @@ impl Workspace {
                 )
             });
         if targets.is_empty() {
-            body = body.child(div().text_color(self.dim()).child("No matching projects."));
+            body = body.child(div().text_color(self.dim()).child(if owner.is_none() {
+                "This machine is no longer connected."
+            } else {
+                "No matching projects."
+            }));
         }
-        for (index, target) in targets.into_iter().enumerate() {
-            let project = self.state.projects.iter().find(|p| p.id == target);
+        for (index, target) in targets.into_iter().filter(|_| !leaving).enumerate() {
+            let project = owner.and_then(|o| o.state.projects.iter().find(|p| p.id == target));
             let checked = Some(target) == selected;
             let focused =
                 highlighted(Focus::Destination) && (checked || (selected.is_none() && index == 0));
@@ -489,7 +654,13 @@ impl Workspace {
                 r.opacity(0.6).cursor_default().hover(move |s| s.bg(accent))
             })
             .when(!disabled, |r| r.hover(|s| s.bg(rgb(0x4779ff))))
-            .child(if busy { "Saving…" } else { "Move thread" });
+            .child(if busy {
+                "Saving…"
+            } else if leaving {
+                "Continue"
+            } else {
+                "Move thread"
+            });
         let footer = row()
             .flex_none()
             .px(px(24.))
@@ -527,7 +698,14 @@ impl Workspace {
             .shadow_xl()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(header)
-            .child(self.dialog_panel(body, &self.menu_scroll, highlighted(Focus::List), narrow))
+            .when(!leaving || state.error.is_some(), |s| {
+                s.child(self.dialog_panel(
+                    body,
+                    &self.menu_scroll,
+                    highlighted(Focus::List),
+                    narrow,
+                ))
+            })
             .child(footer)
             .when(!busy, |r| {
                 r.child(

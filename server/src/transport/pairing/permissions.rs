@@ -1,21 +1,39 @@
 use crate::{Edit, Request, WorkspaceAction};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Scope {
+    #[value(name = "orchestration:read")]
     View,
+    #[value(name = "orchestration:operate")]
     Operate,
+    #[value(name = "settings:write")]
     Settings,
+    #[value(name = "providers:manage")]
     Providers,
+    #[value(name = "diagnostics:read")]
     Diagnostics,
+    #[value(name = "terminal:read")]
     TerminalRead,
+    #[value(name = "terminal:operate")]
     TerminalUse,
+    #[value(name = "source-control:write")]
     Git,
+    #[value(name = "filesystem:read")]
     Read,
+    #[value(name = "filesystem:write")]
     Write,
 }
 
 impl Scope {
+    pub fn name(&self) -> String {
+        use clap::ValueEnum;
+        self.to_possible_value()
+            .expect("scope has a CLI name")
+            .get_name()
+            .to_owned()
+    }
+
     pub const STANDARD: [Self; 10] = [
         Self::View,
         Self::Operate,
@@ -38,11 +56,29 @@ impl Scope {
 
 /// Enforce each capability before a command can reach the engine or its work queue.
 /// Viewing the environment is mandatory for the desktop's broadcast subscription.
-pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
+pub fn permits(scopes: &[Scope], req: &Request) -> bool {
     use Scope::*;
     use WorkspaceAction as W;
     let has = |s| scopes.contains(&s);
     if !has(View) {
+        return false;
+    }
+    // A direct desktop connection can already read this server's history.
+    // Its agents must never use this server's outgoing machine links to
+    // obtain a second hop. Apply the same rule to queued replacements.
+    let references = match req {
+        Request::Send(_, p)
+        | Request::SubmitDraft(_, p)
+        | Request::SubmitInWorktree(_, _, p)
+        | Request::Redirect(_, _, p)
+        | Request::Stash(_, p)
+        | Request::Task(_, crate::TaskAction::Create(_, p)) => &p.readable_threads[..],
+        Request::Task(_, crate::TaskAction::Save(task)) => &task.prompt.readable_threads,
+        Request::Edit(_, Edit::UpdateQueued { replacement, .. }) => &replacement.readable_threads,
+        Request::SubmitModels(_, batch) => &batch.readable_threads,
+        _ => &[],
+    };
+    if references.iter().any(|r| r.environment.is_some()) {
         return false;
     }
     match req {
@@ -56,6 +92,7 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
             }
         }
         Request::ListUnusedWorktrees
+        | Request::SetUsageHistory { .. }
         | Request::Link(_)
         | Request::Generator(_)
         | Request::SetCleanup(..)
@@ -69,20 +106,37 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
         | Request::SetProviderRuntime { .. }
         | Request::SetProviderVariable { .. } => false,
         Request::Snapshot
+        | Request::InspectThread(_)
+        | Request::ThreadActivity(_)
         | Request::History(_)
+        | Request::ReadTranscript(_)
         | Request::Search(_)
         | Request::SearchMessages(_) => true,
+        Request::PrepareTriage
+        | Request::AttachTranscript { .. }
+        | Request::StageAttachment(_)
+        | Request::CancelUpload(_) => has(Operate) && has(Write),
+        Request::ReadAttachment(..) => has(Read),
         Request::HostResources => has(Diagnostics),
+        Request::ReadUsageHistory => has(Diagnostics) && has(Read),
         Request::Terminals(_) | Request::Scrollback(..) => has(TerminalRead),
         Request::Terminal(..) => has(TerminalUse) && has(TerminalRead),
         Request::Settings(_) => has(Settings),
+        Request::SetModelPrices { .. } => has(Settings) && has(Diagnostics),
         Request::SetActions { .. } => has(Settings) && has(TerminalRead) && has(TerminalUse),
         Request::AddAgent {
+            activate_builtin,
             driver,
             variables,
             runtime,
             ..
-        } => has(Providers) && driver.is_none() && variables.is_empty() && runtime.is_empty(),
+        } => {
+            has(Providers)
+                && !activate_builtin
+                && driver.is_none()
+                && variables.is_empty()
+                && runtime.is_empty()
+        }
         Request::RemoveAgent(_) | Request::RefreshProviders => has(Providers),
         Request::CheckoutPull { .. } => false,
         Request::PullDetail(_) | Request::PullDiff(_) => has(Operate) && has(Read),
@@ -93,6 +147,7 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
         | Request::RefreshProjectFile(_)
         | Request::BrowseFolders(_)
         | Request::Repository(..) => has(Read),
+        Request::ViewProject(_, _, action) => has(Read) && action.can_view_project(),
         Request::TrackFolder { .. } => has(Operate) && has(Read),
         Request::DesktopTree(..) | Request::DesktopRead(..) => false,
         Request::ProjectFile(_, _, action) => {
@@ -147,6 +202,13 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
             | W::Worktree(_)
             | W::Init => has(Git),
         },
+        // Opening an existing directory performs the same operation as
+        // AddProject. Never permit creation or a clone through this branch.
+        Request::OpenProjectFolder {
+            create: false,
+            origin: None,
+            ..
+        } => has(Operate) && has(Read),
         Request::OpenProjectFolder {
             origin: Some(source),
             ..
@@ -157,6 +219,10 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
         | Request::OpenProjectFolder { .. }
         | Request::Edit(_, Edit::Promote(_)) => has(Operate) && has(Write) && has(Git),
         Request::RemoveProjectAndThreads(_) => has(Operate) && has(Settings),
+        Request::RecoverWorkspace { project, .. } => {
+            has(Operate) && has(Read) && (project.is_none() || has(Settings))
+        }
+        Request::Edit(_, Edit::LeaveMissing(_)) => has(Operate) && has(Read),
         Request::ScanHistory(_)
         | Request::ImportHistory { .. }
         | Request::AddProject(_)
@@ -170,6 +236,7 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
             ..
         }
         | Request::CancelWorktree(..)
+        | Request::SubmitModels(..)
         | Request::SubmitInWorktree(..) => has(Operate) && has(Git),
         Request::Edit(
             _,
@@ -178,13 +245,18 @@ pub(crate) fn permits(scopes: &[Scope], req: &Request) -> bool {
                 ..
             },
         ) => has(Operate) && has(Write),
+        Request::AnswerWithFiles { .. } => has(Operate) && has(Write),
+        Request::Edit(_, Edit::AdoptThread) => Scope::STANDARD.into_iter().all(has),
         Request::Edit(..)
+        | Request::SetThreadGroup { .. }
+        | Request::PlaceThreads(_)
         | Request::New { .. }
         | Request::Fork(..)
         | Request::SideChat(..)
         | Request::RenameProject(..)
         | Request::RemoveProject(_)
         | Request::Send(..)
+        | Request::PostMessage { .. }
         | Request::SubmitDraft(..)
         | Request::Redirect(..)
         | Request::Steer(..)

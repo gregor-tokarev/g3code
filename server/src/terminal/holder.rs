@@ -11,7 +11,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -108,19 +108,9 @@ fn socket_path(directory: &Path, (thread, id): (Id, Id)) -> PathBuf {
     directory.join(format!("{thread}_{id}.sock"))
 }
 
-// sockaddr_un.sun_path is just 104 bytes on macOS. Use a short, private
-// alias during bind/connect only, without changing the server's working dir.
 fn with_socket_path<T>(path: &Path, open: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-    if path.as_os_str().len() < 104 {
-        return open(path);
-    }
-    let tmp = tempfile::Builder::new()
-        .prefix("")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")?;
-    let alias = tmp.path().join("t");
-    symlink(path.parent().unwrap(), &alias)?;
-    open(&alias.join(path.file_name().unwrap()))
+    let (path, _alias) = crate::transport::local::short_socket_path(path)?;
+    open(&path)
 }
 
 fn cleanup(socket: &Path) {
@@ -416,6 +406,7 @@ pub fn run_pty_holder() -> Result<()> {
         let files = Files(path.clone());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let (mut pty, reader) = pty::Pty::spawn(
+            meta.thread_id,
             &meta.cwd,
             project.as_deref(),
             size(meta.rows, meta.cols),

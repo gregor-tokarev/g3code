@@ -66,6 +66,16 @@ impl Workspace {
                 if !marker.is_dir() {
                     std::fs::create_dir(&marker)?;
                 }
+                let owner = if local.entity_id() == self.host_id {
+                    &*self
+                } else {
+                    local.read(cx)
+                };
+                if let Some(server) = owner.client.local.clone() {
+                    tokio::spawn(async move {
+                        server.release_temporary_links().await;
+                    });
+                }
                 self.remove_session(&local, window, cx);
             } else {
                 let client = Client::start(base, None, true)?;
@@ -91,12 +101,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn check_detach(&self, view: &Entity<Self>, cx: &App) -> anyhow::Result<()> {
+    pub(super) fn check_detach(&self, view: &Entity<Self>, cx: &App) -> anyhow::Result<()> {
         let workspace = if view.entity_id() == self.host_id {
             self
         } else {
             view.read(cx)
         };
+        anyhow::ensure!(
+            !workspace.popouts.is_open(),
+            "Bring back any popped-out threads on this machine first."
+        );
         anyhow::ensure!(
             !workspace.needs_attention(cx) && workspace.closing.is_none(),
             "Finish saving drafts and documents on {} first.",
@@ -104,7 +118,12 @@ impl Workspace {
         );
         Ok(())
     }
-    fn remove_session(&mut self, view: &Entity<Self>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_session(
+        &mut self,
+        view: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let routes = cx.global_mut::<Routes>();
         routes.open.retain(|r| r.workspace != *view);
         if routes.foreground == *view {
@@ -116,10 +135,11 @@ impl Workspace {
                     .parent()
                     .unwrap_or(Path::new("."))
                     .to_owned();
-                cx.new(|cx| Workspace::new(Client::chooser(base), false, None, window, cx))
+                cx.new(|cx| Workspace::new(Client::chooser(base), false, None, None, window, cx))
             });
             self.activate_other(&next, window, cx);
         }
+        Desktop::sidebar_membership_changed(true, cx);
         cx.refresh_windows();
     }
 
@@ -139,8 +159,10 @@ impl Workspace {
             self.check_detach(v, cx)?;
         }
         let routes = cx.global_mut::<Routes>();
+        let receipt = routes.receipt(&endpoint);
         routes.save(&endpoint, None)?;
         routes.failed.retain(|(target, _)| *target != endpoint);
+        self.release_access(&endpoint, receipt, cx);
         if let Some(v) = view {
             self.remove_session(&v, window, cx);
         }

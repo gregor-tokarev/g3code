@@ -15,6 +15,7 @@ mod general;
 mod generators;
 mod hosting;
 mod keybindings;
+pub(in crate::ui) use keybindings::{shortcut_label, shortcut_parts};
 mod monitor;
 mod navigation;
 pub(in crate::ui) use navigation::TypedPrefix;
@@ -25,6 +26,8 @@ pub(super) use navigation::{rounded_scroll_fade, scroll_fade, settings_scrollbar
 pub(super) use system::Desktop;
 mod grouping;
 mod pages;
+mod project_picker;
+pub(super) use project_picker::ProjectReturn;
 mod provider_advanced;
 mod provider_form;
 mod provider_models;
@@ -75,6 +78,12 @@ pub(super) fn seed_settle_defaults(prefs: &mut std::collections::BTreeMap<String
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum ChoiceTarget {
+    Checkout(Id),
+    Environment(String),
+}
+
 #[derive(Default)]
 pub(super) struct SettingsState {
     cli_command: cli_command::CommandState,
@@ -96,6 +105,9 @@ pub(super) struct SettingsState {
     settle_scroll: Option<Pixels>,
     thread_traits: Option<thread_defaults::TraitsMenu>,
     this_machine: bool,
+    // The desktop returns to the conversation behind Settings on close,
+    // even when the selected project belongs to a different connection.
+    scope_origin: Option<EntityId>,
     previous_thread_default: Option<(Id, Selection)>,
     default_source: Option<&'static str>,
     worktree: Option<worktrees::Draft>,
@@ -144,7 +156,7 @@ pub(super) struct SettingsState {
     machine_menu: system::MachineMenu,
     scope: Option<Id>,
     checkout_only: bool,
-    grouping_target: Option<Id>,
+    choice_target: Option<ChoiceTarget>,
     tracked: Option<tracked::Form>,
     tracked_trigger: Option<(Id, FocusHandle)>,
     // Preserve row identities while the menu is open, even if projects reorder.
@@ -237,7 +249,10 @@ impl SettingsState {
     }
 
     pub(super) fn dialog_visible(&self) -> bool {
-        self.dialog.is_some() || self.usage.prices.is_some() || self.themes.modal()
+        self.dialog.is_some()
+            || self.usage.prices.is_some()
+            || self.usage.model.is_some()
+            || self.themes.modal()
     }
 
     pub(super) fn glass_menu_open(&self) -> bool {
@@ -307,7 +322,9 @@ impl SettingsState {
         }
         self.browser.close_menu();
         self.devices.close_menu();
+        self.usage.clear_history();
         self.usage.prices = None;
+        self.usage.model = None;
         self.target = None;
         self.scroll = ScrollHandle::new();
     }
@@ -321,7 +338,7 @@ enum Dialog {
     ProjectIcon,
     Tracked,
     RemoveProject(Id),
-    ForgetLink(Id),
+    ForgetLink(EntityId, Id),
     Generator,
     Scheduled,
     Rows,
@@ -381,76 +398,6 @@ impl Workspace {
             }
         } else {
             &self.state.machine
-        }
-    }
-    pub(super) fn notification(&mut self, id: Id, event: &str, window: &Window) {
-        let Some(thread) = self.state.threads.iter().find(|t| t.id == id) else {
-            return;
-        };
-        let active = window.is_window_active();
-        if self.state.options.in_app_notifications && active && self.selected != Some(id) {
-            self.toast = Some(format!("{event} · {}", thread.title));
-        }
-        let mode = self.preference(
-            "notifications",
-            if self.state.options.system_notifications {
-                "Notifications only"
-            } else {
-                "Off"
-            },
-        );
-        let sound = matches!(
-            mode,
-            "Sound only" | "Notifications with sound" | "Notifications and sound"
-        );
-        let notify = mode != "Off" && mode != "Sound only" && !active;
-        if sound || notify {
-            let body = event.to_string();
-            std::thread::spawn(move || {
-                if sound {
-                    #[cfg(target_os = "linux")]
-                    let _ = std::process::Command::new("canberra-gtk-play")
-                        .args(["-i", "message-new-instant"])
-                        .status()
-                        .or_else(|_| {
-                            std::process::Command::new("paplay")
-                                .arg("/usr/share/sounds/freedesktop/stereo/message-new-instant.oga")
-                                .status()
-                        });
-                    #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("afplay")
-                        .arg("/System/Library/Sounds/Glass.aiff")
-                        .status();
-                }
-                if !notify {
-                    return;
-                }
-                #[cfg(target_os = "linux")]
-                let mut cmd = {
-                    let mut c = std::process::Command::new("notify-send");
-                    c.args(["--app-name=G3 Code", "G3 Code", &body]);
-                    c
-                };
-                #[cfg(target_os = "macos")]
-                let mut cmd = {
-                    let mut c = std::process::Command::new("osascript");
-                    c.args([
-                        "-e",
-                        "on run argv",
-                        "-e",
-                        r#"display notification (item 1 of argv) with title "G3 Code""#,
-                        "-e",
-                        "end run",
-                        &body,
-                    ]);
-                    c
-                };
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let _ = cmd
-                    .env_remove("G3_TOKEN")
-                    .env_remove("G3_READ_TOKEN")
-                    .status();
-            });
         }
     }
     fn separate_fonts(&self) -> bool {

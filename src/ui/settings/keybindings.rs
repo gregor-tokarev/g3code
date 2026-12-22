@@ -449,8 +449,8 @@ fn command_order<'a>(id: &str, name: &'a str) -> (&'a str, usize) {
         "usage.limits" => 3,
         "usage.period.day" => 4,
         "usage.period.week" => 5,
-        "usage.period.month" => 6,
-        "usage.period.quarter" => 7,
+        "usage.period.month" | "usage.period.monthMac" => 6,
+        "usage.period.quarter" | "usage.period.quarterMac" => 7,
         _ => return (name, 0),
     };
     (
@@ -475,7 +475,7 @@ fn shortcut_input(key: &str) -> String {
         .join("+")
 }
 
-fn shortcut_parts(key: &str) -> Vec<&str> {
+pub(in crate::ui) fn shortcut_parts(key: &str) -> Vec<&str> {
     let mac = cfg!(target_os = "macos");
     let mut parts = Vec::new();
     let mut base = key;
@@ -516,7 +516,7 @@ fn shortcut_parts(key: &str) -> Vec<&str> {
     parts
 }
 
-fn shortcut_label(key: &str) -> String {
+pub(in crate::ui) fn shortcut_label(key: &str) -> String {
     shortcut_parts(key).join(if cfg!(target_os = "macos") { "" } else { "+" })
 }
 

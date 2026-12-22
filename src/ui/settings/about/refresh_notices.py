@@ -14,6 +14,16 @@ BUNDLES = {"g3code": "Desktop", "g3-server": "Server"}
 
 
 def notice(folder: Path, name: str) -> str:
+    if name == "zstd":
+        version = next(p["version"] for p in PACKAGES if p["name"] == "zstd-sys")
+        native = next((CARGO / "registry/src").glob(f"*/zstd-sys-{version}"))
+        return "\n\n".join(p.read_text().strip() for p in (
+            folder / "LICENSE", native / "zstd/LICENSE"
+        ))
+    if name == "fff-query-parser":
+        # Version 0.11.0 omits LICENSE and repository from the crate.
+        # Upstream commit 95fd777c2529fc7b4d7572dabff64cc07268f2c5.
+        return (ROOT / "assets/files/fff-LICENSE.txt").read_text().strip()
     if name == "mathra":
         # The crate offers Apache 2.0 but includes only its font's OFL text.
         license = (ROOT / "assets/files/Pierre-LICENSE.md").read_text().strip()
@@ -29,7 +39,7 @@ def notice(folder: Path, name: str) -> str:
         )
         return "\n\n".join((folder / path).read_text().strip() for path in files)
     # Use MIT when offered as a choice. Include the separate Unicode notice.
-    names = ("LICENSE-MIT", "LICENSE-MIT.md", "LICENSE", "LICENSE.txt", "LICENSE.md", "license")
+    names = ("LICENSE-MIT", "LICENSE-MIT.md", "LICENSE", "LICENSE.txt", "LICENSE.md", "license", "LICENSE-CC0")
     text = next((folder / f).read_text() for f in names if (folder / f).is_file())
     extra = folder / "LICENSE-UNICODE"
     return text.strip() + ("\n\n" + extra.read_text().strip() if extra.exists() else "")
@@ -48,8 +58,10 @@ def crates():
             continue
         folder = next((CARGO / "registry/src").glob(f"*/{name}-{version}"))
         metadata = tomllib.loads((folder / "Cargo.toml").read_text())["package"]
+        source = ("https://github.com/dmtrKovalenko/fff" if name == "fff-query-parser"
+                  else metadata["repository"].removesuffix(".git"))
         yield [name, version, metadata["license"], ", ".join(bundles),
-               metadata["repository"].removesuffix(".git"), notice(folder, name)]
+               source, notice(folder, name)]
 
 
 rows = [json.dumps(row, ensure_ascii=False) for row in crates()]

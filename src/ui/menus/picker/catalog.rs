@@ -244,7 +244,10 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn picker_efforts(&self) -> Vec<String> {
-        let selection = self.picker_selection();
+        self.selection_efforts(self.picker_selection())
+    }
+
+    pub(in crate::ui) fn selection_efforts(&self, selection: &Selection) -> Vec<String> {
         if self.unavailable_model(selection) {
             return Vec::new();
         }
@@ -261,7 +264,7 @@ impl Workspace {
         self.state
             .providers
             .iter()
-            .find(|p| p.name == self.picker_selection().provider)
+            .find(|p| p.name == selection.provider)
             .map(|p| {
                 p.efforts_for(self.model_option_source(p, &selection.model))
                     .into_iter()

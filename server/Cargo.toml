@@ -39,8 +39,17 @@ subtle = "2"
 ring = "0.17"
 toml = "0.8"
 unicode-normalization = "0.1"
+unicode-segmentation = "1"
 icu_collator = "2.4"
 icu_locale_core = "2.4"
+zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["signal", "fs", "user", "net"] }
+
+# Store only the separate, revocable reconnect grants in the OS vault.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }

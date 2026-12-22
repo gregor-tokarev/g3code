@@ -94,11 +94,7 @@ impl Workspace {
             plan: previous.plan,
             ..agent.selection_for(id, saved)
         };
-        if self.selected.is_none()
-            || self
-                .current()
-                .is_some_and(|t| t.unsent && !self.provider_enabled(&self.selection.provider))
-        {
+        if self.selected.is_none() {
             self.selection = self.state.options.selection.clone();
         }
     }
@@ -125,10 +121,7 @@ impl Workspace {
         {
             self.select_agent_model(&next, None);
         }
-        if !enabled
-            && self.current().is_some_and(|t| t.unsent)
-            && self.selection.provider == name
-        {
+        if !enabled && self.current().is_some_and(|t| t.unsent) && self.selection.provider == name {
             if self.provider_enabled(&self.state.options.selection.provider) {
                 self.selection = self.state.options.selection.clone();
             } else if let Some(next) = self.picker_providers().first() {
@@ -168,7 +161,66 @@ impl Workspace {
         }
     }
 
-    pub(in crate::ui) fn setup_agent(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn setup_from_chat(
+        &mut self,
+        name: &str,
+        side: Option<Id>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.act(Act::Welcome, window, cx);
+        if !self.welcome {
+            return;
+        }
+        self.preferences.discovery = Default::default();
+        self.preferences.discovery.from_chat = Some((name.to_owned(), side));
+        self.setup_agent(name, cx);
+        self.focus_welcome_setup(window, cx);
+    }
+
+    fn leave_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self
+            .preferences
+            .discovery
+            .from_chat
+            .take()
+            .and_then(|(_, id)| id);
+        self.welcome = false;
+        self.preferences.discovery = Default::default();
+        self.preferences.more = false;
+        self.preferences.install = None;
+        self.preferences.codex_login = None;
+        if !side.is_some_and(|id| self.focus_side(id, window, cx)) {
+            self.focus_composer(window, cx);
+        }
+    }
+
+    pub(super) fn escape_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.preferences.dialog.is_some() || self.preferences.discovery.importing.is_some() {
+            return false;
+        }
+        if self.preferences.discovery.from_chat.is_some() {
+            self.leave_setup(window, cx);
+        } else if self.preferences.codex_login.is_some() {
+            return false;
+        } else if self.preferences.install.is_some()
+            || !self.preferences.discovery.installs.is_empty()
+        {
+            self.preferences.install = None;
+            self.preferences.discovery.installs.clear();
+            self.focus_welcome_setup(window, cx);
+        } else if self.preferences.discovery.from_settings {
+            self.cancel_welcome_to_settings(window, cx);
+        } else if self.state.options.onboarded || self.client.remote {
+            self.leave_setup(window, cx);
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    fn setup_agent(&mut self, name: &str, cx: &mut Context<Self>) {
         if self
             .state
             .providers
@@ -364,6 +416,14 @@ impl Workspace {
 
     pub(super) fn finish_welcome(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         let this = self;
+        if this.preferences.discovery.from_settings {
+            this.preferences.scope_origin = None;
+            this.preferences.this_machine = false;
+        }
+        if this.preferences.discovery.from_chat.is_some() {
+            this.leave_setup(win, cx);
+            return;
+        }
         let enabled = this
             .state
             .providers
@@ -372,6 +432,16 @@ impl Workspace {
             .map(|p| p.name.clone())
             .collect::<Vec<_>>();
         if !this.state.options.onboarded {
+            if this
+                .current()
+                .is_some_and(|t| !t.unsent || this.model_history.has_model_seed(t))
+            {
+                this.state
+                    .options
+                    .preferences
+                    .entry(format!("agent.{}", this.selection.provider))
+                    .or_insert_with(|| "true".into());
+            }
             // Skipping setup leaves both built-ins available for setup in
             // Settings. Neither becomes a usable default until ready.
             if enabled.is_empty() {
@@ -420,7 +490,7 @@ impl Workspace {
 
     pub(super) fn focus_welcome_setup(&self, window: &mut Window, cx: &mut Context<Self>) {
         let page = &self.preferences.discovery;
-        if page.from_settings {
+        if page.from_settings || page.from_chat.is_some() {
             page.control(&"welcome-back".into(), cx).focus(window, cx);
             return;
         }
@@ -446,15 +516,17 @@ impl Workspace {
         }
     }
 
-    pub(in crate::ui) fn welcome_page(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
-        let ready = self
-            .state
-            .providers
-            .iter()
-            .filter(|p| self.ready_to_use(p) && self.welcome_agent_enabled(&p.name))
-            .count();
+    fn welcome_agents(&self, narrow: bool, cx: &Context<Self>) -> (Div, bool) {
+        if let Some((name, _)) = &self.preferences.discovery.from_chat {
+            return (
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.welcome_agent(name, true, false, narrow, cx)),
+                false,
+            );
+        }
         let more = self.preferences.more;
-        let narrow = window.viewport_size().width < px(640.);
         let mut agents = col().flex_1().min_w_0();
         let pending_primary: Vec<&str> = PRIMARY
             .iter()
@@ -557,6 +629,20 @@ impl Workspace {
         for agent in self.state.providers.iter().filter(|p| p.custom) {
             agents = agents.child(self.welcome_agent(&agent.name, false, true, narrow, cx));
         }
+        (agents, show_setup_all)
+    }
+
+    pub(in crate::ui) fn welcome_page(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let ready = self
+            .state
+            .providers
+            .iter()
+            .filter(|p| self.ready_to_use(p) && self.welcome_agent_enabled(&p.name))
+            .count();
+        let d = &self.preferences.discovery;
+        let chat_provider = d.from_chat.as_ref().map(|(name, _)| name);
+        let narrow = window.viewport_size().width < px(640.);
+        let (mut agents, show_setup_all) = self.welcome_agents(narrow, cx);
         let pending_installs: Vec<&str> = if !self.preferences.discovery.installs.is_empty() {
             self.preferences
                 .discovery
@@ -572,11 +658,7 @@ impl Workspace {
                 })
                 .collect()
         } else {
-            self.preferences
-                .install
-                .as_deref()
-                .into_iter()
-                .collect()
+            self.preferences.install.as_deref().into_iter().collect()
         };
         if !pending_installs.is_empty() {
             let single = pending_installs.len() == 1;
@@ -588,11 +670,6 @@ impl Workspace {
                     .providers
                     .iter()
                     .any(|p| p.name == *name && p.installed);
-                let login = if *name == "Claude" {
-                    "claude auth login"
-                } else {
-                    "codex login"
-                };
                 let instructions_id = if single {
                     "instructions".to_owned()
                 } else {
@@ -602,6 +679,13 @@ impl Workspace {
                     "copy-login".to_owned()
                 } else {
                     format!("copy-login-{idx}")
+                };
+                let command = match (*name, installed) {
+                    ("Codex", true) => Some("codex login"),
+                    ("Claude", true) => Some("claude auth login"),
+                    ("Codex", false) => Some("npm install -g @openai/codex"),
+                    ("Claude", false) => Some("npm install -g @anthropic-ai/claude-code"),
+                    _ => None,
                 };
                 let mut actions = row()
                     .gap(px(8.))
@@ -620,9 +704,9 @@ impl Workspace {
                                 format!("Install {name}")
                             }),
                     )
-                    .when(installed, |s| {
+                    .when_some(command, |s, command| {
                         s.child(
-                            self.border_button(copy_id, Act::Copy(login.into()), cx)
+                            self.border_button(copy_id, Act::Copy(command.into()), cx)
                                 .child("Copy command"),
                         )
                     });
@@ -637,7 +721,11 @@ impl Workspace {
                             .child("Rescan"),
                         )
                         .child(
-                            self.settings_click("cancel", cx, |this, _, _| {
+                            self.settings_click("cancel", cx, |this, w, cx| {
+                                if this.preferences.discovery.from_chat.is_some() {
+                                    this.leave_setup(w, cx);
+                                    return;
+                                }
                                 this.preferences.install = None;
                                 this.preferences.discovery.installs.clear();
                             })
@@ -650,8 +738,18 @@ impl Workspace {
                         .when(idx > 0, |s| {
                             s.pt(px(8.)).border_t_1().border_color(self.settings_line())
                         })
-                        .child(if installed {
-                            format!("Run {login} in your terminal, then rescan.")
+                        .child(if let Some(command) = command {
+                            let target = if self.client.remote {
+                                format!("on {}", broadcast::label(self.machine().to_owned(), cx))
+                            } else {
+                                "in your terminal".into()
+                            };
+                            format!("Run {command} {target}, then rescan.")
+                        } else if installed {
+                            format!(
+                                "Sign in to {name} on {}, then rescan.",
+                                broadcast::label(self.machine().to_owned(), cx)
+                            )
                         } else {
                             format!("{name} is not installed.")
                         })
@@ -674,7 +772,11 @@ impl Workspace {
                             .child("Rescan"),
                         )
                         .child(
-                            self.settings_click("cancel", cx, |this, _, _| {
+                            self.settings_click("cancel", cx, |this, w, cx| {
+                                if this.preferences.discovery.from_chat.is_some() {
+                                    this.leave_setup(w, cx);
+                                    return;
+                                }
                                 this.preferences.install = None;
                                 this.preferences.discovery.installs.clear();
                             })
@@ -684,19 +786,30 @@ impl Workspace {
             }
             agents = agents.child(card);
         }
-        if !self.client.remote
+        if chat_provider.is_none()
+            && !self.client.remote
             && let Some(command) = self.welcome_cli_row(narrow, cx)
         {
             agents = agents.child(command);
         }
-        let (headline, subtitle) = if ready == 0 {
+        let (headline, subtitle) = if let Some(name) = chat_provider {
             (
-                "Set up your agents.",
-                "Install, sign in, paste a code.".into(),
+                format!("Set up {name}"),
+                format!("on {}.", broadcast::label(self.machine().to_owned(), cx)),
             )
+        } else if ready == 0 || !pending_installs.is_empty() {
+            let headline = if self.client.remote {
+                format!(
+                    "Set up your agents on {}.",
+                    broadcast::label(self.machine().to_owned(), cx)
+                )
+            } else {
+                "Set up your agents.".to_owned()
+            };
+            (headline, "Install, sign in, paste a code.".into())
         } else {
             (
-                "You're set.",
+                "You're set.".to_owned(),
                 format!("{ready} agent{} ready.", if ready == 1 { "" } else { "s" }),
             )
         };
@@ -733,7 +846,6 @@ impl Workspace {
                     .child("Set up all"),
                 )
             });
-        let d = &self.preferences.discovery;
         let importing = d.importing.is_some();
         let mut content = col()
             .w_full()
@@ -751,11 +863,13 @@ impl Workspace {
                 56.
             }))
             .pb(px(24.))
-            .when(d.from_settings, |s| {
+            .when(d.from_settings || chat_provider.is_some(), |s| {
                 s.child(
                     row().mb(px(12.)).child(
                         self.settings_click("welcome-back", cx, move |this, w, cx| {
-                            if !importing {
+                            if this.preferences.discovery.from_chat.is_some() {
+                                this.leave_setup(w, cx);
+                            } else if !importing {
                                 this.cancel_welcome_to_settings(w, cx);
                             }
                         })
@@ -768,7 +882,11 @@ impl Workspace {
                         .text_color(self.dim())
                         .when(importing, |s| s.opacity(0.5).cursor_default())
                         .child(icon("arrow-left").size(px(14.)))
-                        .child("Back to Settings"),
+                        .child(if chat_provider.is_some() {
+                            "Back to chat"
+                        } else {
+                            "Back to Settings"
+                        }),
                     ),
                 )
             })
@@ -796,7 +914,7 @@ impl Workspace {
                     )
                     .child(agents.when(narrow, |s| s.flex_none().w_full())),
             );
-        let show_projects = ready > 0 || d.from_settings;
+        let show_projects = chat_provider.is_none() && (ready > 0 || d.from_settings);
         if show_projects {
             if let Some(projects) = self.welcome_projects(narrow, window, cx) {
                 content = content.child(self.welcome_section("Projects", projects, narrow));
@@ -889,39 +1007,17 @@ impl Workspace {
             .child(self.settings_control("privacy", cx, |_, _, cx| cx.open_url(PRIVACY))
                 .h(px(18.)).rounded(px(0.)).font_weight(FontWeight::NORMAL)
                 .underline().child("privacy policy."));
-        content = content.child(footer).child(spacer()).child(notice);
+        if chat_provider.is_none() {
+            content = content.child(footer).child(spacer()).child(notice);
+        }
         let root_focus = d.control(&"welcome-page".into(), cx).tab_stop(false);
         col()
             .id("welcome-root")
             .track_focus(&root_focus)
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape"
-                    && this.preferences.dialog.is_none()
-                    && this.preferences.codex_login.is_none()
-                    && this.preferences.discovery.importing.is_none()
-                {
-                    if this.preferences.install.is_some()
-                        || !this.preferences.discovery.installs.is_empty()
-                    {
-                        this.preferences.install = None;
-                        this.preferences.discovery.installs.clear();
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        cx.notify();
-                    } else if this.preferences.discovery.from_settings {
-                        this.cancel_welcome_to_settings(w, cx);
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        cx.notify();
-                    } else if this.state.options.onboarded {
-                        this.welcome = false;
-                        this.preferences.discovery = Default::default();
-                        this.preferences.more = false;
-                        this.focus_composer(w, cx);
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        cx.notify();
-                    }
+                if e.keystroke.key == "escape" && this.escape_welcome(w, cx) {
+                    cx.stop_propagation();
+                    w.prevent_default();
                 }
             }))
             .size_full()

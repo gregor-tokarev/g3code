@@ -54,16 +54,49 @@ impl Workspace {
         }
     }
 
+    pub(super) fn remote_setup_failure(&self, provider: &Provider) -> bool {
+        self.client.remote
+            && !provider.installed
+            && !provider.custom
+            && matches!(provider.driver_name(), "Codex" | "Claude")
+    }
+
+    pub(in crate::ui) fn can_manage_providers(&self) -> bool {
+        self.state
+            .client_scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.contains(&Scope::Providers))
+    }
+
     pub(super) fn failed_provider(&self) -> Option<&Provider> {
+        if !self.can_operate_threads() {
+            return None;
+        }
         self.state.providers.iter().find(|p| {
             p.name == self.selection.provider
-                && p.installed
-                && p.health.probe_exit.is_some()
-                && self.pref_on(&format!("agent.{}", p.name), true)
+                && ((p.installed && p.health.probe_exit.is_some())
+                    || self.remote_setup_failure(p) && !self.can_manage_providers())
+                && self.can_offer_setup(p)
         })
     }
 
     pub(in crate::ui) fn provider_failure(&self, provider: &Provider) -> Option<String> {
+        if self.remote_setup_failure(provider) {
+            let driver = provider.driver_name();
+            let binary = if provider.executable.is_empty() {
+                driver.to_lowercase()
+            } else {
+                provider.executable.clone()
+            };
+            let hint = if driver == "Codex" && binary == "codex" {
+                " Installing ChatGPT or Codex desktop may not add codex to PATH."
+            } else {
+                ""
+            };
+            return Some(format!(
+                "Could not start {driver} CLI (`{binary}`). Check Settings → Providers → {driver} → Binary path on the server.{hint}"
+            ));
+        }
         let code = provider.health.probe_exit?;
         let mut message = if provider.driver_name() == "Pi" {
             format!("Pi RPC provider probe failed: Pi process exited with code {code}")
@@ -145,11 +178,7 @@ impl Workspace {
         }
         let name = self.preference(&format!("provider-label.{}", provider.name), &provider.name);
         let open = provider.name.clone();
-        let can_manage = self
-            .state
-            .client_scopes
-            .as_ref()
-            .is_none_or(|s| s.contains(&Scope::Providers));
+        let can_manage = self.can_manage_providers();
         let checking = provider.health.checking;
         let can_refresh = can_manage && !self.disconnected && !checking;
         let buttons =

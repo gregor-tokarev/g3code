@@ -19,6 +19,9 @@ struct Args {
     #[arg(long)]
     #[cfg_attr(unix, arg(conflicts_with = "ssh_stdio"))]
     pairing_link_file: Option<PathBuf>,
+    /// Allow the recipient to reconnect for up to 30 days while this server is running.
+    #[arg(long, requires = "pairing_link_file")]
+    allow_reconnect: bool,
     #[arg(long, env = "G3_HOME")]
     base_dir: Option<PathBuf>,
 }
@@ -49,8 +52,6 @@ async fn run(args: Args) -> Result<()> {
     let token = std::env::var("G3_TOKEN").context("G3_TOKEN is required for network access")?;
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let server = Server::open(root.clone())?;
-    #[cfg(unix)]
-    let _local = transport::local::listen(server.clone(), &root).ok();
     // Reuse the desktop invitation listener. Its temporary credentials never
     // authenticate to the standalone server or its MCP endpoint.
     let _sharing = if let Some(path) = args.pairing_link_file {
@@ -65,16 +66,25 @@ async fn run(args: Args) -> Result<()> {
         writeln!(
             file,
             "{}",
-            sharing.create_link(String::new(), Scope::STANDARD.to_vec())
+            sharing.create_link(
+                String::new(),
+                Scope::STANDARD.to_vec(),
+                args.allow_reconnect
+            )
         )?;
         Some(sharing)
     } else {
         None
     };
+    #[cfg(unix)]
+    let _local =
+        transport::local::listen_with_sharing(server.clone(), &root, _sharing.as_ref()).ok();
     server.enable_scheduling();
     eprintln!("G3 Code listening at ws://{}/ws", listener.local_addr()?);
-    tokio::select! {
-        result=transport::serve(server,listener,token)=>result,
+    let result = tokio::select! {
+        result=transport::serve(server.clone(),listener,token)=>result,
         result=tokio::signal::ctrl_c()=>Ok(result?),
-    }
+    };
+    server.release_temporary_links().await;
+    result
 }

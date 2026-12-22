@@ -12,15 +12,27 @@ impl Workspace {
     }
 
     pub(super) fn project_import_card(&self, cx: &Context<Self>) -> Div {
-        self.group(vec![self.settings_row(
-            "Import projects and their threads",
-            self.machine().to_string(),
-            self.border_button("import", Act::ReviewProjects, cx)
-                .tab_index(0)
-                .focus_visible(|s| s.border_color(self.settings_accent()))
-                .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
-                .child("Open"),
-        )])
+        if !self.can_open_projects() {
+            return self.group(vec![self.settings_row(
+                "Import projects and their threads",
+                format!(
+                    "{} · Requires file read and thread operation permissions.",
+                    self.desktop_host_name(cx)
+                ),
+                muted_label("Unavailable"),
+            )]);
+        }
+        self.group(vec![
+            self.settings_row(
+                "Import projects and their threads",
+                self.desktop_host_name(cx),
+                self.border_button("import", Act::ReviewProjects, cx)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(self.settings_accent()))
+                    .when(self.preferences.phone, |s| s.h(px(32.)).text_size(px(16.)))
+                    .child("Open"),
+            ),
+        ])
     }
 
     pub(super) fn project_action_source(scope: Option<Id>) -> String {
@@ -40,7 +52,6 @@ impl Workspace {
             .preferences
             .scope
             .and_then(|id| self.settings_project(id));
-        // A G3 window has one server. Both environment choices target that server.
         let key = Self::project_action_source(scoped.as_ref().map(|p| p.id));
         let own = self.settings_actions(&key);
         let default_actions = scoped.is_none();
@@ -212,8 +223,9 @@ impl Workspace {
             );
         }
         let mut projects = vec![self.scope_row(false, cx)];
-        if let Some(p) = scoped {
+        if let Some(mut p) = scoped {
             let id = p.id;
+            p.name = self.settings_project_label(id, cx).to_owned();
             projects.push(self.project_identity(&p, window, cx));
             projects.push(self.new_threads_section(window, cx));
             projects.push(self.section("Actions", rows).mt(px(-8.)));
@@ -227,11 +239,7 @@ impl Workspace {
             projects.push(self.remove_section(id, cx));
         } else {
             let overview = self.needs_overview_scope();
-            let entries = self
-                .project_scopes()
-                .into_iter()
-                .filter_map(|(id, _)| self.settings_project(id?))
-                .collect::<Vec<_>>();
+            let entries = self.settings_projects(cx);
             if overview {
                 let chooser = col().flex_none().w_full().gap(px(12.)).child(
                     div()
@@ -241,43 +249,39 @@ impl Workspace {
                 );
                 projects.push(self.settings_destination(chooser, "Repositories"));
             } else {
-                if entries.is_empty() {
-                    let empty = col()
-                        .flex_none()
-                        .w_full()
-                        .items_center()
-                        .py(px(36.))
-                        .gap(px(12.))
-                        .child(
-                            row()
-                                .size(px(44.))
-                                .justify_center()
-                                .rounded(px(12.))
-                                .border_1()
-                                .border_color(self.settings_line())
-                                .bg(self.surface())
-                                .child(icon("folder").size(px(20.)).text_color(self.fg())),
-                        )
-                        .child(
-                            col()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Choose a project"),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(self.dim())
-                                        .text_center()
-                                        .child("Choose a project to manage its name, icon, checkouts and actions."),
-                                ),
-                        )
-                        .child(
+                let chooser = col()
+                    .flex_none()
+                    .w_full()
+                    .items_center()
+                    .py(px(2.))
+                    .gap(px(12.))
+                    .child(
+                        row()
+                            .size(px(44.))
+                            .justify_center()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(self.settings_line())
+                            .bg(self.surface())
+                            .child(icon("folder-open").size(px(20.)).text_color(self.fg())),
+                    )
+                    .child(
+                        col()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Choose a project"),
+                            )
+                            .child(div().text_color(self.dim()).text_center().child(
+                                "Choose a project to manage its name, icon, checkouts and actions.",
+                            )),
+                    )
+                    .when(self.can_add_project_anywhere(cx), |s| {
+                        s.child(
                             self.settings_button("settings-add-project", cx, |this, win, cx| {
-                                this.settings = None;
                                 this.act(Act::Menu(Menu::AddProject), win, cx);
                             })
                             .tab_index(0)
@@ -285,70 +289,99 @@ impl Workspace {
                             .gap(px(6.))
                             .child(icon("folder-plus").size(px(14.)))
                             .child("Add project"),
-                        );
-                    projects.push(self.settings_destination(empty, "Repositories"));
+                        )
+                    })
+                    .when(!self.can_add_project_anywhere(cx), |s| {
+                        s.child(muted_label("Add project unavailable for this connection"))
+                    });
+                let target = if self.preferences.targets("Add project") {
+                    "Add project"
                 } else {
+                    "Repositories"
+                };
+                projects.push(self.settings_destination(chooser, target));
+                projects.push(self.project_import_card(cx));
+                if !entries.is_empty() {
                     let project_rows = entries
                         .into_iter()
-                        .map(|p| {
-                            let id = p.id;
+                        .filter_map(|(target, owner, label)| {
+                            let id = target.id;
+                            let p = owner.settings_project(id)?;
+                            let phone = self.preferences.phone;
+                            let path = if owner.project_archived(id) {
+                                format!("Archived · {}", p.path.display())
+                            } else {
+                                p.path.display().to_string()
+                            };
+                            let readonly = target.host.is_some() && !owner.can_edit_machine();
+                            let path = if readonly {
+                                format!("Read only · {} · {path}", owner.desktop_host_name(cx))
+                            } else if target.host.is_some() {
+                                format!("{} · {path}", owner.desktop_host_name(cx))
+                            } else {
+                                path
+                            };
                             let open = self
                                 .settings_control(
-                                    format!("project-row-{id}"),
+                                    format!("project-row-{}", target.key),
                                     cx,
                                     move |this, win, cx| {
-                                        this.preferences.picker = None;
-                                        this.select_scope(Some(id));
-                                        this.preferences.scroll.set_offset(Point::default());
-                                        this.focus.focus(win, cx);
+                                        this.choose_project_scope(Some(target), win, cx);
                                     },
                                 )
-                                .aria_label(format!("Manage {}", p.name))
+                                .aria_label(format!("Manage {label}"))
                                 .tab_index(0)
                                 .hover(|s| s.bg(self.fg().opacity(0.025)))
-                                .focus_visible(|s| s.border_2().border_color(self.settings_accent()))
+                                .focus_visible(|s| {
+                                    s.border_2().border_color(self.settings_accent())
+                                })
                                 .w_full()
-                                .h(px(60.))
+                                .h(px(if phone { 60. } else { 44. }))
                                 .px(self.settings_inset())
-                                .gap(px(12.))
-                                .child(self.project_badge_at(Some(id), 16.))
+                                .gap(px(10.))
+                                .child(owner.project_badge_at(Some(id), 16.))
                                 .child(
-                                    col()
+                                    div()
+                                        .flex()
+                                        .when(phone, |s| s.flex_col())
+                                        .when(!phone, |s| s.items_center().gap(px(10.)))
                                         .flex_1()
                                         .min_w_0()
-                                        .child(div().truncate().child(p.name.clone()))
                                         .child(
                                             div()
+                                                .truncate()
+                                                .when(!phone, |s| {
+                                                    s.max_w(relative(0.55)).flex_none()
+                                                })
+                                                .child(broadcast::label(label.to_owned(), cx)),
+                                        )
+                                        .child(
+                                            small()
                                                 .font_weight(FontWeight::NORMAL)
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
+                                                .min_w_0()
                                                 .truncate()
                                                 .text_color(self.dim())
-                                                .child(if self.project_archived(id) {
-                                                    format!("Archived · {}", p.path.display())
-                                                } else {
-                                                    p.path.display().to_string()
-                                                }),
+                                                .child(broadcast::label(path, cx)),
                                         ),
                                 )
-                                .child(icon("chevron-right").size(px(16.)).text_color(self.dim()));
-                            div().w_full().flex_none().child(open)
+                                .when(readonly, |s| s.opacity(0.65).cursor_default())
+                                .when(!readonly, |s| {
+                                    s.child(
+                                        icon("chevron-right").size(px(16.)).text_color(self.dim()),
+                                    )
+                                });
+                            Some(div().w_full().flex_none().child(open))
                         })
                         .collect();
-                    let chooser = col()
-                        .flex_none()
-                        .w_full()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .px(self.settings_inset())
-                                .text_color(self.dim())
-                                .child("Choose a project to manage its name, icon, checkouts and actions."),
-                        )
-                        .child(self.group(project_rows));
-                    projects.push(self.settings_destination(chooser, "Repositories"));
+                    projects.push(
+                        col()
+                            .flex_none()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(self.settings_heading("Your projects"))
+                            .child(self.group(project_rows)),
+                    );
                 }
-                projects.push(self.project_import_card(cx));
                 projects.push(
                     col()
                         .flex_none()
@@ -406,7 +439,9 @@ impl Workspace {
 
     fn auto_settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let enabled = self.thread_preference("auto-settle", "false") == "true";
-        let saved = self.thread_preference("settle-days", SETTLE_DAYS).to_owned();
+        let saved = self
+            .thread_preference("settle-days", SETTLE_DAYS)
+            .to_owned();
         let scoped = self.preferences.scope.is_some();
         let overridden = ["auto-settle", "settle-days"].iter().any(|key| {
             self.state

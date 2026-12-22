@@ -22,6 +22,14 @@ pub(in crate::ui) enum Item {
 
 use Item::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardMode {
+    Standard,
+    Draft,
+    Group,
+    Folder { multiline: bool },
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(in crate::ui) struct RowLayout {
@@ -108,7 +116,7 @@ impl RowLayout {
         } else if let Ok(value) = serde_json::to_string(self) {
             state.state.options.preferences.insert(PREF.into(), value);
         }
-        state.save_settings();
+        state.save_sidebar_preferences();
     }
 
     pub fn title(&self, title: String, color: Rgba) -> Div {
@@ -146,16 +154,118 @@ impl RowLayout {
         prefix: Option<Div>,
         render: impl FnMut(Item) -> Option<AnyElement>,
     ) -> Div {
-        self.draw_card(color, prefix, false, render)
+        self.draw_card(color, prefix, CardMode::Standard, render)
+    }
+
+    // Project folders already identify the project. Thread groups need a
+    // project icon on each row, as their members can span projects.
+    fn draw_compact(
+        &self,
+        color: Rgba,
+        prefix: Option<Div>,
+        mode: CardMode,
+        mut render: impl FnMut(Item) -> Option<AnyElement>,
+    ) -> Div {
+        let shown = &self.lines[..HIDDEN];
+        let title_line = shown
+            .iter()
+            .position(|line| line.contains(&Title))
+            .unwrap_or(1);
+        let mut title = row()
+            .w_full()
+            .min_w_0()
+            .h(px(24.))
+            .gap(px(9.))
+            .when(
+                mode == CardMode::Group && !self.lines[HIDDEN].contains(&Mark),
+                |r| r.children(render(Mark)),
+            )
+            .children(prefix)
+            .children(render(Title));
+        let block = col()
+            .w_full()
+            .flex_none()
+            .text_color(color)
+            .text_size(px(12.))
+            .line_height(px(16.));
+        if matches!(mode, CardMode::Folder { multiline: false }) {
+            for item in [Terminals, Issues] {
+                if !self.lines[HIDDEN].contains(&item) {
+                    title = title.children(render(item));
+                }
+            }
+            return block.child(title.children(render(Time)));
+        }
+        let mut details = row()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .h(px(16.))
+            .mt(px(2.))
+            .overflow_hidden();
+        let mut has_details = false;
+        let mut spaced = false;
+        let mut pending_space = false;
+        for (index, line) in shown.iter().enumerate() {
+            let mut has_item = false;
+            for &item in line {
+                match item {
+                    Mark | Project | Title | Time | Provider | Pull => continue,
+                    Space => {
+                        pending_space |= has_item;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let Some(view) = render(item) {
+                    if index == title_line {
+                        title = title.child(view);
+                    } else {
+                        if pending_space && !spaced {
+                            details = details.child(spacer());
+                            spaced = true;
+                        }
+                        details = details.child(view);
+                        has_details = true;
+                        has_item = true;
+                    }
+                }
+            }
+        }
+        for token in [Pull, Provider] {
+            if let Some(line) = shown.iter().find(|line| line.contains(&token))
+                && let Some(view) = render(token)
+            {
+                if !spaced
+                    && (pending_space
+                        || line
+                            .iter()
+                            .take_while(|&&i| i != token)
+                            .any(|i| matches!(i, Title | Space)))
+                {
+                    details = details.child(spacer());
+                    spaced = true;
+                }
+                details = details.child(view);
+                has_details = true;
+            }
+        }
+        block
+            .child(title.children(render(Time)))
+            .when(has_details, |b| b.child(details))
     }
 
     pub(super) fn draw_card(
         &self,
         color: Rgba,
         prefix: Option<Div>,
-        draft: bool,
+        mode: CardMode,
         mut render: impl FnMut(Item) -> Option<AnyElement>,
     ) -> Div {
+        if matches!(mode, CardMode::Group | CardMode::Folder { .. }) {
+            return self.draw_compact(color, prefix, mode, render);
+        }
+        let draft = mode == CardMode::Draft;
         let mut block = col()
             .w_full()
             .flex_none()

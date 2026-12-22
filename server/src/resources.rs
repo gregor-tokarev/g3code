@@ -1,4 +1,5 @@
 //! On-demand telemetry for the server host. One shared sample for all connected clients.
+pub(crate) mod machine;
 mod process;
 use crate::{CleanupReport, HostResources, Pressure, ResourceBytes};
 use std::{
@@ -287,7 +288,10 @@ mod platform {
 
     fn cgroup_usage_usec(group: Option<&Path>, quota: Option<f64>) -> Option<u64> {
         quota?;
-        field(&read_to_string(group?.join("cpu.stat")).ok()?, "usage_usec ")
+        field(
+            &read_to_string(group?.join("cpu.stat")).ok()?,
+            "usage_usec ",
+        )
     }
 
     pub fn snapshot() -> Option<CpuSnapshot> {
@@ -321,14 +325,12 @@ mod platform {
         let now_at = Instant::now();
         let (count, _, _) = now_cpu.unwrap_or_default();
         let capacity = quota.unwrap_or(count as f64).min(count as f64);
-        let host_idle = prev_cpu
-            .as_ref()
-            .and_then(|p| p.cpu)
-            .zip(now_cpu)
-            .and_then(|((n, t, i), (count, total, idle))| {
+        let host_idle = prev_cpu.as_ref().and_then(|p| p.cpu).zip(now_cpu).and_then(
+            |((n, t, i), (count, total, idle))| {
                 (count == n && total > t && idle >= i)
                     .then(|| count as f64 * (idle - i) as f64 / (total - t) as f64)
-            });
+            },
+        );
         let group_idle = prev_cpu.as_ref().and_then(|p| {
             let elapsed_us = now_at.saturating_duration_since(p.at).as_micros();
             if elapsed_us == 0 {
@@ -411,10 +413,7 @@ mod platform {
         None
     }
 
-    pub fn sample(
-        _: &super::HostResources,
-        _: &mut Option<CpuSnapshot>,
-    ) -> super::HostResources {
+    pub fn sample(_: &super::HostResources, _: &mut Option<CpuSnapshot>) -> super::HostResources {
         Default::default()
     }
 }

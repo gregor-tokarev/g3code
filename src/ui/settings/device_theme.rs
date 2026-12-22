@@ -60,10 +60,7 @@ impl DeviceTheme {
         let colors: Option<Colors> = std::fs::read(&path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok());
-        if let Some(raw) = colors
-            .as_ref()
-            .and_then(|c| c.preferences.get(scale::KEY))
-        {
+        if let Some(raw) = colors.as_ref().and_then(|c| c.preferences.get(scale::KEY)) {
             scale::set(scale::parse_percent(raw));
         }
         Self {
@@ -146,6 +143,7 @@ impl Workspace {
     pub(in crate::ui) fn server_settings(&self) -> Options {
         let mut options = self.binding_file.for_server(&self.state.options);
         self.host_theme.0.apply(&mut options);
+        self.host_sidebar.apply(&mut options);
         options
     }
 }

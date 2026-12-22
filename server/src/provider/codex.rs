@@ -128,14 +128,9 @@ async fn respond(session: &mut Session, id: &Value, method: &str, p: &Value) -> 
         }
         "item/tool/requestUserInput" => {
             let mut answers = json!({});
+            let mut remaining = 100;
             for q in p["questions"].as_array().context("No questions")? {
-                let options = q["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|o| o["label"].as_str().map(String::from))
-                    .collect();
-                let answer = session.ask(s(&q["question"]).into(), options).await?;
+                let answer = session.ask_options(q, &mut remaining).await?;
                 answers[s(&q["id"])] = json!({"answers":[answer]});
             }
             json!({"answers":answers})
@@ -259,17 +254,14 @@ pub(super) async fn run(
                 // Keep the approved command and working directory visible while
                 // the command runs, including commands that take minutes to finish.
                 let caption = caption.into_boxed_str();
-                if accepted {
-                    session
-                        .emit(Update::Part(
-                            key.to_owned(),
-                            Role::Activity,
-                            format!("Pending · $ {command}"),
-                            false,
-                            Some(caption.clone()),
-                        ))
-                        .await?;
-                }
+                let status = if accepted {
+                    ActivityStatus::Pending
+                } else {
+                    ActivityStatus::Declined
+                };
+                session
+                    .tool(key, status, &format!("$ {command}"), Some(caption.clone()))
+                    .await?;
                 command_requests.insert(key.to_owned(), caption);
             }
             continue;
@@ -513,11 +505,17 @@ pub(super) async fn run(
                 // Started items are visible before the approval is resolved. An
                 // interrupted turn may never produce a corresponding completion.
                 let status = match s(&item["status"]) {
-                    "declined" => "Declined · ",
-                    "failed" => "Failed · ",
-                    "inProgress" => "Pending · ",
-                    _ if method == "item/started" => "Pending · ",
-                    _ => "",
+                    "declined" => ActivityStatus::Declined,
+                    "failed" | "cancelled" => ActivityStatus::Failed,
+                    "inProgress" => ActivityStatus::Pending,
+                    _ if method == "item/started" => ActivityStatus::Pending,
+                    _ if item["exitCode"].as_i64().is_some_and(|code| code != 0)
+                        || item["result"]["isError"] == true
+                        || !item["error"].is_null() =>
+                    {
+                        ActivityStatus::Failed
+                    }
+                    _ => ActivityStatus::Completed,
                 };
                 match s(&item["type"]) {
                     "contextCompaction" => {
@@ -555,13 +553,12 @@ pub(super) async fn run(
                             .take(12000)
                             .collect::<String>();
                         session
-                            .emit(Update::Part(
-                                key.to_owned(),
-                                Role::Activity,
-                                format!("{status}$ {}\n{output}", s(&item["command"])),
-                                false,
+                            .tool(
+                                key,
+                                status,
+                                &format!("$ {}\n{output}", s(&item["command"])),
                                 summary,
-                            ))
+                            )
                             .await?;
                     }
                     "fileChange" => {
@@ -572,33 +569,33 @@ pub(super) async fn run(
                             .map(|c| s(&c["path"]))
                             .collect::<Vec<_>>();
                         session
-                            .part(
+                            .tool(
                                 key,
-                                Role::Activity,
-                                &format!("{status}Changes · {}", paths.join(", ")),
-                                false,
+                                status,
+                                &format!("Changes · {}", paths.join(", ")),
+                                None,
                             )
                             .await?;
                     }
                     "mcpToolCall" => {
                         session
-                            .part(
+                            .tool(
                                 key,
-                                Role::Activity,
+                                status,
                                 &format!("{} · {}", s(&item["server"]), s(&item["tool"])),
-                                false,
+                                None,
                             )
-                            .await?
+                            .await?;
                     }
                     "webSearch" => {
                         session
-                            .part(
+                            .tool(
                                 key,
-                                Role::Activity,
+                                status,
                                 &format!("Search · {}", s(&item["query"])),
-                                false,
+                                None,
                             )
-                            .await?
+                            .await?;
                     }
                     _ => {}
                 }
@@ -618,8 +615,10 @@ pub(super) async fn run(
                         usage: Usage {
                             input: n(&u["inputTokens"]),
                             output: n(&u["outputTokens"]),
+                            reasoning: n(&u["reasoningOutputTokens"]).min(n(&u["outputTokens"])),
                             cached: n(&u["cachedInputTokens"]),
-                            cache_write: 0,
+                            cache_write: n(&u["cacheWriteInputTokens"]),
+                            cache_write_hour: 0,
                         },
                         cost_usd: None,
                         context_window: u["totalTokens"].as_u64().map(|used_tokens| {

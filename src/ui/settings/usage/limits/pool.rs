@@ -156,10 +156,10 @@ fn order(label: &str) -> u8 {
 
 // Keep each account in one column across all its windows, even if another
 // account lacks a particular window or the next weekly reset is earlier.
-pub(super) fn collect(sources: &[QuotaSource], time: i64) -> Vec<Provider<'_>> {
+pub(super) fn collect<'a>(sources: &[&'a QuotaSource], time: i64) -> Vec<Provider<'a>> {
     let mut drivers = Vec::new();
     let mut groups = HashMap::<QuotaProvider, HashMap<Id, HashMap<&str, Member>>>::new();
-    for source in sources.iter().filter(|s| s.enabled && s.hub) {
+    for source in sources.iter().copied().filter(|s| s.enabled && s.hub) {
         for reading in &source.readings {
             let Some(account) = &reading.hub_account else {
                 continue;

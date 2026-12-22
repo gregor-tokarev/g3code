@@ -161,6 +161,7 @@ pub(super) struct DiffPanelState {
     pairs: HashMap<DiffLinePosition, DiffLinePosition>,
     changes: Vec<DiffLineRange>,
     syntax: Vec<DiffSpanHighlight>,
+    masks: Vec<DiffSpanHighlight>,
     syntax_theme: String,
     words: words::Changes,
     tabs: tabs::Tabs,
@@ -253,6 +254,7 @@ impl DiffPanelState {
 
     pub(super) fn refresh_syntax(&mut self, cx: &mut App) {
         self.syntax.clear();
+        self.masks.clear();
         let theme_name = Theme::global(cx).highlight_theme.name.clone();
         if self.syntax_theme != theme_name {
             self.syntax_theme = theme_name;
@@ -261,7 +263,12 @@ impl DiffPanelState {
                 diff.update(cx, |d, cx| d.set_syntax_highlighter(highlighter, cx));
             }
         }
-        let Some(diff) = self.state.as_ref().filter(|_| !self.markers.is_empty()) else {
+        let mask = broadcast::enabled(cx);
+        let Some(diff) = self
+            .state
+            .as_ref()
+            .filter(|_| mask || !self.markers.is_empty())
+        else {
             return;
         };
         let files = self.context.as_ref().map_or_else(
@@ -276,14 +283,29 @@ impl DiffPanelState {
         );
         let sources = files.iter().flat_map(DiffFile::source_lines);
         let mut originals = self.originals.iter();
-        for (marker, (pos, line)) in self.markers.iter().zip(sources) {
+        for (i, (pos, line)) in sources.enumerate() {
             // Context rows occur once in a unified patch, but render twice in split view.
-            let opposite = if marker.label().is_empty() {
+            let opposite = if self
+                .markers
+                .get(i)
+                .is_some_and(|marker| marker.label().is_empty())
+            {
                 originals.next().map(DiffGutterMarker::position)
             } else {
                 None
             };
-            if self.syntax.len() >= 1024 {
+            if mask {
+                for range in broadcast::sensitive(line) {
+                    for position in std::iter::once(&pos).chain(opposite) {
+                        self.masks
+                            .push(DiffSpanHighlight::new(position.clone(), range.clone()));
+                    }
+                }
+            }
+            if self.syntax.len() >= 1024 || i >= self.markers.len() {
+                if mask {
+                    continue;
+                }
                 break;
             }
             if line.len() > 1000 || !line.contains(['!', '[', '#', '=', '*', '_', ':']) {
@@ -1114,10 +1136,8 @@ impl Workspace {
             2 => {
                 if let Some(entity) = self.panel_state.diff.state.clone() {
                     entity.update(cx, |s, cx| {
-                        let was_all_collapsed = s
-                            .files()
-                            .iter()
-                            .all(|f| s.is_file_collapsed(f.path()));
+                        let was_all_collapsed =
+                            s.files().iter().all(|f| s.is_file_collapsed(f.path()));
                         let collapsed = s.is_file_collapsed(&menu.path);
                         s.set_file_collapsed(&menu.path, !collapsed, cx);
                         if was_all_collapsed && collapsed {
@@ -1251,18 +1271,10 @@ impl Workspace {
                     self.panel_state.diff.header_menu = None;
                 }
                 "down" => {
-                    menu.cursor = Some(
-                        menu.cursor
-                            .filter(|&i| i < last)
-                            .map_or(first, |i| i + 1),
-                    );
+                    menu.cursor = Some(menu.cursor.filter(|&i| i < last).map_or(first, |i| i + 1));
                 }
                 "up" => {
-                    menu.cursor = Some(
-                        menu.cursor
-                            .filter(|&i| i > first)
-                            .map_or(last, |i| i - 1),
-                    );
+                    menu.cursor = Some(menu.cursor.filter(|&i| i > first).map_or(last, |i| i - 1));
                 }
                 "home" => menu.cursor = Some(first),
                 "end" => menu.cursor = Some(last),
@@ -2258,6 +2270,7 @@ impl Workspace {
         } else {
             (rgb(0x00dca7), rgb(0xff5959))
         };
+        let mask_color = (!self.panel_state.diff.masks.is_empty()).then(|| broadcast::diff_ink(cx));
         let state = entity.read(cx);
         let files = state.files();
         let nav = &self.panel_state.diff.navigation;
@@ -2431,6 +2444,13 @@ impl Workspace {
             let header_state = entity.clone();
             let gutter = &self.panel_state.diff;
             let compact = !gutter.markers.is_empty();
+            let masks = mask_color.into_iter().flat_map(|ink| {
+                gutter
+                    .masks
+                    .iter()
+                    .cloned()
+                    .map(move |span| span.with_foreground(ink).with_background(ink))
+            });
             let split = state.mode() == DiffMode::Split;
             let dim = self.dim();
             let dark = !self.state.options.light;
@@ -2567,8 +2587,8 @@ impl Workspace {
                 window,
                 cx,
             );
-            metrics.occluded = self.settings.is_some()
-                || self.menu.is_some_and(|m| !matches!(m, Menu::FindHere));
+            metrics.occluded =
+                self.settings.is_some() || self.menu.is_some_and(|m| !matches!(m, Menu::FindHere));
             let comment_width = if primary
                 .as_ref()
                 .is_some_and(|p| gutter.single_column_files.contains_key(p.path()))
@@ -2755,7 +2775,13 @@ impl Workspace {
                             .line_height(px(self.code_line_height()))
                             .syntax_highlight(true)
                             .span_highlights(
-                                gutter.syntax.iter().cloned().chain(selection).chain(words),
+                                gutter
+                                    .syntax
+                                    .iter()
+                                    .cloned()
+                                    .chain(selection)
+                                    .chain(words)
+                                    .chain(masks),
                             )
                             .soft_wrap(wrap)
                             .change_background(!compact)
@@ -2897,11 +2923,9 @@ impl Workspace {
                                     && file.status() != DiffFileStatus::Unchanged;
                                 let menu_workspace = weak_title.clone();
                                 let menu_path = key.clone();
-                                let menu_deleted = single_column_files
-                                    .get(&key)
-                                    .unwrap_or(file)
-                                    .status()
-                                    == DiffFileStatus::Deleted;
+                                let menu_deleted =
+                                    single_column_files.get(&key).unwrap_or(file).status()
+                                        == DiffFileStatus::Deleted;
                                 div()
                                     .relative()
                                     .children(headers.boundary(metrics.separator() + 1.))
@@ -2923,15 +2947,16 @@ impl Workspace {
                                                 move |e: &MouseDownEvent, window, cx| {
                                                     window.prevent_default();
                                                     cx.stop_propagation();
-                                                    let _ = menu_workspace.update(cx, |this, cx| {
-                                                        this.open_header_menu(
-                                                            menu_path.clone(),
-                                                            menu_deleted,
-                                                            e.position,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
+                                                    let _ =
+                                                        menu_workspace.update(cx, |this, cx| {
+                                                            this.open_header_menu(
+                                                                menu_path.clone(),
+                                                                menu_deleted,
+                                                                e.position,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
                                                 },
                                             )
                                             .child(

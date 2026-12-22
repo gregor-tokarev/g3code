@@ -301,6 +301,11 @@ impl MarkdownPlugin for CodeExamples {
         )
     }
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(chat) = &self.chat
+            && let Some(range) = node.source_range()
+        {
+            chat.code_blocks.register(range);
+        }
         let start = node.source_range().map_or(0, |r| r.start);
         // Highlight tags inserted earlier in the answer must not reset wrap,
         // horizontal scroll or copy feedback on this block.
@@ -447,15 +452,19 @@ impl MarkdownPlugin for CodeExamples {
                 .and_then(|chat| chat.workspace.upgrade())
                 .and_then(|owner| owner.read(cx).citations.pending_quote(&view))
                 .and_then(|source| view.read(cx).rendered_text().range_for_source(source));
-            let cached = state.read(cx).highlighter.as_ref().and_then(|(old, highlighter)| {
-                (old.dark == dark
-                    && Arc::ptr_eq(&old.theme, &theme.highlight_theme)
-                    && old.file == info.file
-                    && old.selection == selection
-                    && old.quoted == quoted
-                    && old.matches == matches)
-                    .then(|| highlighter.clone())
-            });
+            let cached = state
+                .read(cx)
+                .highlighter
+                .as_ref()
+                .and_then(|(old, highlighter)| {
+                    (old.dark == dark
+                        && Arc::ptr_eq(&old.theme, &theme.highlight_theme)
+                        && old.file == info.file
+                        && old.selection == selection
+                        && old.quoted == quoted
+                        && old.matches == matches)
+                        .then(|| highlighter.clone())
+                });
             let highlighter = match cached {
                 Some(highlighter) => highlighter,
                 None => {
@@ -791,6 +800,15 @@ impl MarkdownPlugin for CodeExamples {
                                         s.child(find::mark_overlay(
                                             &view, mark_spans, bg, font_size, None, None,
                                         ))
+                                    })
+                                    .map(|body| {
+                                        broadcast::cover(
+                                            body,
+                                            &view,
+                                            Default::default(),
+                                            window,
+                                            cx,
+                                        )
                                     })
                                     .when_some(self.chat.as_ref(), |body, chat| {
                                         let followed = node

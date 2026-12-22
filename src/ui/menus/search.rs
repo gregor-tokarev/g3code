@@ -1,5 +1,5 @@
 use super::*;
-use g3_server::search_filter::{Filters, MAX_QUERY};
+use g3_server::search_filter::MAX_QUERY;
 mod files;
 use std::{ops::Range, path::Path};
 use unicode_normalization::UnicodeNormalization;
@@ -76,10 +76,14 @@ fn result_text(
     }))
 }
 
+pub(super) fn file_match_query(query: &str) -> String {
+    relative_query(query).split_whitespace().collect()
+}
+
 fn fold(value: &str) -> String {
     value.to_lowercase().nfd().filter(|ch| {
         !matches!(ch, '\u{300}'..='\u{36F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{FE20}'..='\u{FE2F}')
-    }).collect()
+    }).map(|ch| if ch=='ς' {'σ'} else {ch}).collect()
 }
 
 // Keep byte offsets in the original label. A typo-tolerant match can legitimately
@@ -214,11 +218,9 @@ impl Workspace {
         if self.search.owner == self.search_owner() {
             match event {
                 api::Event::Workspace(_, WorkspaceResult::RecentFiles(files)) => {
-                    // Preserve the index order on ties. An older host may
-                    // return the paths in traversal order instead of by time.
-                    let mut order = files.iter().collect::<Vec<_>>();
-                    order.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
-                    self.search.files = order.into_iter().map(|(path, _)| path.clone()).collect();
+                    // The host ranks the workspace and includes mtimes for
+                    // older clients. A second sort here would undo that order.
+                    self.search.files = files.iter().map(|(path, _)| path.clone()).collect();
                     self.search
                         .filter_files(&self.query.read(cx).value(), &self.status);
                 }
@@ -724,26 +726,59 @@ impl Workspace {
         controls
     }
 
-    pub(super) fn has_file_highlight_query(&self, query: &str) -> bool {
-        let (filtered, _) = Filters::files(relative_query(query));
-        !filtered.trim().is_empty()
-    }
-
-    pub(super) fn file_label(&self, text: String, query: &str) -> StyledText {
-        let text = panels::path_label(&text);
-        let (filtered, _) = Filters::files(relative_query(query));
-        let query = filtered.split_whitespace().collect::<String>();
-        let hits = highlight_ranges(&text, &query);
-        StyledText::new(text).with_highlights(hits.into_iter().map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(self.fg().into()),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
-                },
+    pub(super) fn file_result_label(&self, name: &str, path: &str, query: &str) -> Div {
+        let name = panels::path_label(name);
+        let path = panels::path_label(path);
+        let name_hits = highlight_ranges(&name, query);
+        // When the basename matches, the path repeats those exact letters.
+        // Only use directory characters when the filename alone won't match.
+        let path_hits = if let Some(folder) = path.strip_suffix(&name)
+            && !name_hits.is_empty()
+        {
+            name_hits
+                .iter()
+                .map(|r| r.start + folder.len()..r.end + folder.len())
+                .collect()
+        } else {
+            highlight_ranges(&path, query)
+        };
+        let highlight = |text: String, ranges: Vec<Range<usize>>| {
+            StyledText::new(text).with_highlights(ranges.into_iter().map(|range| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(self.fg().into()),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                )
+            }))
+        };
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(6.))
+            .font_weight(FontWeight::NORMAL)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(!query.is_empty(), |s| s.text_color(self.dim()))
+                    .child(highlight(name, name_hits)),
             )
-        }))
+            .child(
+                small()
+                    .max_w(relative(0.45))
+                    .min_w_0()
+                    .flex_none()
+                    .truncate()
+                    .text_color(if query.is_empty() {
+                        self.dim().opacity(0.72)
+                    } else {
+                        self.dim()
+                    })
+                    .child(highlight(path, path_hits)),
+            )
     }
 
     pub(super) fn file_search_empty(&self, cx: &App) -> Div {
@@ -971,39 +1006,39 @@ impl Workspace {
                 item.child(
                     match_row
                         .justify_start()
-                    .gap(px(12.))
-                    .w_full()
-                    .h(px(28.))
-                    .px(px(12.))
-                    .rounded_none()
-                    .font_family(self.code_font().to_owned())
-                    .text_size(px(12.))
-                    .line_height(px(15.))
-                    .font_weight(FontWeight::NORMAL)
-                    .when(self.search.focused_match == Some(index), |s| {
-                        s.track_focus(&self.area_focus.navigation["contents-match"])
-                            .focus_visible(|s| {
-                                s.rounded(px(5.)).shadow(self.project_focus_outline())
-                            })
-                    })
-                    .when(self.cursor == index, |s| {
-                        s.bg(self.project_form_selection())
-                    })
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.cursor != index {
-                            this.cursor = index;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .flex_none()
-                            .text_right()
-                            .text_color(self.dim().opacity(0.70))
-                            .child(hit.line.to_string()),
-                    )
-                    .child(div().min_w_0().flex_1().truncate().child(text)),
+                        .gap(px(12.))
+                        .w_full()
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded_none()
+                        .font_family(self.code_font().to_owned())
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::NORMAL)
+                        .when(self.search.focused_match == Some(index), |s| {
+                            s.track_focus(&self.area_focus.navigation["contents-match"])
+                                .focus_visible(|s| {
+                                    s.rounded(px(5.)).shadow(self.project_focus_outline())
+                                })
+                        })
+                        .when(self.cursor == index, |s| {
+                            s.bg(self.project_form_selection())
+                        })
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if this.cursor != index {
+                                this.cursor = index;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .flex_none()
+                                .text_right()
+                                .text_color(self.dim().opacity(0.70))
+                                .child(hit.line.to_string()),
+                        )
+                        .child(div().min_w_0().flex_1().truncate().child(text)),
                 ),
             );
         }

@@ -12,6 +12,7 @@ pub mod html;
 mod import;
 mod mcp;
 mod message_search;
+mod multiple_models;
 pub mod power;
 pub mod protocol;
 mod provider;
@@ -26,9 +27,16 @@ pub mod search_filter;
 mod setup;
 mod store;
 mod terminal;
+mod thread_groups;
+mod thread_read;
+mod thread_transfer;
 #[cfg(unix)]
 pub use terminal::{PTY_HOLDER_ARG, run_pty_holder};
+mod answers;
 mod titles;
+mod transcript;
+pub mod triage;
+pub mod usage_rates;
 pub use titles::TextWriter;
 pub mod transport;
 mod workflows;
@@ -83,6 +91,9 @@ fn short_hostname() -> Option<String> {
 
 #[derive(Clone)]
 pub struct Server {
+    /// Scoped copies for paired clients retain their Git permission.
+    restore_worktrees: bool,
+    usage_scan: Arc<tokio::sync::Mutex<()>>,
     resources: resources::Sampler,
     inner: Arc<Mutex<Engine>>,
     events: broadcast::Sender<Event>,
@@ -135,7 +146,13 @@ impl Server {
         )?;
         let db = store::Store::open(&root)?;
         let mut state = db.load(&root)?;
+        let peers = transport::pairing::peers::Outgoing::load(&db, &mut state)?;
         delegation::recover(&mut state, &db)?;
+        // An open editor may still hold an undo record for a removed upload.
+        // Only reclaim abandoned copies before accepting any connections.
+        if let Err(error) = db.reclaim_uploads(&root, &state) {
+            eprintln!("Could not check abandoned attachments. {error}");
+        }
         let (repository_probes, probes) = mpsc::unbounded_channel();
         let managed_projects = root.join("projects");
         for project in &mut state.projects {
@@ -164,7 +181,7 @@ impl Server {
             gateway: gateway::Registry::load(&root),
             workflows: workflows::State::new(&root),
             _lock: lock,
-            peers: Default::default(),
+            peers,
             scheduling: false,
             next_wake: state.threads.iter().filter_map(|thread| thread.wake).min(),
             loop_wake: loop_wake.clone(),
@@ -315,15 +332,22 @@ impl Server {
             repositories::start(&inner, probes);
             Self::probe_sign_in_startup(&inner, startup_generations);
         });
-        Ok(Self {
+        let server = Self {
+            restore_worktrees: true,
+            usage_scan: Default::default(),
             resources,
             inner,
             events,
             output,
-        })
+        };
+        server.reconnect_links();
+        Ok(server)
     }
 
-    fn probe_sign_in_startup(inner: &Arc<Mutex<Engine>>, expected_generations: HashMap<String, Id>) {
+    fn probe_sign_in_startup(
+        inner: &Arc<Mutex<Engine>>,
+        expected_generations: HashMap<String, Id>,
+    ) {
         quota::refresh(inner);
         let installed = {
             let mut e = inner.lock().unwrap();
@@ -471,7 +495,13 @@ impl Server {
         let engine = self.inner.lock().unwrap();
         let snapshot = engine.state.clone();
         let history = target_thread
-            .filter(|id| engine.state.threads.iter().any(|t| t.id == *id && !t.unsent))
+            .filter(|id| {
+                engine
+                    .state
+                    .threads
+                    .iter()
+                    .any(|t| t.id == *id && !t.unsent)
+            })
             .and_then(|id| engine.history_sync(id).ok().map(|messages| (id, messages)));
         (snapshot, history)
     }
@@ -494,8 +524,38 @@ impl Server {
         self.request_at(req, None).await
     }
     async fn request_at(&self, req: Request, expected: Option<PathBuf>) -> Result<Event> {
+        if let Request::SubmitModels(id, batch) = req {
+            return self.submit_models(id, *batch, expected).await;
+        }
+        self.request_one(req, expected, None).await
+    }
+    async fn request_one(
+        &self,
+        req: Request,
+        expected: Option<PathBuf>,
+        batch_base: Option<setup::BatchBase>,
+    ) -> Result<Event> {
+        if matches!(
+            req,
+            Request::ReadTranscript(_) | Request::AttachTranscript { .. }
+        ) {
+            return self.transcript_request(req).await;
+        }
         if let Request::SearchMessages(query) = req {
             return message_search::search(self, query).await;
+        }
+        if matches!(req, Request::ReadUsageHistory) {
+            let guard = self
+                .usage_scan
+                .clone()
+                .try_lock_owned()
+                .context("Usage history is already refreshing. Try again shortly.")?;
+            let engine = self.inner.clone();
+            return tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                import::history::read(&engine).map(Event::UsageHistory)
+            })
+            .await?;
         }
         if let Request::Link(action) = req {
             return self.link_request(action).await;
@@ -540,12 +600,18 @@ impl Server {
             )?;
         }
         let mut progress = if let Request::SubmitInWorktree(id, _, prompt) = &req {
-            Some(setup::Setup::start(self, *id, prompt.id)?)
+            let mut job = setup::Setup::start(self, *id, prompt.id)?;
+            job.batch_base = batch_base;
+            Some(job)
         } else {
             None
         };
         let inner = self.inner.clone();
+        let restore_worktrees = self.restore_worktrees;
         tokio::task::spawn_blocking(move || {
+            if let Some(id) = worktree_cleanup::launch_target(&req) {
+                return worktree_cleanup::dispatch(&inner, id, req, restore_worktrees);
+            }
             if matches!(req, Request::ListUnusedWorktrees | Request::RemoveUnusedWorktree(_)) {
                 return worktree_cleanup::handle(&inner, req);
             }
@@ -612,6 +678,9 @@ impl Server {
             if let Request::TrackFolder { project, path, add } = req {
                 return repositories::track(&inner, project, &path, add);
             }
+            if let Request::ViewProject(draft,project,action)=req{
+                return repositories::view_project(&inner,draft,project,action);
+            }
             if let Request::ProjectFile(id, project, action) = req {
                 let event =
                     repositories::project_file(&inner, id, project, action, expected.as_deref())?;
@@ -654,6 +723,9 @@ impl Server {
             if let Request::Repository(id, path, action) = req {
                 return repositories::review(&inner, id, &path, action);
             }
+            if let Request::RecoverWorkspace {thread, previous, project, path} = req {
+                return repositories::recover(&inner,thread,&previous,project,&path);
+            }
             if let Request::OpenProjectFolder {
                 path,
                 create,
@@ -679,8 +751,8 @@ impl Server {
                 return Ok(Event::CreatedProject(project, warning));
             }
             if let Request::Import { id, project, path } = req {
-                let (source, messages) = import::read(&path, id)?;
-                let t = inner.lock().unwrap().import_thread(id, project, source, messages, None)?;
+                let imported=import::read(&path, id)?;
+                let t = inner.lock().unwrap().import_thread(id, project, imported, None)?;
                 return Ok(Event::Thread(Box::new(t)));
             }
             if let Request::ScanHistory(sources) = req {
@@ -712,6 +784,17 @@ impl Server {
                 let (cwd, root, discovery) = {
                     let mut e = inner.lock().unwrap();
                     let t = e.thread(id)?;
+                    if let Some(record) = e.db.worktree_at(&t.cwd)? {
+                        if matches!(action, WorkspaceAction::Status) && workspace::missing_folder(&t.cwd)? {
+                            return Ok(Event::Workspace(id, WorkspaceResult::Status(record.missing_status(restore_worktrees))));
+                        }
+                        record.verify_checkout()?;
+                    }
+                    if t.conversation_locked() && (writing || matches!(action, WorkspaceAction::LinkPull(_)
+                        | WorkspaceAction::ChangePull { .. } | WorkspaceAction::Push | WorkspaceAction::PushReviewed(_)
+                        | WorkspaceAction::NewPullRequest(..))) {
+                        anyhow::bail!("This copy of the thread is read-only.");
+                    }
                     let path = t.cwd.clone();
                     if e.scratch_draft(t) {
                         use WorkspaceAction as A;
@@ -825,6 +908,10 @@ impl Server {
                     return Ok(Event::Workspace(id, result));
                 }
                 let selecting_branch = matches!(action, WorkspaceAction::Switch(_) | WorkspaceAction::SwitchRemote(_) | WorkspaceAction::Branch(_));
+                let modules = match &action {
+                    WorkspaceAction::Worktree(WorktreeRequest::Create { submodules, .. }) => *submodules,
+                    _ => Submodules::Skip,
+                };
                 let mut new_branch = match &action {
                     WorkspaceAction::Worktree(WorktreeRequest::Create { branch, .. } | WorktreeRequest::Manual(branch)) => Some(branch.clone()),
                     _ => None,
@@ -872,6 +959,14 @@ impl Server {
                     "Workspace changed during operation"
                 );
                 let result = value?;
+                // Read the live registration, independent of remotes and of
+                // any cached status reply from before a concurrent switch.
+                if (changing || matches!(&result, WorkspaceResult::Status(_)))
+                    && let Some(record) = e.db.worktree_at(&cwd)?
+                {
+                    let branch = record.verify_checkout()?;
+                    record.remember_branch(&e, &branch)?;
+                }
                 if selecting_branch && !e.thread(id)?.has_checkout_selection() {
                     let mut t = e.thread(id)?.clone();
                     t.checkout_selected = Some(true);
@@ -888,7 +983,8 @@ impl Server {
                     ensure!(!e.removing_worktrees.iter().any(|root| path.starts_with(root)) && path.is_dir(), "This checkout is no longer available.");
                     if let Some(branch) = new_branch {
                         // A failure to record ownership must never orphan an already-created checkout.
-                        if let Some(record) = worktree_cleanup::Record::capture(id, e.thread(id)?.project, &cwd, branch, path) {
+                        if let Some(mut record) = worktree_cleanup::Record::capture(id, e.thread(id)?.project, &cwd, branch, path) {
+                            record.submodules = modules;
                             let _ = e.db.remember_worktree(&record);
                         }
                     }
@@ -1002,6 +1098,9 @@ impl Engine {
         }
     }
     fn save(&mut self, mut thread: Thread, message: Option<Message>) -> Result<()> {
+        thread
+            .created_at_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
         if let Some(m) = &message {
             thread.last_error = Some(matches!(m.role, Role::Error));
             if let Some(time) = m.user_timestamp() {
@@ -1015,6 +1114,7 @@ impl Engine {
     fn may_predict(&self, id: Id) -> bool {
         self.thread(id).is_ok_and(|t| {
             !t.running
+                && !t.conversation_locked()
                 && !t.sessions.is_empty()
                 && t.section != Section::Archived
                 && self.state.options.suggest_next_prompt(t.project)
@@ -1115,6 +1215,7 @@ impl Engine {
                 let thread = self.thread(key)?;
                 ensure!(
                     !thread.running
+                        && !matches!(thread.transfer, Some(ThreadTransfer::Sending { .. }))
                         && !self.busy.contains_key(&key)
                         && !self.setting_up.contains_key(&key)
                         && !self.removing_worktrees.contains(&thread.cwd)
@@ -1181,6 +1282,7 @@ impl Engine {
         self.state.options = options;
         self.state.projects.retain(|p| !ids.contains(&p.id));
         self.state.threads.retain(|t| !threads.contains(&t.id));
+        self.reclaim_answer_files();
         for key in threads {
             self.titles.remove(&key);
             self.cancel_suggestion(key);
@@ -1203,6 +1305,38 @@ impl Engine {
         Ok(history)
     }
     fn handle(&mut self, req: Request) -> Result<Event> {
+        match &req {
+            Request::Task(id, _)
+            | Request::SideChat(id, ..)
+            | Request::Stash(id, ..)
+            | Request::RestoreStash(id, ..)
+            | Request::Terminal(id, _, TerminalAction::Open { .. } | TerminalAction::Write(_))
+            | Request::Edit(id, Edit::Rewind(_) | Edit::RewindWithFiles { .. }) => {
+                ensure!(
+                    !self.thread(*id)?.conversation_locked(),
+                    "This copy of the thread is read-only."
+                );
+            }
+            Request::New {
+                checkout_from: Some(id),
+                ..
+            }
+            | Request::Fork(id, ..) => {
+                ensure!(
+                    !matches!(
+                        self.thread(*id)?.transfer,
+                        Some(
+                            ThreadTransfer::Received {
+                                needs_review: true,
+                                ..
+                            } | ThreadTransfer::Sending { .. }
+                        )
+                    ),
+                    "Finish the move and review this thread first."
+                );
+            }
+            _ => {}
+        }
         match req {
             Request::Workflow(action) => return self.workflow(action),
             Request::Snapshot => return Ok(Event::Snapshot(self.state.clone())),
@@ -1270,7 +1404,7 @@ impl Engine {
                 return Ok(Event::Thread(Box::new(child)));
             }
             Request::Fork(source, id, through) => {
-                let source = self.thread(source)?.clone();
+                let mut source = self.thread(source)?.clone();
                 ensure!(
                     !self.removing_worktrees.contains(&source.cwd),
                     "Worktree cleanup in progress."
@@ -1285,19 +1419,21 @@ impl Engine {
                         .context("Message not found")?;
                     messages.truncate(i + 1);
                 }
-                let t = Thread {
+                let mut t = Thread {
                     id,
                     parent: Some(source.id),
                     project: source.project,
-                    cwd: source.cwd,
+                    cwd: source.cwd.clone(),
                     title: format!("Fork of {}", source.title),
+                    created_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+                    linked_pulls: source.linked_pulls.clone(),
                     latest_user_at: messages.iter().rev().find_map(Message::user_timestamp),
                     last_error: Some(
                         messages
                             .last()
                             .is_some_and(|m| matches!(m.role, Role::Error)),
                     ),
-                    selection: source.selection,
+                    selection: source.selection.clone(),
                     updated: now(),
                     ..Default::default()
                 };
@@ -1305,23 +1441,44 @@ impl Engine {
                     message.id = Id::new_v4();
                     message.thread = id;
                 }
-                self.db.fork(&t, &messages)?;
-                self.state.threads.insert(0, t.clone());
-                self.emit(Event::Thread(Box::new(t.clone())));
-                return Ok(Event::Thread(Box::new(t)));
+                let mut changed = Vec::with_capacity(2);
+                if self.fork_group(&mut source, &mut t) {
+                    changed.push(source);
+                }
+                changed.push(t);
+                self.db.save_threads(&changed, &messages)?;
+                for thread in changed {
+                    self.publish(thread, None);
+                }
+                return Ok(Event::Thread(Box::new(self.thread(id)?.clone())));
             }
+            Request::SetThreadGroup { threads, group } => self.set_thread_group(threads, group)?,
+            Request::PlaceThreads(placements) => self.place_threads(placements)?,
             Request::New {
                 id,
+                title,
                 project,
                 selection,
+                group,
                 planned_worktree,
                 checkout_from,
             } => {
+                if group.is_some() {
+                    self.check_group(group.as_ref())?;
+                }
                 ensure!(
                     project.is_some() || planned_worktree.is_none(),
                     "A worktree requires a project"
                 );
                 ensure!(self.thread(id).is_err(), "Thread already exists");
+                if let Some(title) = &title {
+                    ensure!(
+                        !title.trim().is_empty()
+                            && title.chars().count() <= 256
+                            && !title.chars().any(char::is_control),
+                        "Use a thread title of 1 to 256 characters on one line."
+                    );
+                }
                 let cwd = if let Some(source) = checkout_from {
                     let original = self.thread(source)?;
                     ensure!(
@@ -1339,9 +1496,11 @@ impl Engine {
                     id,
                     project,
                     cwd,
+                    group,
+                    created_at_ms: Some(chrono::Utc::now().timestamp_millis()),
                     planned_worktree,
                     checkout_selected: checkout_from.map(|_| true),
-                    title: "New thread".into(),
+                    title: title.unwrap_or_else(|| "New thread".into()),
                     unsent: true,
                     updated: now(),
                     selection,
@@ -1360,7 +1519,7 @@ impl Engine {
                     "Stash full. Remove a prompt first."
                 );
                 ensure!(
-                    prompt.text.chars().count() <= 120000 && prompt.files.len() <= 100,
+                    fits_message(&prompt.text) && prompt.files.len() <= 100,
                     "Draft exceeds limits"
                 );
                 prompt.id = Id::new_v4();
@@ -1444,17 +1603,10 @@ impl Engine {
                     .find(|m| m.id == key && matches!(m.role, Role::User))
                     .context("Prompt no longer exists")?;
                 let turns = if rollback {
-                    ensure!(
-                        !self.busy.values().any(|path| *path == t.cwd)
-                            && !self
-                                .state
-                                .threads
-                                .iter()
-                                .any(|other| other.cwd == t.cwd && other.running),
-                        "Finish other operations in this workspace before restoring files"
-                    );
-                    Some(t.rollback_turns(&history, key)
-                        .context("No complete file snapshot is available for this prompt and all later turns. Rewind messages only instead.")?)
+                    let turns = t.rollback_turns(&history, key)
+                        .context("No complete file snapshot is available for this prompt and all later turns. Rewind messages only instead.")?;
+                    self.ensure_restore_isolated(&t, &turns)?;
+                    Some(turns)
                 } else {
                     None
                 };
@@ -1471,6 +1623,7 @@ impl Engine {
                 }
                 result?;
                 let prompt = Prompt {
+                    readable_threads: Vec::new(),
                     agent_origin: m.agent_origin,
                     id: key,
                     text: m.text.clone(),
@@ -1478,6 +1631,7 @@ impl Engine {
                     selection: t.selection.clone(),
                 };
                 self.publish(t, None);
+                self.reclaim_answer_files();
                 self.emit(Event::History(id, self.db.history(id)?));
                 return Ok(Event::Rewound(id, prompt));
             }
@@ -1492,6 +1646,57 @@ impl Engine {
                 return Ok(Event::Thread(Box::new(self.thread(id)?.clone())));
             }
             Request::Edit(id, action) => self.edit(id, action)?,
+            Request::InspectThread(id) => {
+                let question = self
+                    .runs
+                    .get(&id)
+                    .and_then(|run| run.pending.clone())
+                    .map(Box::new);
+                return Ok(Event::ThreadState(
+                    Box::new(self.thread(id)?.clone()),
+                    question,
+                ));
+            }
+            Request::ThreadActivity(project) => {
+                let mut entries = std::collections::BTreeMap::new();
+                for t in &self.state.threads {
+                    if t.project == Some(project)
+                        && !t.unsent
+                        && !t.side_chat
+                        && t.section != Section::Archived
+                    {
+                        let waiting = self
+                            .runs
+                            .get(&t.id)
+                            .is_some_and(|run| run.pending.is_some());
+                        entries.insert(t.id, self.db.activity(t.id, waiting)?);
+                    }
+                }
+                return Ok(Event::ThreadActivity(entries));
+            }
+            Request::PostMessage {
+                thread,
+                selection,
+                text,
+            } => {
+                let t = self.thread(thread)?;
+                self.check_post(t, &selection)?;
+                let queued = t.running;
+                let prompt = Prompt {
+                    agent_origin: true,
+                    text,
+                    selection,
+                    ..Default::default()
+                };
+                let Event::Accepted(message) = self.submit(thread, prompt, false)? else {
+                    anyhow::bail!("Check the thread before retrying.");
+                };
+                return Ok(Event::Posted {
+                    environment: self.state.environment_id,
+                    message,
+                    queued,
+                });
+            }
             Request::History(id) => {
                 let history = self.history_sync(id)?;
                 if let Some(q) = self.runs.get(&id).and_then(|r| r.pending.clone()) {
@@ -1512,15 +1717,18 @@ impl Engine {
                 // Persist the replacement before declining. Both actions apply only to
                 // the approval the sender saw, even with multiple clients attached.
                 let run = self.runs.get(&thread).context("Turn ended")?;
-                ensure!(
-                    run.pending
-                        .as_ref()
-                        .is_some_and(|q| q.id == question && q.is_approval()),
-                    "Approval no longer active"
-                );
-                let answers = run.answers.clone();
+                let approval = run
+                    .pending
+                    .as_ref()
+                    .filter(|q| q.id == question && q.turn == run.id && q.can_redirect())
+                    .context("Approval no longer active")?;
                 let mut t = self.thread(thread)?.clone();
                 self.validate(&t, &prompt)?;
+                ensure!(!approval.expired(), "Approval no longer active");
+                let answers = run.answers.clone();
+                let slot = answers
+                    .try_reserve()
+                    .context("The agent is no longer waiting for this approval.")?;
                 if t.draft == prompt.text && t.draft_files == prompt.files {
                     t.draft.clear();
                     t.draft_files.clear();
@@ -1529,10 +1737,9 @@ impl Engine {
                 t.queued_at.insert(prompt.id, now());
                 t.queue.insert(0, prompt);
                 self.save(t, None)?;
-                if answers.send((question, "Decline".into())).is_ok() {
-                    self.runs.get_mut(&thread).unwrap().pending = None;
-                    self.emit(Event::Answered(thread, question));
-                }
+                slot.send((question, "Decline".into(), 0));
+                self.runs.get_mut(&thread).unwrap().pending = None;
+                self.emit(Event::Answered(thread, question));
                 return Ok(Event::Thread(Box::new(self.thread(thread)?.clone())));
             }
             Request::Interrupt(id) => {
@@ -1543,7 +1750,7 @@ impl Engine {
                     control.cancel(None)?;
                     return Ok(Event::Ok);
                 }
-                let run = self.end_run(id).context("No active turn")?;
+                let run = self.runs.remove(&id).context("No active turn")?;
                 run.task.abort();
                 // Stop cancels the automatic title job for this turn only.
                 // A manual Regenerate title request has its own lifetime.
@@ -1582,15 +1789,14 @@ impl Engine {
                 self.finish(run.id, id, Some(notice), false, None)?;
             }
             Request::Answer(thread, id, text) => {
-                let run = self.runs.get_mut(&thread).context("No active turn")?;
-                ensure!(
-                    run.pending.as_ref().is_some_and(|q| q.id == id),
-                    "Question no longer active"
-                );
-                run.answers.send((id, text)).context("Agent exited")?;
-                run.pending = None;
-                self.emit(Event::Answered(thread, id));
+                self.answer_question(thread, id, text, Vec::new())?
             }
+            Request::AnswerWithFiles {
+                thread,
+                question,
+                text,
+                files,
+            } => self.answer_question(thread, question, text, files)?,
             Request::CancelWorktree(id, prompt) => setup::Setup::cancel(self, id, prompt)?,
             Request::AddQuotaSource { .. } | Request::RemoveQuotaSource(..) => {
                 quota::configure(self, req)?;
@@ -1608,6 +1814,24 @@ impl Engine {
             } => {
                 self.save_actions(key, previous, actions)?;
             }
+            Request::SetModelPrices { previous, prices } => {
+                let prefs = &self.state.options.preferences;
+                let value = usage_rates::validate_prices(&prices)?;
+                if prefs.get("usage.prices") != Some(&value) {
+                    ensure!(
+                        prefs.get("usage.prices") == previous.as_ref(),
+                        "Prices changed on this machine. Reload the table before saving."
+                    );
+                    let mut options = self.state.options.clone();
+                    options.preferences.insert("usage.prices".into(), value);
+                    self.db.options(&options)?;
+                    self.state.options = options;
+                    self.emit(Event::Snapshot(self.state.clone()));
+                }
+            }
+            Request::SetUsageHistory { provider, allowed } => {
+                import::history::configure(self, &provider, allowed)?;
+            }
             Request::Settings(mut options) => {
                 for key in ["workflowsEnabled", "workflowSkippedRunsKept"] {
                     options.preferences.remove(key);
@@ -1624,7 +1848,8 @@ impl Engine {
                 // Stale windows and clients with only settings access cannot
                 // opt into cleanup or automatic command execution.
                 let managed = |k: &str| {
-                    k.starts_with("cleanup-")
+                    k == "usage.prices"
+                        || k.starts_with("cleanup-")
                         || k.starts_with("auto-pull")
                         || actions::action_key(k)
                 };
@@ -1694,6 +1919,13 @@ impl Engine {
                     (self.events.clone(), self.output.clone()),
                 )?;
                 if opening {
+                    // Let another desktop watching this conversation discover
+                    // a shell even when it has no terminals of its own yet.
+                    self.emit(Event::Terminals(
+                        thread,
+                        self.terminals.list(thread),
+                        self.terminals.active(thread),
+                    ));
                     self.loop_wake.notify_one();
                 }
             }
@@ -1723,6 +1955,7 @@ impl Engine {
                         }
                     }
                 }
+                self.state.usage_history = Some(self.db.usage_permissions(&providers)?);
                 self.state.providers = providers;
             }
             Request::ResetProvider(name) => {
@@ -1744,6 +1977,7 @@ impl Engine {
                 }
                 preferences.insert(format!("agent.{name}"), "true".into());
                 self.state.providers = self.db.reset_provider(&name, &options)?;
+                self.state.usage_history = Some(self.db.usage_permissions(&self.state.providers)?);
                 self.state.options = options;
                 self.emit(Event::Snapshot(self.state.clone()));
                 return self.handle(Request::ProviderEnvironment(name));
@@ -1819,6 +2053,7 @@ impl Engine {
                 return self.handle(Request::ProviderEnvironment(name));
             }
             Request::AddAgent {
+                activate_builtin,
                 name,
                 executable,
                 arguments,
@@ -1828,6 +2063,27 @@ impl Engine {
                 runtime,
             } => {
                 let name = name.trim().to_owned();
+                if activate_builtin {
+                    let base = self
+                        .state
+                        .providers
+                        .iter()
+                        .find(|p| p.name == name)
+                        .context("Unknown built-in provider")?;
+                    ensure!(
+                        driver.as_ref() == Some(&name)
+                            && arguments.is_empty()
+                            && auth_method.is_none()
+                            && self.state.can_activate(base),
+                        "This provider is already configured. Choose a different instance ID."
+                    );
+                    self.db.activate_provider(base, &variables, runtime)?;
+                    self.state.providers = self.db.providers()?;
+                    self.state.usage_history =
+                        Some(self.db.usage_permissions(&self.state.providers)?);
+                    self.emit(Event::Snapshot(self.state.clone()));
+                    return Ok(Event::Ok);
+                }
                 ensure!(
                     !name.is_empty() && name.len() <= 80 && !name.contains(char::is_control),
                     "Choose an agent name"
@@ -1893,6 +2149,7 @@ impl Engine {
                     instance
                 } else {
                     Provider {
+                        unconfigured: false,
                         health: Default::default(),
                         name: name.clone(),
                         driver: None,
@@ -1946,7 +2203,15 @@ impl Engine {
                 self.state.providers = self.db.providers()?;
                 self.emit(Event::Snapshot(self.state.clone()));
             }
+            Request::StageAttachment(_)
+            | Request::CancelUpload(_)
+            | Request::ReadAttachment(..)
+            | Request::PrepareTriage => {
+                anyhow::bail!("File uploads require a desktop connection.")
+            }
             Request::HostResources
+            | Request::ReadTranscript(_)
+            | Request::AttachTranscript { .. }
             | Request::Link(_)
             | Request::Generator(_)
             | Request::ListUnusedWorktrees
@@ -1954,7 +2219,9 @@ impl Engine {
             | Request::Steer(..)
             | Request::SteerQueued(..)
             | Request::SearchMessages(_)
+            | Request::ReadUsageHistory
             | Request::Workspace(..)
+            | Request::SubmitModels(..)
             | Request::SubmitInWorktree(..)
             | Request::Import { .. }
             | Request::ScanHistory(_)
@@ -1970,6 +2237,8 @@ impl Engine {
             | Request::BrowseFolders(_)
             | Request::TrackFolder { .. }
             | Request::ProjectFile(..)
+            | Request::ViewProject(..)
+            | Request::RecoverWorkspace { .. }
             | Request::DesktopTree(..)
             | Request::DesktopRead(..)
             | Request::Repository(..)
@@ -2107,35 +2376,38 @@ impl Engine {
                 .context("The drop target moved. Drag the thread again.")?,
             None => rows.len(),
         };
-        // Choose a key strictly between the neighbours. An adjacent pair of
-        // digits shares its lower digit, then has room at the next position.
-        // No other thread needs a write, even for repeated moves into one gap.
         let lower = index
             .checked_sub(1)
             .map(|i| rows[i].0.as_slice())
             .unwrap_or_default();
-        let mut upper = rows
+        let upper = rows
             .get(index)
             .map(|row| row.0.as_slice())
             .unwrap_or_default();
-        let mut key = Vec::new();
-        for i in 0.. {
-            let low = lower.get(i).copied().unwrap_or(0) as u16;
-            let high = upper.get(i).map_or(256, |n| *n as u16);
-            if high > low + 1 {
-                key.push(((low + high) / 2) as u8);
-                break;
-            }
-            key.push(low as u8);
-            if high > low {
-                upper = &[];
-            }
-        }
-        Ok(key)
+        sidebar_keys(section, lower, upper, 1)
+            .and_then(|mut keys| keys.pop())
+            .context("That position is unavailable. Drag the thread to another spot.")
     }
 
     fn edit(&mut self, id: Id, edit: Edit) -> Result<()> {
         let mut t = self.thread(id)?.clone();
+        if t.conversation_locked() {
+            ensure!(
+                matches!(
+                    edit,
+                    Edit::AdoptThread
+                        | Edit::Organize(..)
+                        | Edit::Unpin
+                        | Edit::RestorePin { .. }
+                        | Edit::Place { .. }
+                        | Edit::SetUnread { .. }
+                        | Edit::NeverSettle(_)
+                        | Edit::Label(_)
+                ) || matches!(edit, Edit::Delete)
+                    && !matches!(t.transfer, Some(ThreadTransfer::Sending { .. })),
+                "This copy of the thread is read-only."
+            );
+        }
         if matches!(
             edit,
             Edit::Organize(Section::Archived, _)
@@ -2177,7 +2449,20 @@ impl Engine {
             && t.underlying_section() != Section::Settled;
         let clear_woke = matches!(edit, Edit::Organize(..));
         match edit {
+            Edit::AdoptThread => {
+                let Some(ThreadTransfer::Received { needs_review, .. }) = &mut t.transfer else {
+                    anyhow::bail!("This thread did not arrive over a link.");
+                };
+                *needs_review = false;
+            }
             Edit::Place { .. } => unreachable!(),
+            Edit::SetUnread { turn, unread } => {
+                // A visit to the previous result must never clear a newer one.
+                if t.latest_turn != turn || !t.can_mark_read() || t.unread == Some(unread) {
+                    return Ok(());
+                }
+                t.unread = Some(unread);
+            }
             Edit::Unpin => {
                 ensure!(
                     t.underlying_section() == Section::Pinned,
@@ -2213,11 +2498,10 @@ impl Engine {
                     "Finish the current turn and queue first"
                 );
                 t.clear_sessions();
-                let already_divided = self
-                    .db
-                    .history(id)?
-                    .last()
-                    .is_some_and(|m| matches!(m.role, Role::Divider) && m.text == "New session");
+                let already_divided =
+                    self.db.history(id)?.last().is_some_and(|m| {
+                        matches!(m.role, Role::Divider) && m.text == "New session"
+                    });
                 let divider =
                     (!already_divided).then(|| Message::new(id, Role::Divider, "New session"));
                 return self.save(t, divider);
@@ -2308,6 +2592,43 @@ impl Engine {
                 self.emit(Event::Snapshot(self.state.clone()));
                 self.publish(t, None);
                 return Ok(());
+            }
+            Edit::ConfigureModel {
+                revision,
+                selection,
+            } => {
+                ensure!(
+                    t.revision == revision,
+                    "The conversation changed. Review its configuration again."
+                );
+                ensure!(
+                    !t.running
+                        && t.queue.is_empty()
+                        && !self.busy.contains_key(&id)
+                        && t.delegation.is_none()
+                        && t.section != Section::Archived,
+                    "Choose an idle, active conversation."
+                );
+                ensure!(
+                    t.selection.permission == selection.permission
+                        && t.selection.plan == selection.plan,
+                    "Changing a model cannot change permissions or plan mode."
+                );
+                ensure!(
+                    !selection.model.trim().is_empty()
+                        && self
+                            .state
+                            .providers
+                            .iter()
+                            .any(|p| p.name == selection.provider && p.installed),
+                    "Choose a model from an installed provider."
+                );
+                if t.selection.provider != selection.provider {
+                    t.clear_sessions();
+                } else if t.selection.model != selection.model {
+                    t.context_window = None;
+                }
+                t.selection = *selection;
             }
             Edit::Rename(title) => {
                 ensure!(!title.trim().is_empty(), "Enter a title");
@@ -2424,7 +2745,7 @@ impl Engine {
                         "Empty draft"
                     );
                     ensure!(
-                        next.text.chars().count() <= 120000
+                        fits_message(&next.text)
                             && next.files.len() <= 100
                             && next.files.iter().all(|path| path.is_absolute()),
                         "Draft exceeds limits"
@@ -2476,40 +2797,7 @@ impl Engine {
                 return self.launch_turn(t, prompt);
             }
             Edit::ContinueInterrupted(notice, selection) => {
-                ensure!(!t.running, "A turn is already running");
-                let history = self.db.latest_interruption(id, notice)?;
-                ensure!(
-                    selection.provider == t.selection.provider
-                        && self
-                            .state
-                            .providers
-                            .iter()
-                            .any(|p| p.name == selection.provider
-                                && matches!(p.driver_name(), "Codex" | "Claude")),
-                    "The provider session cannot be resumed."
-                );
-                let (text, files, selection) = if t.sessions.contains_key(&selection.provider) {
-                    (
-                        "Continue where you left off.".to_owned(),
-                        Vec::new(),
-                        *selection,
-                    )
-                } else {
-                    // A pre-start interruption has no native session to continue.
-                    // start_turn will validate the original attachments and build
-                    // the same context handoff as any other new session.
-                    let (original, saved) = t
-                        .startup_prompt(&history, &selection)
-                        .context("The interrupted prompt can no longer be resumed.")?;
-                    (original.text.clone(), original.files.clone(), saved.clone())
-                };
-                let prompt = Prompt {
-                    id: Id::new_v4(),
-                    text,
-                    files,
-                    selection,
-                    ..Default::default()
-                };
+                let prompt = self.interrupted_prompt(&t, notice, &selection)?;
                 return self.start_turn(t, prompt, None, false, Some(notice));
             }
             Edit::ResumeQueue => {
@@ -2517,6 +2805,20 @@ impl Engine {
                 ensure!(!t.queue.is_empty(), "No queued message");
                 let prompt = t.queue.remove(0);
                 return self.launch_turn(t, prompt);
+            }
+            Edit::LeaveMissing(previous) => {
+                ensure!(
+                    t.cwd == previous && workspace::missing_folder(&previous)?,
+                    "The workspace changed. Check the current folder again."
+                );
+                ensure!(
+                    !t.unsent
+                        && !t.side_chat
+                        && t.delegation.is_none()
+                        && t.section != Section::Archived,
+                    "Choose an active main conversation to leave this workspace."
+                );
+                return self.edit(id, Edit::Move(None));
             }
             Edit::Move(project) => {
                 ensure!(
@@ -2579,6 +2881,7 @@ impl Engine {
                 self.titles.remove(&id);
                 self.cancel_suggestion(id);
                 self.state.threads.retain(|t| t.id != id);
+                self.reclaim_answer_files();
                 self.terminals.close_thread(id);
                 self.emit(Event::Removed(id));
                 self.clear_woke(id);
@@ -2615,7 +2918,7 @@ impl Engine {
         queued: Option<Id>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<Event>>> {
         ensure!(
-            !text.trim().is_empty() && text.chars().count() <= 120000,
+            !text.trim().is_empty() && fits_message(&text),
             "Enter a message of up to 120,000 characters"
         );
         ensure!(
@@ -2675,7 +2978,71 @@ impl Engine {
         t.queue.push(prompt);
         self.save(t, None)
     }
+    fn check_post(&self, t: &Thread, selection: &Selection) -> Result<()> {
+        ensure!(
+            &t.selection == selection,
+            "The model or permissions changed. Check the thread and retry."
+        );
+        ensure!(
+            !self.runs.get(&t.id).is_some_and(|r| r.pending.is_some()),
+            "A question just arrived. Check the thread before answering."
+        );
+        Ok(())
+    }
+    fn interrupted_prompt(&self, t: &Thread, notice: Id, selection: &Selection) -> Result<Prompt> {
+        ensure!(!t.running, "A turn is already running");
+        let history = self.db.latest_interruption(t.id, notice)?;
+        ensure!(
+            selection.provider == t.selection.provider
+                && self
+                    .state
+                    .providers
+                    .iter()
+                    .any(|p| p.name == selection.provider
+                        && matches!(p.driver_name(), "Codex" | "Claude")),
+            "The provider session cannot be resumed."
+        );
+        let (text, files, selection) = if t.sessions.contains_key(&selection.provider) {
+            (
+                "Continue where you left off.".to_owned(),
+                Vec::new(),
+                selection.clone(),
+            )
+        } else {
+            // A pre-start interruption has no native session to continue.
+            // start_turn will validate the original attachments and build
+            // the same context handoff as any other new session.
+            let (original, saved) = t
+                .startup_prompt(&history, selection)
+                .context("The interrupted prompt can no longer be resumed.")?;
+            (original.text.clone(), original.files.clone(), saved.clone())
+        };
+        Ok(Prompt {
+            id: Id::new_v4(),
+            text,
+            files,
+            selection,
+            ..Default::default()
+        })
+    }
     fn validate(&self, t: &Thread, prompt: &Prompt) -> Result<()> {
+        self.validate_prompt(t, prompt)?;
+        ensure!(
+            !workspace::missing_folder(&t.cwd)?,
+            "Workspace folder is missing"
+        );
+        self.check_worktree(&t.cwd)?;
+        ensure!(
+            !self.busy.values().any(|path| path == &t.cwd),
+            "Workspace in use"
+        );
+        Ok(())
+    }
+    fn validate_prompt(&self, t: &Thread, prompt: &Prompt) -> Result<()> {
+        ensure!(
+            !t.conversation_locked(),
+            "This copy of the thread is read-only."
+        );
         if let Some(task) = &t.delegation {
             ensure!(
                 task.remote.is_none(),
@@ -2731,17 +3098,12 @@ impl Engine {
             t.section != Section::Archived,
             "Unarchive this thread first"
         );
-        ensure!(t.cwd.is_dir(), "Workspace folder is missing");
-        ensure!(
-            !self.busy.values().any(|path| path == &t.cwd),
-            "Workspace in use"
-        );
         ensure!(
             !prompt.text.trim().is_empty() || !prompt.files.is_empty(),
             "Empty message"
         );
         ensure!(
-            prompt.text.chars().count() <= 120000 && prompt.files.len() <= 100,
+            fits_message(&prompt.text) && prompt.files.len() <= 100,
             "Message exceeds limits"
         );
         ensure!(
@@ -2769,6 +3131,7 @@ impl Engine {
             .filter(|t| {
                 t.prompt_cache_expires
                     .is_some_and(|expiry| expiry > time && expiry - time <= 120)
+                    && !t.conversation_locked()
                     && !t.running
                     && !t.unsent
                     && !t.side_chat
@@ -2794,6 +3157,7 @@ impl Engine {
             .collect::<Vec<_>>();
         for t in due {
             let prompt = Prompt {
+                readable_threads: Vec::new(),
                 agent_origin: false,
                 id: Id::new_v4(),
                 selection: t.selection.clone(),
@@ -2823,11 +3187,22 @@ impl Engine {
         t.limit_resume = None;
         t.startup_retry = None;
         t.has_completed_run = Some(false);
+        t.unread = Some(false);
         t.last_error = Some(false);
         t.prompt_cache_expires = None;
+        t.extension_statuses.clear();
         t.activate();
         let needs_title = t.unsent && t.title == "New thread" && !prompt.text.trim().is_empty();
+        let joining_group = t.unsent && t.group.is_some();
+        if t.unsent || t.created_at_ms.is_none() {
+            t.created_at_ms = Some(chrono::Utc::now().timestamp_millis());
+        }
         t.unsent = false;
+        if joining_group {
+            let group = t.group.take();
+            t.join_group(group);
+            self.inherit_group_snooze(&mut t);
+        }
         t.checkout_selected = Some(true);
         if t.title == "New thread" {
             t.title = prompt.preview_title();
@@ -2841,6 +3216,7 @@ impl Engine {
             t.context_window = None;
         }
         let mut effective = prompt.clone();
+        effective.restrict_thread_reads();
         let prompt_body = provider_reviews(&prompt.text);
         // Expand only direct children in this checkout. Keep the original prompt
         // in history and limit the amount of context introduced by references.
@@ -2936,11 +3312,27 @@ impl Engine {
                 .is_none();
         runtime.ask_resume = self.state.options.idle_compaction(&provider.name) != "Never"
             && prompt.text.trim() != "/compact";
+        if provider.driver_name() == "Pi"
+            && prompt.files.is_empty()
+            && let Some(name) = prompt
+                .text
+                .trim()
+                .strip_prefix('/')
+                .and_then(|s| s.split_whitespace().next())
+            && !name.contains('/')
+        {
+            // Commands installed after discovery or local to one checkout
+            // must also reach Pi without a transcript or plan prefix.
+            let known = provider.health.commands.contains_key(name) || name.starts_with("skill:");
+            runtime.pi_command = Some((prompt.text.trim().to_owned(), known));
+        }
         if ProviderCommand::for_driver(provider.driver_name(), &prompt.text, &prompt.files)
             .is_some()
         {
-            // Never prepend a handoff transcript to a native control command.
             effective.text.clone_from(&prompt.text);
+            if provider.driver_name() == "Pi" {
+                fallback = None;
+            }
         }
         if self.scratch_draft(&t) {
             t.cwd = self.scratch_folder(id, &prompt.text)?;
@@ -3109,6 +3501,11 @@ impl Engine {
                 self.emit(Event::Question(q));
                 self.answer_delegation_wait(id, false);
             }
+            Update::QuestionExpired(key) => {
+                if run.pending.take_if(|q| q.id == key).is_some() {
+                    self.emit(Event::QuestionExpired(id, key));
+                }
+            }
             Update::ForgetSession => {
                 let mut t = self.thread(id)?.clone();
                 t.sessions.remove(&t.selection.provider);
@@ -3117,6 +3514,23 @@ impl Engine {
                 self.save(t, None)?;
             }
             Update::Session(session) => self.record_session(id, session)?,
+            Update::ExtensionStatus { key, text } => {
+                let mut t = self.thread(id)?.clone();
+                if text.is_empty() {
+                    if t.extension_statuses.remove(&key).is_none() {
+                        return Ok(());
+                    }
+                } else {
+                    if t.extension_statuses.get(&key).is_some_and(|v| v == &text)
+                        || t.extension_statuses.len() >= 32
+                            && !t.extension_statuses.contains_key(&key)
+                    {
+                        return Ok(());
+                    }
+                    t.extension_statuses.insert(key, text);
+                }
+                self.publish(t, None);
+            }
             Update::CodexSession(session, ready) => {
                 self.record_session(id, session)?;
                 let _ = ready.send(());
@@ -3127,7 +3541,7 @@ impl Engine {
                 self.db.message(&message)?;
                 self.emit(Event::Message(message));
             }
-            Update::Part(key, role, text, append, approval_summary) => {
+            Update::Part(key, role, text, append, approval_summary, activity_status) => {
                 let entry = (id, key);
                 if append && let Some(m) = self.partial.get_mut(&entry) {
                     let before = m.text.len();
@@ -3140,6 +3554,7 @@ impl Engine {
                 } else {
                     let mut m = Message::new(id, role, text);
                     m.approval_summary = approval_summary;
+                    m.activity_status = activity_status;
                     if let Some(previous) = self.partial.get(&entry) {
                         m.id = previous.id;
                     }
@@ -3163,23 +3578,35 @@ impl Engine {
                     .accumulate(usage);
                 t.usage.accumulate(usage);
                 let timestamp = now();
-                if let Some(bucket) = t.usage_samples.iter_mut().rev().find(|b| {
-                    b.timestamp / 3600 == timestamp / 3600
-                        && b.provider == provider
-                        && b.model == model
-                }) {
-                    bucket.timestamp = timestamp;
-                    bucket.usage.accumulate(usage);
-                    bucket.cost_usd = bucket.cost_usd.zip(cost_usd).map(|(a, b)| a + b);
+                let speed = if t.selection.ultrafast {
+                    UsageSpeed::Ultrafast
+                } else if t.selection.fast {
+                    UsageSpeed::Fast
                 } else {
-                    t.usage_samples.push(UsageSample {
-                        timestamp,
-                        provider,
-                        model,
-                        usage,
-                        cost_usd,
-                    });
-                }
+                    UsageSpeed::Standard
+                };
+                let mut sample = UsageSample {
+                    timestamp,
+                    provider,
+                    model,
+                    usage,
+                    speed,
+                    calls: 1,
+                    cost_usd: cost_usd.filter(|n| n.is_finite() && *n >= 0.),
+                    ..Default::default()
+                };
+                let driver = self
+                    .state
+                    .providers
+                    .iter()
+                    .find(|p| p.name == sample.provider)
+                    .map_or(sample.provider.as_str(), |p| p.driver_name());
+                let driver = driver.to_owned();
+                sample.native_session = t
+                    .sessions
+                    .get(&sample.provider)
+                    .map(|session| import::usage::native_key(&driver, session));
+                sample.record(&mut t.usage_samples, &driver);
                 self.save(t, None)?;
             }
             Update::PromptCacheExpiry(expiry) => {
@@ -3194,7 +3621,7 @@ impl Engine {
                 // An unacknowledged promotion must never auto-launch a second copy.
                 let unresolved =
                     run.pause_queue || run.steering.as_ref().is_some_and(|s| s.queued.is_some());
-                self.end_run(id);
+                self.runs.remove(&id);
                 let success = result.is_ok() && !unresolved;
                 self.finish(
                     run_id,
@@ -3224,13 +3651,6 @@ impl Engine {
         }
         self.save(t, None)
     }
-    fn end_run(&mut self, id: Id) -> Option<provider::Run> {
-        let run = self.runs.remove(&id)?;
-        if let Some(q) = &run.pending {
-            self.emit(Event::Answered(id, q.id));
-        }
-        Some(run)
-    }
     fn finish(
         &mut self,
         run_id: Id,
@@ -3247,6 +3667,8 @@ impl Engine {
         self.partial.retain(|(tid, _), _| *tid != id);
         self.db.discard_baseline(run_id)?;
         let mut t = self.thread(id)?.clone();
+        // Publish the end of a turn without reporting an unanswered question as
+        // answered. Clients use this distinction to recover unfinished forms.
         t.running = false;
         t.active_turn = None;
         t.startup_retry = notice
@@ -3258,6 +3680,7 @@ impl Engine {
                 .as_ref()
                 .is_none_or(|m| !matches!(m.role, Role::Notice)),
         );
+        t.unread = Some(t.has_completed_run == Some(true) && !t.side_chat);
         if notice.is_some() {
             t.prompt_cache_expires = None;
             t.pause_active_goal();

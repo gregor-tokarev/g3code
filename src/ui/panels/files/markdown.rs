@@ -6,7 +6,7 @@ use kit::component::text::{
 };
 use std::{path::Component, rc::Rc, sync::Arc};
 
-pub(in crate::ui::panels) fn supported(path: &Path) -> bool {
+pub(in crate::ui) fn supported(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| {
@@ -641,7 +641,10 @@ pub(super) fn preview(
             else {
                 return;
             };
-            if doc.editor.downgrade() != editor || doc.editor.read(cx).value() != content {
+            if !this.can_edit_document(doc)
+                || doc.editor.downgrade() != editor
+                || doc.editor.read(cx).value() != content
+            {
                 return;
             }
             // A task on a clean preview saves immediately and quietly. Never

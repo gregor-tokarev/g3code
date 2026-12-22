@@ -68,23 +68,13 @@ impl ScopePopup {
 }
 
 // Only name capabilities actually represented in a G3 grant.
-fn name(scope: &Scope) -> &'static str {
-    match scope {
-        Scope::View => "orchestration:read",
-        Scope::Operate => "orchestration:operate",
-        Scope::Settings => "settings:write",
-        Scope::Providers => "providers:manage",
-        Scope::Diagnostics => "diagnostics:read",
-        Scope::TerminalRead => "terminal:read",
-        Scope::TerminalUse => "terminal:operate",
-        Scope::Git => "source-control:write",
-        Scope::Read => "filesystem:read",
-        Scope::Write => "filesystem:write",
-    }
-}
-
 impl Workspace {
-    fn scope_summary(&self, id: Id, scopes: &[Scope], cx: &Context<Self>) -> Stateful<Div> {
+    pub(in crate::ui::settings) fn scope_summary(
+        &self,
+        id: Id,
+        scopes: &[Scope],
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let n = scopes.len();
         let count = format!("{n} scope{}", if n == 1 { "" } else { "s" });
         let fg = self.fg();
@@ -152,7 +142,7 @@ impl Workspace {
                 div()
                     .text_color(fg.opacity(0.85))
                     .font_family(self.code_font().to_owned())
-                    .child(name(scope))
+                    .child(scope.name())
             }))
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 this.preferences
@@ -212,7 +202,7 @@ impl Workspace {
                 ),
             )
         };
-        let live = !self.disconnected;
+        let live = !self.disconnected && session.as_ref().is_none_or(|s| s.online);
         let age = started.elapsed().as_secs();
         let message = if !live {
             "Disconnected".to_owned()
@@ -267,7 +257,14 @@ impl Workspace {
             .when_some(scopes, |s, grants| {
                 s.child(self.scope_summary(id, grants, cx))
             })
-            .when(scopes.is_none(), |s| s.child("Linked environment"));
+            .when(scopes.is_none(), |s| s.child("Linked environment"))
+            .when(session.as_ref().is_some_and(|s| s.remembered), |s| {
+                s.child(if live {
+                    " · Can reconnect"
+                } else {
+                    " · Offline, can reconnect"
+                })
+            });
         row()
             .px(self.settings_inset())
             .py(px(12.))

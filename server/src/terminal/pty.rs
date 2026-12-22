@@ -1,6 +1,7 @@
 use super::*;
 use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 
 pub(super) struct Pty {
     pub master: Box<dyn MasterPty + Send>,
@@ -10,21 +11,92 @@ pub(super) struct Pty {
     action: bool,
 }
 
+// Terminal shell overrides name one executable. Keep paths with spaces
+// intact and fall back when an old override no longer exists.
+fn shell_path() -> PathBuf {
+    [
+        "G3CODE_TERMINAL_SHELL",
+        "G3_TERMINAL_SHELL",
+        "T3CODE_TERMINAL_SHELL",
+        "SHELL",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok())
+    .chain(["/bin/zsh", "/bin/bash", "/bin/sh"].map(String::from))
+    .find_map(|name| which::which(name.trim()).ok())
+    .unwrap_or_else(|| "/bin/sh".into())
+}
+
+fn shell_environment(cmd: &mut CommandBuilder, thread: Id) {
+    // Server launchers and multiplexer panes can point a new shell at an
+    // unrelated dev server or terminal. Preserve the user's own tool setup.
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if matches!(
+            name.as_str(),
+            "G3_TOKEN"
+                | "G3_READ_TOKEN"
+                | "PORT"
+                | "ELECTRON_RENDERER_PORT"
+                | "ELECTRON_RUN_AS_NODE"
+                | "TMUX"
+                | "TMUX_PANE"
+                | "STY"
+                | "WINDOW"
+                | "ZELLIJ"
+                | "ZELLIJ_SESSION_NAME"
+                | "ZELLIJ_PANE_ID"
+        ) || name.starts_with("T3CODE_")
+            || name.starts_with("G3CODE_")
+            || name.starts_with("VITE_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("TERM_PROGRAM", "g3code");
+    cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    cmd.env("G3CODE_THREAD_ID", thread.to_string());
+    cmd.env("T3CODE_THREAD_ID", thread.to_string());
+    if cmd.get_env("COLORTERM").is_none_or(|s| s.is_empty()) {
+        cmd.env("COLORTERM", "truecolor");
+    }
+    // A GUI or launchd startup on macOS can have no locale. In that
+    // case readline treats UTF-8 bytes as editing commands.
+    if cfg!(target_os = "macos")
+        && ["LANG", "LC_CTYPE", "LC_ALL"]
+            .iter()
+            .all(|k| cmd.get_env(k).is_none_or(|s| s.is_empty()))
+    {
+        cmd.env("LC_CTYPE", "en_US.UTF-8");
+    }
+    // The PTY cannot answer fish's device query before the UI attaches.
+    let features = cmd
+        .get_env("fish_features")
+        .unwrap_or_default()
+        .to_string_lossy();
+    if !features.contains("query-term") {
+        let features = if features.is_empty() {
+            "no-query-term".into()
+        } else {
+            format!("{features},no-query-term")
+        };
+        cmd.env("fish_features", features);
+    }
+}
+
 impl Pty {
     pub fn spawn(
+        thread: Id,
         cwd: &Path,
         project: Option<&Path>,
         size: PtySize,
         command: Option<&str>,
     ) -> Result<(Self, Box<dyn Read + Send>)> {
         let pair = native_pty_system().openpty(size)?;
-        let mut cmd = CommandBuilder::new(
-            std::env::var("G3CODE_TERMINAL_SHELL")
-                .or_else(|_| std::env::var("G3_TERMINAL_SHELL"))
-                .or_else(|_| std::env::var("T3CODE_TERMINAL_SHELL"))
-                .or_else(|_| std::env::var("SHELL"))
-                .unwrap_or_else(|_| "/bin/sh".into()),
-        );
+        let shell = shell_path();
+        let mut cmd = CommandBuilder::new(&shell);
+        shell_environment(&mut cmd, thread);
         for (root_key, worktree_key) in [
             ("G3CODE_PROJECT_ROOT", "G3CODE_WORKTREE_PATH"),
             ("T3CODE_PROJECT_ROOT", "T3CODE_WORKTREE_PATH"),
@@ -41,13 +113,16 @@ impl Pty {
         if let Some(run) = command {
             cmd.arg("-c");
             cmd.arg(run);
+        } else {
+            let name = shell.file_name().and_then(|name| name.to_str());
+            if cfg!(target_os = "macos") && matches!(name, Some("bash" | "zsh")) {
+                cmd.arg("-l");
+            }
+            if name == Some("zsh") {
+                cmd.args(["-o", "nopromptsp"]);
+            }
         }
         cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "g3code");
-        cmd.env_remove("G3_TOKEN");
-        cmd.env_remove("G3_READ_TOKEN");
         let reader = pair.master.try_clone_reader()?;
         let mut stream = pair.master.take_writer()?;
         let (writer, bytes) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);

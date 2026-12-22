@@ -87,6 +87,8 @@ impl Workspace {
             && matches!(
                 act,
                 Act::Open(_)
+                    | Act::OpenLink(_)
+                    | Act::Triage
                     | Act::New(_)
                     | Act::Home
                     | Act::Inbox(_)
@@ -484,12 +486,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn workflow_view(
-        &self,
-        page: &Page,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn workflow_view(&self, page: &Page, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut header = row()
             .flex_none()
             .h(scale::titlebar_height())

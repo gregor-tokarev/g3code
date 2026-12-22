@@ -82,39 +82,6 @@ impl RenderOnce for MessageTools {
 
 // A shared prompt carries only its visible text, including the labels of
 // context chips. Never include attachments, internal references or history.
-pub(in crate::ui) fn link_prompt(text: &str) -> Option<&str> {
-    let text = text.trim_end();
-    let body = text.trim_start();
-    let command = body
-        .split_whitespace()
-        .next()?
-        .strip_prefix('/')
-        .is_some_and(|name| !name.is_empty() && !name.contains('/'));
-    let prompt = if text.contains('\n') && !command {
-        let blank = &text[..text.len() - body.len()];
-        &text[blank.rfind('\n').map_or(0, |i| i + 1)..]
-    } else {
-        body
-    };
-    if prompt.encode_utf16().take(8001).count() > 8000 {
-        return None;
-    }
-    // The hosted app rejects links containing only invisible characters.
-    prompt
-        .chars()
-        .any(|c| {
-            !c.is_control()
-                && !c.is_whitespace()
-                && !matches!(c as u32,
-            0xad | 0x34f | 0x61c | 0x115f..=0x1160 | 0x17b4..=0x17b5 |
-            0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e |
-            0x2060..=0x206f | 0x3164 | 0xfe00..=0xfe0d | 0xfeff | 0xffa0 |
-            0xfff0..=0xfffb | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a |
-            0xe0000..=0xe0fff)
-        })
-        .then_some(prompt)
-}
-
 pub(in crate::ui) fn prompt_url(
     prompt: &str,
     repo: Option<&str>,
@@ -169,7 +136,17 @@ pub(in crate::ui) fn elapsed(seconds: i64) -> String {
 }
 
 fn completed_command(m: &Message) -> bool {
-    matches!(m.role, api::Role::Activity) && m.text.starts_with("$ ")
+    matches!(m.role, api::Role::Activity)
+        && m.activity_status() == ActivityStatus::Completed
+        && m.text.starts_with("$ ")
+}
+
+fn failed_activity(m: &Message) -> bool {
+    matches!(m.role, api::Role::Activity)
+        && matches!(
+            m.activity_status(),
+            ActivityStatus::Failed | ActivityStatus::Declined
+        )
 }
 
 fn selection_change(old: &Selection, new: &Selection) -> Option<String> {
@@ -752,7 +729,21 @@ impl Workspace {
                 "response-streaming",
             )
             .unwrap_or("Show finished paragraphs");
-        let activity = self.preference("activity", "Show all");
+        let activity = self.preference(
+            "activity",
+            if self.state.options.hide_activity {
+                "Zen"
+            } else {
+                "Show all"
+            },
+        );
+        // Opening Find reveals intermediate replies even before there's a
+        // match. Tool rows stay hidden, and the stored mode stays unchanged.
+        let activity = if activity == "Zen" && !side && self.finding_thread() {
+            "Hide all"
+        } else {
+            activity
+        };
         let word_wrap = self.pref_on("word-wrap", true);
         let math_enabled = self.pref_on("math-rendering", false);
         let layout_key = TimelineLayoutKey {
@@ -781,8 +772,8 @@ impl Workspace {
             usize::from(thread.side_chat) + usize::from(workflow_marker.is_some());
         let cache_key = (window.window_handle().window_id(), side);
         let viewport_bounds = scroll.bounds();
-        let (transcript, scroll_state, can_use_scroll_bounds, messages_grew) =
-            TIMELINE_CACHES.with(|caches| {
+        let (transcript, scroll_state, can_use_scroll_bounds, messages_grew) = TIMELINE_CACHES
+            .with(|caches| {
                 let mut caches = caches.borrow_mut();
                 let cache = caches
                     .entry(cache_key)
@@ -951,7 +942,10 @@ impl Workspace {
                 && message.files.is_empty()
                 && message.text.trim().eq_ignore_ascii_case("/compact")
                 && message.selection.as_ref().is_some_and(|selection| {
-                    matches!(self.driver_for(&selection.provider), "Codex" | "Claude")
+                    matches!(
+                        self.driver_for(&selection.provider),
+                        "Codex" | "Claude" | "Pi"
+                    )
                 })
         };
         let pending = self.questions.get(&thread.id);
@@ -1008,7 +1002,11 @@ impl Workspace {
             let zen_hidden = activity == "Zen"
                 && matches!(m.role, api::Role::Assistant)
                 && m.files.is_empty()
-                && highlight.is_none()
+                && highlight != Some(m.id)
+                && !self
+                    .reply_highlight
+                    .as_ref()
+                    .is_some_and(|hit| hit.0 == m.id)
                 && (streaming_reply
                     || messages[i + 1..]
                         .iter()
@@ -1020,7 +1018,9 @@ impl Workspace {
                 _ => &m.text,
             };
             if zen_hidden
-                || i < collapse_until
+                || (i < collapse_until
+                    && !failed_activity(m)
+                    && !matches!(m.role, api::Role::Error))
                 || (streaming_reply && text.is_empty() && m.files.is_empty())
             {
                 // Keep the same child indices for scroll_to_top_of_item when Find reveals a message.
@@ -1066,10 +1066,11 @@ impl Workspace {
             if matches!(m.role, api::Role::Divider) {
                 previous_selection = None;
             }
-            let selection_transition = m
-                .selection
-                .as_deref()
-                .and_then(|selection| previous_selection.replace(selection).map(|old| (old, selection)));
+            let selection_transition = m.selection.as_deref().and_then(|selection| {
+                previous_selection
+                    .replace(selection)
+                    .map(|old| (old, selection))
+            });
             let is_rich_body = matches!(
                 m.role,
                 api::Role::User | api::Role::Assistant | api::Role::Plan
@@ -1084,9 +1085,7 @@ impl Workspace {
                 let collapsed =
                     agent && !self.expanded_prompts.contains(&m.id) && highlight != Some(m.id);
                 let own_prompt = |n: &Message| {
-                    matches!(n.role, api::Role::User)
-                        && !n.agent_origin
-                        && n.resumed_from.is_none()
+                    matches!(n.role, api::Role::User) && !n.agent_origin && n.resumed_from.is_none()
                 };
                 let grouped = own_prompt(m)
                     && !(thread.running && current_turn == Some(i))
@@ -1134,10 +1133,7 @@ impl Workspace {
                         && activity == "Show all"
                         && (interruption.is_none() || current_turn != Some(i))
                         && (stop_group
-                            || matches!(
-                                last_message.role,
-                                api::Role::Assistant | api::Role::Plan
-                            ))
+                            || matches!(last_message.role, api::Role::Assistant | api::Role::Plan))
                         && steps.iter().any(|n| matches!(n.role, api::Role::Activity));
                     if turn_show_group {
                         turn_expanded = self.expanded.contains(&m.id)
@@ -1201,32 +1197,34 @@ impl Workspace {
                     && !running_turn
                     && !near_new_tail
                     && !agents.launches.contains_key(&m.id)
-                    && self.reply_highlight.as_ref().is_none_or(|hit| hit.0 != m.id)
+                    && self
+                        .reply_highlight
+                        .as_ref()
+                        .is_none_or(|hit| hit.0 != m.id)
                     && self.quote_highlight(m.id).is_none()
                     && !self.copied_messages.contains_key(&(m.id, "copy"))
                     && !self.copied_messages.contains_key(&(m.id, "link"));
-                let culled_height = if cullable_common
-                    && initial_tail_cutoff.is_some_and(|cutoff| i < cutoff)
-                {
-                    Some(estimate_row_height(m, max_width, font))
-                } else if can_cull
-                    && cullable_common
-                    && let Some(bounds) = scroll.bounds_for_item(child_idx)
-                    && (bounds.bottom() < visible_top || bounds.top() > visible_bottom)
-                {
-                    Some(
-                        TIMELINE_CACHES
-                            .with(|caches| {
-                                caches
-                                    .borrow()
-                                    .get(&cache_key)
-                                    .and_then(|c| c.lookup_height(layout_key, m.id, sig))
-                            })
-                            .unwrap_or_else(|| estimate_row_height(m, max_width, font)),
-                    )
-                } else {
-                    None
-                };
+                let culled_height =
+                    if cullable_common && initial_tail_cutoff.is_some_and(|cutoff| i < cutoff) {
+                        Some(estimate_row_height(m, max_width, font))
+                    } else if can_cull
+                        && cullable_common
+                        && let Some(bounds) = scroll.bounds_for_item(child_idx)
+                        && (bounds.bottom() < visible_top || bounds.top() > visible_bottom)
+                    {
+                        Some(
+                            TIMELINE_CACHES
+                                .with(|caches| {
+                                    caches
+                                        .borrow()
+                                        .get(&cache_key)
+                                        .and_then(|c| c.lookup_height(layout_key, m.id, sig))
+                                })
+                                .unwrap_or_else(|| estimate_row_height(m, max_width, font)),
+                        )
+                    } else {
+                        None
+                    };
                 if let Some(cached_height) = culled_height {
                     if turn_show_group {
                         after_status = Some(i + 1);
@@ -1279,8 +1277,10 @@ impl Workspace {
                     }
                     // Keep a row for hidden activity so that thread Find can reveal it by index.
                     if highlight != Some(m.id)
-                        && (activity == "Zen"
-                            || (activity == "Hide successful" && !(thread.running && last)))
+                        && (matches!(activity, "Zen" | "Hide all")
+                            || (activity == "Hide successful"
+                                && m.activity_status() == ActivityStatus::Completed
+                                && !(m.activity_status.is_none() && thread.running && last)))
                     {
                         timeline = timeline.child(item);
                         child_idx += 1;
@@ -1306,7 +1306,7 @@ impl Workspace {
                             item = item.pb(px(8.));
                         }
                     }
-                    if i >= collapse_until {
+                    if i >= collapse_until || failed_activity(m) {
                         let grouped = i < commands_end;
                         if let Some(progress) = m.text.strip_prefix("Provider retry · ") {
                             // A steer is another user message in the current run.
@@ -1384,6 +1384,9 @@ impl Workspace {
                             .child(muted_label(m.text.clone()))
                             .child(div().flex_1().h(px(1.)).bg(self.edge())),
                     );
+                }
+                api::Role::Notice if m.question.is_some() => {
+                    item = item.pb(px(12.)).child(self.answer_history(m, cx));
                 }
                 api::Role::Notice if m.text == "Turn interrupted" => {
                     let rule = || div().flex_1().h(px(1.)).bg(self.surface());
@@ -1502,14 +1505,17 @@ impl Workspace {
                                             } else {
                                                 color
                                             })
-                                            .child(if error {
-                                                detail
-                                                    .strip_prefix("Scheduled task paused. ")
-                                                    .unwrap_or(detail)
-                                                    .to_owned()
-                                            } else {
-                                                m.text.clone()
-                                            }),
+                                            .child(broadcast::label(
+                                                if error {
+                                                    detail
+                                                        .strip_prefix("Scheduled task paused. ")
+                                                        .unwrap_or(detail)
+                                                        .to_owned()
+                                                } else {
+                                                    m.text.clone()
+                                                },
+                                                cx,
+                                            )),
                                     ),
                             ),
                     );
@@ -1657,32 +1663,8 @@ impl Workspace {
                                     .child(title("Proposed plan")),
                             );
                     }
-                    for (index, path) in m.files.iter().enumerate().filter(|_| !collapsed) {
-                        if self.image_attachment(path) {
-                            body = body.child(self.image_chip(
-                                format!("image-{}-{index}", m.id),
-                                path.clone(),
-                                None,
-                                120.,
-                                cx,
-                            ));
-                            continue;
-                        }
-                        body = body.child(
-                            row()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(self.dim())
-                                .child(
-                                    icon(if !self.client.remote && path.is_dir() {
-                                        "folder"
-                                    } else {
-                                        "file"
-                                    })
-                                    .size(px(14.)),
-                                )
-                                .child(div().truncate().child(path.display().to_string())),
-                        );
+                    if !collapsed {
+                        body = self.history_files(body, m, cx);
                     }
                     let text = if user
                         && !collapsed
@@ -1728,6 +1710,13 @@ impl Workspace {
                                         start = span.end;
                                         continue;
                                     }
+                                    MessageLink::Machine(id, label) => {
+                                        content = content.child(
+                                            self.machine_badge(id, label.into(), cx).max_w_full(),
+                                        );
+                                        start = span.end;
+                                        continue;
+                                    }
                                     MessageLink::Thread(id, label) => {
                                         content = content.child(
                                             self.thread_chip(
@@ -1735,6 +1724,7 @@ impl Workspace {
                                                 label.into(),
                                                 format!("thread-ref-{}-{}", m.id, span.start),
                                                 cx.weak_entity(),
+                                                cx,
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, window, cx| {
@@ -2227,6 +2217,147 @@ impl Workspace {
         timeline
     }
 
+    fn history_files(&self, mut body: Div, m: &Message, cx: &Context<Self>) -> Div {
+        for (index, path) in m.files.iter().enumerate() {
+            if self.image_attachment(path) {
+                body = body.child(self.image_chip(
+                    format!("image-{}-{index}", m.id),
+                    path.clone(),
+                    None,
+                    120.,
+                    cx,
+                ));
+                continue;
+            }
+            if let Some(file) = StagedFile::from_path(path) {
+                let file_path = path.clone();
+                body = body.child(
+                    row()
+                        .id(format!("pasted-{}-{index}", m.id))
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(self.dim())
+                        .hover(|s| s.underline())
+                        .child(icon("paperclip").size(px(14.)))
+                        .child(file.name)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.preview_staged_file(None, &file_path, window, cx);
+                            cx.stop_propagation();
+                        })),
+                );
+                continue;
+            }
+            body = body.child(
+                row()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(self.dim())
+                    .child(
+                        icon(if !self.client.remote && path.is_dir() {
+                            "folder"
+                        } else {
+                            "file"
+                        })
+                        .size(px(14.)),
+                    )
+                    .child(div().truncate().child(path.display().to_string())),
+            );
+        }
+        body
+    }
+
+    fn answer_history(&self, m: &Message, cx: &Context<Self>) -> Div {
+        let id = m.id;
+        let question = m.question.as_deref().unwrap_or_default();
+        let answer = if !m.text.is_empty() {
+            m.text.as_str()
+        } else if m.files.is_empty() {
+            "Submitted empty value"
+        } else {
+            "Files attached"
+        };
+        let expanded = self.expanded_prompts.contains(&id);
+        let excerpt = |s: &str| {
+            broadcast::label(
+                s.chars()
+                    .take(320)
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                cx,
+            )
+        };
+        let header = row()
+            .id(format!("question-{id}"))
+            .group("answer-history")
+            .gap(px(6.))
+            .px(px(4.))
+            .h(px(26.))
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .aria_expanded(expanded)
+            .rounded(px(6.))
+            .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
+            .hover(|s| s.bg(self.over()))
+            .child(icon("message-circle").size(px(15.)).text_color(self.dim()))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(relative(0.5))
+                    .truncate()
+                    .text_color(self.dim())
+                    .child(excerpt(question)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(excerpt(answer)))
+            .when(!m.files.is_empty(), |s| {
+                s.child(icon("paperclip").size(px(13.)).text_color(self.dim()))
+            })
+            .child(self.work_timestamp("answer-history", m))
+            .child(
+                icon(if expanded {
+                    "chevron-up"
+                } else {
+                    "chevron-down"
+                })
+                .size(px(13.))
+                .text_color(self.dim()),
+            )
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                if !ws.expanded_prompts.remove(&id) {
+                    ws.expanded_prompts.insert(id);
+                }
+                cx.notify();
+            }));
+        let mut body = col()
+            .min_w_0()
+            .w_full()
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .gap(px(4.))
+            .child(header);
+        if expanded {
+            let details = col()
+                .min_w_0()
+                .pl(px(25.))
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_color(self.dim())
+                        .child(broadcast::label(question.to_owned(), cx)),
+                )
+                .child(
+                    div()
+                        .pl(px(10.))
+                        .child(broadcast::label(answer.to_owned(), cx)),
+                );
+            body = body.child(self.history_files(details, m, cx));
+        }
+        body
+    }
+
     fn live_label(&self, label: String) -> AnyElement {
         let base = self.dim();
         let bright = self.fg();
@@ -2468,7 +2599,7 @@ impl Workspace {
                         || Self::failure(n).rejected)
             });
             if !side
-                && !m.agent_origin
+                && !thread.conversation_locked()
                 && !rejected
                 && !thread.running
                 && thread.queue.is_empty()
@@ -2488,7 +2619,9 @@ impl Workspace {
                     api::readable_reviews(&m.text),
                     cx,
                 ));
-                if let Some(prompt) = link_prompt(&api::prompt_label(&m.text)) {
+                if let Some(prompt) =
+                    link_prompt(&self.prompt_chip_labels(thread, &m.files, &m.text))
+                {
                     tools = tools.child(self.copy_message_button(
                         m.id,
                         height,
@@ -2616,14 +2749,15 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let expanded = self.expanded.contains(&message.id) || highlighted;
-        let first = message.text.lines().next().unwrap_or_default();
-        let (status, first) = match first.split_once(" · ") {
-            Some((label @ ("Pending" | "Declined" | "Failed"), rest))
-                if rest.starts_with("$ ") || rest.starts_with("Changes · ") =>
-            {
-                (Some(label), rest)
-            }
-            _ => (None, first),
+        let raw = message.text.lines().next().unwrap_or_default();
+        let masked = broadcast::label(raw.to_owned(), cx);
+        let state = message.activity_status();
+        let first = masked.strip_prefix(state.prefix()).unwrap_or(&masked);
+        let status = match state {
+            ActivityStatus::Pending => Some("Pending"),
+            ActivityStatus::Failed => Some("Failed"),
+            ActivityStatus::Declined => Some("Declined"),
+            _ => None,
         };
         let (glyph, label, detail) = if let Some(command) = first.strip_prefix("$ ") {
             let command = command
@@ -2652,7 +2786,16 @@ impl Workspace {
             };
             ("file-pen-line", label, files)
         } else {
-            ("wrench", "", first)
+            (
+                "wrench",
+                match status {
+                    Some("Pending") if running => "Running",
+                    Some("Pending") => "Stopped",
+                    Some(label) => label,
+                    None => "",
+                },
+                first,
+            )
         };
         let line = if label.is_empty() {
             detail.to_owned()
@@ -2672,7 +2815,15 @@ impl Workspace {
             .px(px(6.))
             .gap(px(4.))
             .aria_label(line.clone())
-            .child(icon(glyph).mr(px(6.)).text_color(self.dim().opacity(0.7)))
+            .child(
+                icon(glyph)
+                    .mr(px(6.))
+                    .text_color(if failed_activity(message) {
+                        rgb(0xe25d55)
+                    } else {
+                        self.dim().opacity(0.7)
+                    }),
+            )
             .child(div().flex_1().min_w_0().truncate().child(if live {
                 self.live_label(line)
             } else {
@@ -2742,13 +2893,13 @@ impl Workspace {
                     body = body.child(
                         div()
                             .text_color(self.dim())
-                            .child(output.trim_end().to_owned()),
+                            .child(broadcast::label(output.trim_end().to_owned(), cx)),
                     );
                 }
                 activity = activity.child(body);
             }
             if let Some(caption) = message.approval_summary.as_deref() {
-                let caption = caption.to_owned();
+                let caption = broadcast::label(caption.to_owned(), cx);
                 activity = activity.child(
                     self.work_toggle(
                         format!("shell-{}", message.id),
@@ -2791,7 +2942,7 @@ impl Workspace {
                     } else {
                         "DejaVu Sans Mono"
                     })
-                    .child(message.text.clone()),
+                    .child(broadcast::label(message.text.clone(), cx)),
             );
         }
         activity
@@ -2827,7 +2978,8 @@ impl Workspace {
             || messages.last().is_some_and(|m| {
                 matches!(m.role, api::Role::Activity) && m.text.starts_with("Pending · Changes · ")
             });
-        let offered = |label: &str| q.choices.iter().any(|choice| choice == label);
+        let offered =
+            |label: &str| self.writable_host() && q.choices.iter().any(|choice| choice == label);
         let mut actions = row()
             .flex_wrap()
             .gap(px(8.))
@@ -2840,6 +2992,13 @@ impl Workspace {
                     .child(icon("shield").size(px(12.)).text_color(yellow))
                     .child("Waiting for approval"),
             )
+            .when(!self.writable_host(), |s| {
+                s.child(muted_label(if self.disconnected {
+                    "Environment disconnected"
+                } else {
+                    "Read-only"
+                }))
+            })
             .when(offered("Decline"), |s| {
                 s.child(
                     self.border_button("decline", answer("Decline"), cx)
@@ -2957,7 +3116,7 @@ impl Workspace {
                             } else {
                                 "DejaVu Sans Mono"
                             })
-                            .child(detail),
+                            .child(broadcast::label(detail, cx)),
                     )
                     .child(actions),
             )
@@ -2975,6 +3134,11 @@ impl Workspace {
             .overflow_y_scroll()
             .gap(px(2.));
         for (i, v) in q.choices.iter().enumerate() {
+            if !self.writable_host() {
+                options =
+                    options.child(muted_label(broadcast::label(format!("{}. {v}", i + 1), cx)));
+                continue;
+            }
             options = options.child(
                 self.button(
                     format!("answer-{}-{i}", q.id),
@@ -2992,7 +3156,12 @@ impl Workspace {
                 .whitespace_normal()
                 .py(px(5.))
                 .child(muted_label(format!("{}.", i + 1)))
-                .child(div().flex_1().min_w_0().child(v.clone())),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(broadcast::label(v.clone(), cx)),
+                ),
             );
         }
         col()
@@ -3011,19 +3180,28 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .font_weight(weight())
-                            .child(q.prompt.clone()),
+                            .child(broadcast::label(q.prompt.clone(), cx)),
                     )
-                    .child(
-                        self.border_button(
-                            "reply",
-                            Act::Menu(Menu::Field(Field::Ask(thread.id, q.id))),
-                            cx,
+                    .when(!self.writable_host(), |s| {
+                        s.child(muted_label(if self.disconnected {
+                            "Environment disconnected"
+                        } else {
+                            "Read-only"
+                        }))
+                    })
+                    .when(q.allows_text() && self.writable_host(), |s| {
+                        s.child(
+                            self.border_button(
+                                "reply",
+                                Act::Menu(Menu::Field(Field::Ask(thread.id, q.id))),
+                                cx,
+                            )
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
+                            .child("Reply"),
                         )
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.shadow(self.inset_focus_ring(0.)))
-                        .child("Reply"),
-                    ),
+                    }),
             )
             .child(options)
     }

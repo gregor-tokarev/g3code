@@ -118,6 +118,9 @@ impl Workspace {
         pos: CellPosition,
         mods: Modifiers,
     ) -> bool {
+        if !self.can_use_terminal() {
+            return false;
+        }
         let Some(term) = self.consoles.iter().find(|t| t.id == id) else {
             return false;
         };
@@ -389,7 +392,15 @@ impl Workspace {
         if link_hovered {
             area = area.cursor_pointer();
         }
-        let hovered_cell = |pos: CellPosition| !hovered_cells.is_empty() && hovered_cells.contains(&pos);
+        let hovered_cell =
+            |pos: CellPosition| !hovered_cells.is_empty() && hovered_cells.contains(&pos);
+        let masks = broadcast::enabled(cx).then(|| terminal_masks(screen));
+        let hidden = |r: u16, c: u16| {
+            masks.as_ref().is_some_and(|m| {
+                let (height, width) = screen.size();
+                c < width && r < height && m[usize::from(r) * usize::from(width) + usize::from(c)]
+            })
+        };
         for r in 0..rows {
             let mut line = row().flex_none().h(px(cell_height)).whitespace_nowrap();
             let mut next = 0;
@@ -408,6 +419,7 @@ impl Workspace {
                         c.underline() || hovered_cell((r, column)),
                         c.inverse(),
                         selected((r, column)),
+                        hidden(r, column),
                     )
                 };
                 let mut text = String::new();
@@ -440,6 +452,10 @@ impl Workspace {
                 }
                 if cell.dim() {
                     a = b.blend(a.alpha(0.6));
+                }
+                if hidden(r, start) {
+                    text.clear();
+                    b = rgb(0x808080);
                 }
                 if b == bg && next == cols {
                     text.truncate(text.trim_end().len());
@@ -494,7 +510,8 @@ impl Workspace {
                     let mark = cursor_box.bg(cursor);
                     match t.parser.callbacks().shape {
                         emulator::Shape::Block => mark.text_color(bg).child(
-                            cell.map(|cell| cell.contents().to_owned())
+                            cell.filter(|_| !hidden(r, c))
+                                .map(|cell| cell.contents().to_owned())
                                 .unwrap_or_default(),
                         ),
                         emulator::Shape::Underline => {
@@ -571,6 +588,7 @@ impl Workspace {
                         ),
                 )
             })
+            .children(self.terminal_find_bar(t, cx))
     }
 }
 
@@ -780,6 +798,72 @@ fn extract_terminal_links(line: &str) -> Vec<(usize, usize, TerminalLink)> {
     matches
 }
 
+// VT cells, UTF-8 bytes and styled runs need not line up. Reassemble a
+// logical line before looking for a link or a value to hide, including
+// soft wraps, empty cells and both halves of a wide character.
+#[derive(Default)]
+pub(super) struct TerminalLine {
+    pub(super) text: String,
+    ends: Vec<usize>,
+}
+
+impl TerminalLine {
+    pub(super) fn read(
+        &mut self,
+        screen: &vt100::Screen,
+        first: u16,
+        last: u16,
+        cols: u16,
+    ) -> Option<()> {
+        self.text.clear();
+        self.ends.clear();
+        for r in first..=last {
+            for c in 0..cols {
+                let cell = screen.cell(r, c)?;
+                if !cell.is_wide_continuation() {
+                    if cell.contents().is_empty() {
+                        self.text.push(' ');
+                    } else {
+                        self.text.push_str(cell.contents());
+                    }
+                }
+                self.ends.push(self.text.len());
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn cells(&self, bytes: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let start = self.ends.partition_point(|end| *end <= bytes.start);
+        let last = self.ends.partition_point(|end| *end < bytes.end);
+        let end = self.ends.get(last).map_or(self.ends.len(), |end| {
+            self.ends.partition_point(|e| e <= end)
+        });
+        start..end
+    }
+}
+
+fn terminal_masks(screen: &vt100::Screen) -> Vec<bool> {
+    let (rows, cols) = screen.size();
+    let mut hidden = vec![false; usize::from(rows) * usize::from(cols)];
+    let mut line = TerminalLine::default();
+    let mut first = 0;
+    for last in 0..rows {
+        if last + 1 < rows && screen.row_wrapped(last) {
+            continue;
+        }
+        if line.read(screen, first, last, cols).is_some() {
+            let base = usize::from(first) * usize::from(cols);
+            for bytes in broadcast::sensitive(&line.text) {
+                let cells = line.cells(bytes);
+                hidden[base + cells.start..base + cells.end].fill(true);
+            }
+        }
+        first = last + 1;
+    }
+    hidden
+}
+
 fn terminal_link(
     screen: &vt100::Screen,
     (row, col): CellPosition,
@@ -789,43 +873,21 @@ fn terminal_link(
         return None;
     }
     let (first, last) = logical_line(screen, row);
-    let target_col = col.min(cols - 1);
-    let mut line = String::new();
-    let mut at = 0;
-    let mut spans: Vec<(usize, usize, u16, u16, bool)> = Vec::new();
-    for r in first..=last {
-        for c in 0..cols {
-            let cell = screen.cell(r, c)?;
-            if cell.is_wide_continuation() {
-                if r == row && c == target_col {
-                    at = spans.last().map_or(0, |span| span.0);
-                }
-                continue;
-            }
-            let byte_start = line.len();
-            if r == row && c == target_col {
-                at = byte_start;
-            }
-            if cell.contents().is_empty() {
-                line.push(' ');
-            } else {
-                line.push_str(cell.contents());
-            }
-            spans.push((byte_start, line.len(), r, c, cell.is_wide()));
-        }
-    }
-    let (start, end, link) = extract_terminal_links(&line)
+    let mut line = TerminalLine::default();
+    line.read(screen, first, last, cols)?;
+    let target = usize::from(row - first) * usize::from(cols) + usize::from(col.min(cols - 1));
+    let (start, end, link) = extract_terminal_links(&line.text)
         .into_iter()
-        .find(|(start, end, _)| *start <= at && at < *end)?;
-    let mut cells = Vec::new();
-    for (s, e, r, c, wide) in spans {
-        if s < end && start < e {
-            cells.push((r, c));
-            if wide && c + 1 < cols {
-                cells.push((r, c + 1));
-            }
-        }
-    }
+        .find(|(start, end, _)| line.cells(*start..*end).contains(&target))?;
+    let cells = line
+        .cells(start..end)
+        .map(|i| {
+            (
+                first + (i / usize::from(cols)) as u16,
+                (i % usize::from(cols)) as u16,
+            )
+        })
+        .collect();
     Some((link, cells))
 }
 
@@ -930,11 +992,7 @@ impl Workspace {
             {
                 let text = doc.editor.read(cx).value();
                 let row = line.saturating_sub(1).min(text.matches('\n').count());
-                let line_start: usize = text
-                    .split_inclusive('\n')
-                    .take(row)
-                    .map(str::len)
-                    .sum();
+                let line_start: usize = text.split_inclusive('\n').take(row).map(str::len).sum();
                 let line_str = text[line_start..]
                     .split(['\n', '\r'])
                     .next()

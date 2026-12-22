@@ -57,9 +57,7 @@ impl Document {
                         source::spans(&path, &text)
                             .into_iter()
                             .filter_map(|(range, scope)| {
-                                style
-                                    .style(scope)
-                                    .map(|hl| TextDecoration::new(range, hl))
+                                style.style(scope).map(|hl| TextDecoration::new(range, hl))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -102,7 +100,7 @@ pub(in crate::ui) fn diff_highlighter(
 /// Full syntax decorations for open documents: base language spans from
 /// `source::spans` plus language-specific supplements (Mermaid, tables,
 /// CSS properties/colors, TOML keys, Markdown headings/links/frontmatter).
-pub(super) fn supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDecoration> {
+pub(in crate::ui) fn supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDecoration> {
     build_decorations(path, text, true, cx)
 }
 
@@ -112,12 +110,7 @@ pub(super) fn diff_supplement(path: &Path, text: &str, cx: &App) -> Vec<TextDeco
     build_decorations(path, text, false, cx)
 }
 
-fn build_decorations(
-    path: &Path,
-    text: &str,
-    include_base: bool,
-    cx: &App,
-) -> Vec<TextDecoration> {
+fn build_decorations(path: &Path, text: &str, include_base: bool, cx: &App) -> Vec<TextDecoration> {
     let diagram = files::diagram_supported(path);
     let table = files::table_supported(path);
     if (!include_base || diagram || table) && text.len() > MAX_SUPPLEMENT_BYTES {

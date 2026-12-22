@@ -203,7 +203,7 @@ impl Workspace {
         }
     }
 
-    fn project_order(&self) -> &str {
+    pub(in crate::ui) fn project_order(&self) -> &str {
         self.preference(
             "project-order",
             if self.state.options.sort_projects_by_name {
@@ -229,7 +229,15 @@ impl Workspace {
     fn projects_by(&self, order: &str, group: bool) -> Vec<&Project> {
         let mut projects: Vec<_> = self.state.projects.iter().collect();
         match order {
-            "Manual" => {}
+            "Manual" => {
+                let ranks = self.device_sidebar.manual_ranks();
+                projects.sort_by_key(|p| {
+                    ranks
+                        .get(&self.scope_key(p.id))
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+            }
             "Created at" => projects.reverse(),
             // Keep the order of older G3 profiles until the next explicit choice.
             "Alphabetical" => {
@@ -309,7 +317,14 @@ impl Workspace {
                     "quit-shortcut" => this.cancel_quit_hint(),
                     _ => {}
                 }
-                this.save_settings();
+                if sidebar::device::is_display_key(key) {
+                    this.save_sidebar_preferences();
+                    if key == "project-grouping" {
+                        this.refresh_sidebar_grouping(cx);
+                    }
+                } else {
+                    this.save_settings();
+                }
             })
             .when_some(handle, |s, h| s.track_focus(&h).tab_index(0))
             .when(extra_focus, |s| {
@@ -354,6 +369,9 @@ impl Workspace {
             "toasts" => opt.in_app_notifications,
             _ => self.pref_on(key, default),
         };
+        if key == "notifications-only-when-needed" && self.notification_mode() == "Off" {
+            return self.settings_row(label, detail, self.toggle_track(on).opacity(0.55));
+        }
         let focus = if matches!(
             self.settings,
             Some("General" | "Chat" | "Diffs & pull requests" | "Appearance")
@@ -367,8 +385,9 @@ impl Workspace {
             .is_some_and(|handle| *handle == self.preferences.discovery.control(&key.into(), cx));
         let extra_focus = matches!(key, "shared-panel-width" | "composer-collapse");
         let extra_handle = extra_focus.then(|| self.preferences.discovery.control(&key.into(), cx));
-        let extra_reveal =
-            extra_handle.is_some() && extra_handle == self.preferences.row_focus && self.preferences.reveal_row_control;
+        let extra_reveal = extra_handle.is_some()
+            && extra_handle == self.preferences.row_focus
+            && self.preferences.reveal_row_control;
         self.settings_row_with_reset(
             label,
             detail,
@@ -395,7 +414,12 @@ impl Workspace {
                 self.toggle_track(on)
                     .when(focused, |s| s.shadow(self.inset_focus_ring(1.))),
             ),
-            self.reset_general(key, key != "toasts" && on != default, label, cx),
+            self.reset_general(
+                key,
+                !matches!(key, "toasts" | "notifications-only-when-needed") && on != default,
+                label,
+                cx,
+            ),
         )
     }
 
@@ -420,15 +444,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<Div> {
-        let opt = &self.state.options;
-        let notifications = self.preference(
-            "notifications",
-            if opt.system_notifications {
-                "Notifications only"
-            } else {
-                "Off"
-            },
-        );
+        let notifications = self.notification_mode();
         let nav = components::NAV_ITEMS;
         let active = nav
             .iter()
@@ -444,8 +460,9 @@ impl Workspace {
             self.preference_section("Notifications",vec![
                 self.settings_row("Thread notifications", "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while G3 Code is open.",
                     self.choice("notifications",notifications,&["Off","Notifications only","Sound only","Notifications with sound"],224.,cx)),
+                self.general_switch("notifications-only-when-needed","Only when a thread needs you","Approvals, questions and failures. Finished turns stay quiet.",false,cx),
                 self.general_switch("toasts","In-app notifications","Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",false,cx)
-            ], &["notifications","toasts"],cx),
+            ], &["notifications","notifications-only-when-needed","toasts"],cx),
             self.preference_section("Sidebar",vec![
                 self.settings_row_with_reset("Navigation entries","Choose which links appear in the sidebar. Settings always stays visible. Saved on this device.",
                     self.choice("navigation",&nav_label,&["Pull requests","Issues","Usage"],176.,cx), self.reset_general("navigation",active != nav.len(),"navigation entries",cx)),

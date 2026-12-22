@@ -55,6 +55,7 @@ impl Workspace {
                 _ => Request::Send(
                     thread.id,
                     api::Prompt {
+                        readable_threads: Vec::new(),
                         agent_origin: false,
                         id: Id::new_v4(),
                         text: text.into(),

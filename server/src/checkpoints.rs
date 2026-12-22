@@ -17,6 +17,8 @@ use tokio::{io::AsyncReadExt, process::Command};
 #[derive(Default)]
 pub struct Patch {
     pub cwd: PathBuf,
+    pub branch: Option<String>,
+    pub checkout_changed: bool,
     pub restore: BTreeMap<PathBuf, Option<FileState>>,
     pub full: String,
     pub ignore_space: Option<String>,
@@ -191,17 +193,21 @@ impl Snapshot {
         if self.cwd.canonicalize().ok()? != self.cwd {
             return None;
         }
-        let (paths, originals) = if let Some(before) = &self.checkout {
+        let branch = self
+            .checkout
+            .as_ref()
+            .and_then(|checkout| checkout.branch.clone());
+        let (paths, originals, checkout_changed) = if let Some(before) = &self.checkout {
             tokio::time::timeout(BUDGET, async {
                 let after = git::Checkout::capture(&self.cwd).await?;
                 let paths = before.candidates(&self.cwd, &after).await?;
                 let originals = before.originals(&self.cwd, &paths).await?;
-                Some((Some(paths), originals))
+                Some((Some(paths), originals, before.branch != after.branch))
             })
             .await
             .ok()??
         } else {
-            (None, Files::new())
+            (None, Files::new(), false)
         };
         let cwd = self.cwd.clone();
         let (trees, restore) = tokio::task::spawn_blocking(move || {
@@ -258,6 +264,8 @@ impl Snapshot {
         };
         Some(Patch {
             cwd,
+            branch,
+            checkout_changed,
             restore,
             full,
             ignore_space,
@@ -288,9 +296,8 @@ async fn patch(root: &Path, ignore: bool) -> Option<String> {
 
 async fn render(root: &Path, ignore: bool, context: &str) -> Option<String> {
     let mut git = Command::new("git");
+    crate::workspace::clear_checkout_env(&mut git);
     git.current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .env_remove("G3_TOKEN")
         .env_remove("G3_READ_TOKEN")
         .env("GIT_CONFIG_NOSYSTEM", "1")

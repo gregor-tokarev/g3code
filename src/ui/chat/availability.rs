@@ -1,8 +1,20 @@
 use super::*;
 
 impl Workspace {
+    // On a machine that has only been used from the CLI, onboarding has no
+    // enabled-provider list yet. A real prior selection still merits setup.
+    // This affects display and never makes the provider eligible for a send.
+    pub(in crate::ui) fn can_offer_setup(&self, p: &Provider) -> bool {
+        self.provider_enabled(&p.name)
+            || (!self.state.options.onboarded && self.pref_on(&format!("agent.{}", p.name), true))
+    }
+
     pub(super) fn can_try_submit(&self, thread: &api::Thread, ready: bool) -> bool {
-        !self.disconnected && (ready || self.retained_unavailable_model(thread))
+        (!self.status.missing || self.status.restore_worktree)
+            && self.writable_host()
+            && (ready
+                || self.multiple_models.contains_key(&thread.id)
+                || self.retained_unavailable_model(thread))
     }
 
     // Losing a CLI between launches must not turn a saved model button into
@@ -25,12 +37,7 @@ impl Workspace {
         }
         (choice.provider == self.selection.provider && self.failed_provider().is_some())
             || self.state.providers.iter().any(|p| {
-                p.name == choice.provider
-                    && Self::setup_needed(p)
-                    && (self.provider_enabled(&p.name)
-                        || (!self.state.options.onboarded
-                            && (!thread.unsent || thread.side_chat)
-                            && self.pref_on(&format!("agent.{}", p.name), true)))
+                p.name == choice.provider && Self::setup_needed(p) && self.can_offer_setup(p)
             })
     }
 
@@ -67,7 +74,11 @@ impl Workspace {
         thread: &api::Thread,
         selection: &Selection,
     ) -> Option<Selection> {
-        if !thread.unsent || thread.side_chat || self.has_composer_model(thread, selection) {
+        if !thread.unsent
+            || thread.side_chat
+            || self.multiple_models.contains_key(&thread.id)
+            || self.has_composer_model(thread, selection)
+        {
             return None;
         }
         if self.provider_enabled(&selection.provider)
@@ -171,12 +182,13 @@ impl Workspace {
     }
 
     fn setup_banner_for(&self, selection: &Selection) -> Option<&Provider> {
+        if !self.can_operate_threads() {
+            return None;
+        }
         self.state.providers.iter().find(|p| {
             p.name == selection.provider
-                && (self.provider_enabled(&p.name)
-                    || (!self.state.options.onboarded
-                        && self.current().is_some_and(|t| !t.unsent || t.side_chat)
-                        && self.pref_on(&format!("agent.{}", p.name), true)))
+                && self.can_offer_setup(p)
+                && self.can_manage_providers()
                 && Self::setup_needed(p)
                 && p.health.probe_exit.is_none()
                 && !self
@@ -201,7 +213,7 @@ impl Workspace {
         }?;
         let key = (provider.name.clone(), provider.installed);
         let name = self.preference(&format!("provider-label.{}", provider.name), &provider.name);
-        let host = self.machine();
+        let host = broadcast::label(self.machine().to_owned(), cx);
         let (status, instructions) = if provider.installed {
             ("not signed in", "Sign in to use it here.")
         } else {
@@ -211,7 +223,7 @@ impl Workspace {
             )
         };
         let open = provider.name.clone();
-        let guided = !provider.custom && !self.client.remote;
+        let guided = !provider.custom;
         let dismiss = format!("Dismiss {name} setup");
         let accent = self.scheme_color("accent", rgb(0x346bf1));
         // This overlay paints above the transcript. In an existing thread
@@ -298,9 +310,11 @@ impl Workspace {
                                                 .child(format!("Set up {name}"))
                                                 .on_click(cx.listener(move |this, _, w, cx| {
                                                     cx.stop_propagation();
+                                                    if !this.can_manage_providers() {
+                                                        return;
+                                                    }
                                                     if guided {
-                                                        this.setup_agent(&open, cx);
-                                                        this.act(Act::Welcome, w, cx);
+                                                        this.setup_from_chat(&open, side, w, cx);
                                                     } else {
                                                         this.preferences.provider =
                                                             Some(open.clone());

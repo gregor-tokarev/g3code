@@ -96,13 +96,13 @@ struct SelectedLabel {
 }
 
 impl RenderOnce for SelectedLabel {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut labels = self.labels.borrow_mut();
         if !labels.is_empty() {
             labels.extend(std::iter::repeat_n(String::new(), self.blank_lines));
         }
         labels.push(self.value.to_string());
-        highlighted_label(self.value)
+        highlighted_label(broadcast::label(self.value.to_string(), cx).into())
     }
 }
 
@@ -122,11 +122,12 @@ impl Workspace {
     // The tooltip is rendered inside its trigger, but appears after the
     // page in the copied text. Collect it when the overlay is prepainted.
     pub(in crate::ui) fn desktop_tooltip(&self, label: String) -> AnyElement {
+        let display = self.screen_label(label.clone().into());
         let Some(labels) = self.selected_labels.clone() else {
-            return label.into_any_element();
+            return display.into_any_element();
         };
         div()
-            .child(highlighted_label(label.clone().into()))
+            .child(highlighted_label(display))
             .on_children_prepainted(move |_, _, _| labels.borrow_mut().push(label.clone()))
             .into_any_element()
     }
@@ -154,7 +155,7 @@ impl Workspace {
             }
             .into_any_element()
         } else {
-            value.into_any_element()
+            self.screen_label(value).into_any_element()
         }
     }
 

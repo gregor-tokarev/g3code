@@ -8,13 +8,13 @@ mod icons;
 mod web;
 pub(super) use web::html_supported;
 mod markdown;
-pub(super) use markdown::supported as markdown_supported;
+pub(in crate::ui) use markdown::supported as markdown_supported;
 mod navigation;
 use navigation::{FileMenu, Location};
 mod picture;
 mod table;
 pub(super) use table::source_fields;
-pub(super) use table::supported as table_supported;
+pub(in crate::ui) use table::{Preview as TablePreview, supported as table_supported};
 mod review;
 pub(in crate::ui) use review::FileReview;
 
@@ -26,6 +26,18 @@ use kit::component::{
 };
 use std::{collections::BTreeMap, path::Path, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
+
+pub(super) fn preview_reason(error: &str) -> Option<&'static str> {
+    if error.starts_with("Cannot display a binary file") {
+        Some("This file contains binary data.")
+    } else if error == "File is larger than 2 MB" {
+        Some("This file exceeds the 2 MB text preview limit.")
+    } else if error == "File is binary or larger than 2 MB" {
+        Some("This file is binary or larger than 2 MB.")
+    } else {
+        None
+    }
+}
 
 // The explorer truncates the first part of a name at its end. Prefer
 // keeping short extensions. Long extensions and undotted names split
@@ -697,6 +709,122 @@ impl Workspace {
         } else if self.files.iter().any(|file| file == path) {
             state.local_documents.insert(path.to_owned(), root.clone());
         }
+    }
+
+    // This is called only for a native pick/drop or explicit confirmation on
+    // this desktop. A synchronized draft on its own cannot grant file access.
+    pub(in crate::ui) fn remember_desktop_pick(&mut self, path: &Path, folder: bool) {
+        let Some(thread) = self.current() else {
+            return;
+        };
+        if self.client.local.is_none() || !path.is_absolute() || path.starts_with(&thread.cwd) {
+            return;
+        }
+        self.panel_state.set_owner((thread.id, thread.cwd.clone()));
+        if folder {
+            self.panel_state.files.local_roots.insert(path.to_owned());
+        } else if let Some(root) = path.parent() {
+            self.panel_state
+                .files
+                .local_documents
+                .insert(path.to_owned(), root.to_owned());
+        }
+    }
+
+    pub(in crate::ui) fn open_attachment_path(
+        &mut self,
+        owner: Id,
+        path: &Path,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.current() else {
+            return;
+        };
+        let full = thread.cwd.join(path);
+        if self.reply_context(owner).is_none()
+            || !self
+                .attachments
+                .get(&owner)
+                .is_some_and(|files| files.contains(&full))
+        {
+            return;
+        }
+        let id = thread.id;
+        let path = full
+            .strip_prefix(&thread.cwd)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&full);
+        if !folder && self.preview_staged_file(Some(owner), &full, window, cx) {
+            return;
+        }
+        if path.is_absolute()
+            && self.client.local.is_some()
+            && !self
+                .state
+                .projects
+                .iter()
+                .any(|p| path.starts_with(&p.path))
+            && !(if folder {
+                self.panel_state.files.local_roots.contains(path)
+            } else {
+                self.panel_state.files.local_documents.contains_key(path)
+            })
+        {
+            // Older builds saved absolute shelf paths without recording the
+            // native selection. Name the exact target before opening one.
+            if path
+                .to_str()
+                .is_none_or(|p| p.chars().any(char::is_control))
+            {
+                return;
+            }
+            let answer = window.prompt(
+                PromptLevel::Info,
+                "Open this local attachment?",
+                Some(&path.display().to_string()),
+                &[PromptButton::cancel("Cancel"), PromptButton::new("Open")],
+                cx,
+            );
+            cx.spawn_in(window, async move |view, cx| {
+                if !matches!(answer.await, Ok(1)) {
+                    return;
+                }
+                let _ = view.update_in(cx, |ws, window, cx| {
+                    if ws.selected != Some(id)
+                        || ws.client.local.is_none()
+                        || !ws.is_foreground(cx)
+                        || ws.reply_context(owner).is_none()
+                        || !ws
+                            .attachments
+                            .get(&owner)
+                            .is_some_and(|f| f.contains(&full))
+                    {
+                        return;
+                    }
+                    let Ok(path) = full.canonicalize() else {
+                        ws.toast = Some("The attached file is no longer available.".into());
+                        cx.notify();
+                        return;
+                    };
+                    if path != full || path.is_dir() != folder {
+                        ws.toast = Some("The attachment has moved. Choose it again.".into());
+                        cx.notify();
+                        return;
+                    }
+                    ws.remember_desktop_pick(&path, folder);
+                    ws.open_attachment_path(owner, &path, folder, window, cx);
+                });
+            })
+            .detach();
+        } else if folder {
+            self.browse_reference_folder(path.to_owned());
+        } else if self.guard_document(id, window, cx) {
+            self.choose_file(path.to_owned(), false, cx);
+        }
+        cx.notify();
     }
 
     fn select_entry(&mut self, path: PathBuf, folder: bool, keep: bool, cx: &mut Context<Self>) {
@@ -1721,16 +1849,28 @@ impl Workspace {
         self.displayed_file_path()
     }
 
+    fn can_edit_document(&self, doc: &Document) -> bool {
+        !doc.path.is_absolute()
+            && doc.review.is_none()
+            && self.selected.is_some_and(|id| self.can_write_workspace(id))
+    }
+
     fn file_bar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let state = &self.panel_state.files;
         let Some(t) = self.current() else {
             return row();
         };
         let doc = self.docs.get(&t.id);
-        let can_save = doc.is_some() || state.picture.as_ref().is_some_and(|p| p.loaded());
         let Some(path) = self.breadcrumb_path() else {
             return row();
         };
+        let can_save = doc.is_some()
+            || state.picture.as_ref().is_some_and(|p| p.loaded())
+            || (self.client.local.is_some()
+                && state
+                    .unavailable
+                    .as_ref()
+                    .is_some_and(|(p, reason)| p == path && preview_reason(reason).is_some()));
         let crumbs = self.breadcrumbs(path, self.project_name(t.project), window, cx);
         let sheet = self.panel_sheet(window);
         let compact = window.viewport_size().width < px(640.);
@@ -1798,9 +1938,18 @@ impl Workspace {
                 self.with_hint(s, trigger, tip.into(), sheet, cx)
             })
         };
-        if doc.is_some_and(|doc| {
-            doc.autosave.failed() && !doc.autosave.conflict() && doc.dirty(cx)
-        }) {
+        if doc.is_some_and(|d| !self.can_edit_document(d)) {
+            bar = bar.child(
+                div()
+                    .id("file-read-only")
+                    .flex_none()
+                    .text_color(self.dim())
+                    .child(icon("lock").size(px(13.)))
+                    .tooltip(|w, cx| Tooltip::new("Read only").build(w, cx)),
+            );
+        } else if doc
+            .is_some_and(|doc| doc.autosave.failed() && !doc.autosave.conflict() && doc.dirty(cx))
+        {
             bar = bar.child(
                 self.tool("save", Act::Save, cx)
                     .tooltip(|window, cx| Tooltip::new("Save file").build(window, cx)),
@@ -1905,7 +2054,7 @@ impl Workspace {
         let diagram = diagram_supported(path);
         let html = html_supported(path);
         let table = table::supported(path);
-        if markdown::supported(path) || table || html || diagram {
+        if doc.is_some() && (markdown::supported(path) || table || html || diagram) {
             let (glyph, tip) = match (table, state.preview) {
                 (true, true) => ("code-xml", "Show source"),
                 (true, false) => ("table-2", "Show table"),
@@ -2166,6 +2315,64 @@ impl Workspace {
                 && let Some((path, message)) = &state.unavailable
                 && let Some(thread) = self.current()
             {
+                if let Some(reason) = preview_reason(message) {
+                    let mut notice = col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .px(px(16.))
+                        .gap(px(10.))
+                        .text_center()
+                        .text_color(self.dim())
+                        .text_size(px(13.))
+                        .child(icon("file").size(px(34.)))
+                        .child(
+                            div()
+                                .font_weight(weight())
+                                .text_color(self.fg())
+                                .child("No preview for this file"),
+                        )
+                        .child(reason);
+                    if self.client.local.is_some()
+                        && (!path.is_absolute()
+                            || state.local_documents.contains_key(path)
+                            || self
+                                .state
+                                .projects
+                                .iter()
+                                .any(|p| path.starts_with(&p.path)))
+                    {
+                        let location = thread.cwd.join(path);
+                        let label = if cfg!(target_os = "macos") {
+                            "Reveal in Finder"
+                        } else {
+                            "Show in folder"
+                        };
+                        notice = notice.child(
+                            row()
+                                .id("reveal-unpreviewable")
+                                .aria_label(label)
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .gap(px(6.))
+                                .rounded(px(7.))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .border_1()
+                                .border_color(self.edge())
+                                .text_color(self.fg())
+                                .hover(|s| s.bg(self.over()))
+                                .focus_visible(|s| s.shadow(self.inset_focus_ring(2.)))
+                                .child(icon("folder").size(px(14.)))
+                                .child(label)
+                                .on_click(move |_, _, cx| cx.reveal_path(&location)),
+                        );
+                    }
+                    let region = row().items_stretch().flex_1().min_h_0().child(notice);
+                    return self.file_region(region, show_tree, tree_width, window, cx);
+                }
                 let attempted = thread.cwd.join(path).display().to_string();
                 let root = thread.cwd.display().to_string();
                 let error = col()
@@ -2330,7 +2537,7 @@ impl Workspace {
                     }))
                     .child(
                         Self::file_editor(&doc.editor, cx)
-                            .readonly(doc.path.is_absolute() || doc.review.is_some())
+                            .readonly(!self.can_edit_document(doc))
                             .bg(background)
                             .appearance(false)
                             .bordered(false)
@@ -2435,6 +2642,28 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .child(self.file_bar(window, cx))
+            .when(
+                !self.has_scope(g3_server::transport::pairing::Scope::Write)
+                    && self.panel == Some(Panel::Document),
+                |s| {
+                    s.child(
+                        row()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex_none()
+                            .gap(px(6.))
+                            .text_color(self.dim())
+                            .border_b_1()
+                            .border_color(self.edge())
+                            .child(icon("lock").size(px(13.)))
+                            .child(
+                                small()
+                                    .flex_1()
+                                    .child("Read-only connection. This file cannot be edited."),
+                            ),
+                    )
+                },
+            )
             .children(self.conflict_banner(cx))
             .child(region)
     }
@@ -2480,7 +2709,12 @@ impl Workspace {
                         .min_w(px(160.))
                         .gap(px(6.))
                         .items_center()
-                        .child(icon("circle-alert").size(px(14.)).text_color(accent).flex_none())
+                        .child(
+                            icon("circle-alert")
+                                .size(px(14.))
+                                .text_color(accent)
+                                .flex_none(),
+                        )
                         .child(
                             div()
                                 .min_w_0()

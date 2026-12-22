@@ -5,7 +5,9 @@ impl Menu {
         matches!(
             self,
             Self::ConfirmTerminal(_)
+                | Self::Group(GroupMenu::Ungroup)
                 | Self::ConfirmDelete(_)
+                | Self::ConfirmHost(..)
                 | Self::ConfirmOrganize(..)
                 | Self::ConfirmSelection(_)
                 | Self::ConfirmInstallUpdate
@@ -64,8 +66,19 @@ impl Workspace {
     }
 
     pub(super) fn confirmation_view(&self, menu: Menu, cx: &Context<Self>) -> Stateful<Div> {
+        let remote = if let Menu::ConfirmHost(host, ..) = menu {
+            self.other_host(host, cx)
+        } else {
+            None
+        };
         let thread_name = |id| {
-            self.state
+            if matches!(menu, Menu::ConfirmHost(..)) && remote.is_none() {
+                return "disconnected thread";
+            }
+            remote
+                .as_ref()
+                .map_or(self, |view| view.read(cx))
+                .state
                 .threads
                 .iter()
                 .find(|t| t.id == id)
@@ -73,6 +86,11 @@ impl Workspace {
         };
         let terminal_detail;
         let (heading, detail, destructive) = match menu {
+            Menu::Group(GroupMenu::Ungroup) => (
+                "Ungroup threads".into(),
+                "Threads stay in their current lists.",
+                false,
+            ),
             Menu::ConfirmTerminal(id)
                 if self
                     .panel_state
@@ -106,18 +124,7 @@ impl Workspace {
             }
             Menu::ConfirmSelection(op) => {
                 let delete = op == sidebar::selection::Operation::Delete;
-                let count = if delete {
-                    self.thread_selection.target_count()
-                } else {
-                    self.state
-                        .threads
-                        .iter()
-                        .filter(|t| {
-                            self.thread_selection.has_targets(t.id)
-                                && t.underlying_section() == Section::Pinned
-                        })
-                        .count()
-                };
+                let count = self.selection_count(op, cx);
                 let action = if delete { "Delete" } else { "Unpin" };
                 (
                     format!(
@@ -137,17 +144,20 @@ impl Workspace {
                 "This permanently clears its conversation history.",
                 true,
             ),
-            Menu::ConfirmDelete(id) => (
+            Menu::ConfirmDelete(id)
+            | Menu::ConfirmHost(_, id, actions::HostConfirmation::Delete) => (
                 format!("Delete thread \"{}\"?", thread_name(id)),
                 "This permanently clears conversation history for this thread.",
                 true,
             ),
-            Menu::ConfirmOrganize(id, Section::Archived) => (
+            Menu::ConfirmOrganize(id, Section::Archived)
+            | Menu::ConfirmHost(_, id, actions::HostConfirmation::Archive) => (
                 format!("Archive thread \"{}\"?", thread_name(id)),
                 "This moves the thread to your archive.",
                 false,
             ),
-            Menu::ConfirmOrganize(id, _) => (
+            Menu::ConfirmOrganize(id, _)
+            | Menu::ConfirmHost(_, id, actions::HostConfirmation::Unpin) => (
                 format!("Unpin thread \"{}\"?", thread_name(id)),
                 "This will move the thread out of your pinned section.",
                 false,
@@ -181,7 +191,7 @@ impl Workspace {
         for (index, item) in actions.into_iter().enumerate() {
             let label = if index == 0 {
                 "Cancel".to_owned()
-            } else if rewind {
+            } else if rewind || menu == Menu::Group(GroupMenu::Ungroup) {
                 item.title.clone()
             } else {
                 "Confirm".to_owned()

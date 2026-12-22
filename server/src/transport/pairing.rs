@@ -5,7 +5,7 @@ mod lan;
 pub(crate) mod peers;
 mod permissions;
 pub use permissions::Scope;
-pub(super) use permissions::permits;
+pub use permissions::permits;
 
 use std::{
     sync::{Arc, Mutex},
@@ -13,13 +13,18 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinSet};
 use uuid::Uuid;
+const RECONNECT_LIFETIME: Duration = Duration::from_secs(30 * 86400);
+#[cfg(unix)]
+mod management;
 
 struct Invitation {
+    id: Uuid,
     generation: Option<Uuid>,
     key: String,
     deadline: Instant,
     label: String,
     scopes: Vec<Scope>,
+    allow_reconnect: bool,
 }
 
 struct Session {
@@ -30,6 +35,26 @@ struct Session {
     scopes: Option<Vec<Scope>>,
     revoke: watch::Sender<()>,
     peer: Option<peers::Grant>,
+    reconnect: Option<(String, Instant)>,
+}
+
+impl Session {
+    fn active(&self) -> bool {
+        if let Some(peer) = &self.peer {
+            return peer.active();
+        }
+        !self.revoke.is_closed()
+            || self
+                .reconnect
+                .as_ref()
+                .is_some_and(|(_, until)| *until > Instant::now())
+    }
+}
+
+pub(super) struct Access {
+    pub(super) revocation: watch::Receiver<()>,
+    pub(super) scopes: Vec<Scope>,
+    pub(super) reconnect: Option<String>,
 }
 
 /// The desktop can list active grants without exposing the invitation
@@ -39,13 +64,41 @@ pub struct ConnectedClient {
     pub label: String,
     pub connected: Instant,
     pub scopes: Option<Vec<Scope>>,
+    pub online: bool,
+    pub remembered: bool,
 }
 
 #[derive(Default)]
 struct Keys {
     invite: Option<Invitation>,
+    local_invites: Vec<Invitation>,
     sessions: Vec<Session>,
     mcp: Option<String>,
+}
+
+impl Keys {
+    fn redeem(
+        &mut self,
+        generation: Option<Uuid>,
+        headers: &HeaderMap,
+        check: impl FnOnce(&Invitation) -> std::result::Result<(), StatusCode>,
+    ) -> std::result::Result<Invitation, StatusCode> {
+        let now = Instant::now();
+        let valid = |i: &Invitation| {
+            i.generation == generation && i.deadline > now && authorized(headers, &i.key)
+        };
+        if let Some(invite) = self.invite.as_ref().filter(|i| valid(i)) {
+            check(invite)?;
+            return self.invite.take().ok_or(StatusCode::UNAUTHORIZED);
+        }
+        let i = self
+            .local_invites
+            .iter()
+            .position(valid)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        check(&self.local_invites[i])?;
+        Ok(self.local_invites.swap_remove(i))
+    }
 }
 #[derive(Clone)]
 pub(super) struct Pairing {
@@ -54,22 +107,54 @@ pub(super) struct Pairing {
 }
 
 impl Pairing {
-    pub(super) fn accept(&self, headers: &HeaderMap) -> Option<(watch::Receiver<()>, Vec<Scope>)> {
+    pub(super) fn remove_desktop(&self, headers: &HeaderMap) -> bool {
         let mut keys = self.keys.lock().unwrap();
-        let invite = keys.invite.as_ref()?;
-        if invite.generation != self.generation
-            || invite.deadline <= Instant::now()
-            || !authorized(headers, &invite.key)
-        {
-            return None;
-        }
-        let invite = keys.invite.take()?;
-        let (revoke, rx) = watch::channel(());
+        let count = keys.sessions.len();
         keys.sessions.retain(|s| {
-            s.peer
-                .as_ref()
-                .map_or_else(|| !s.revoke.is_closed(), peers::Grant::active)
+            s.generation != self.generation
+                || !s
+                    .reconnect
+                    .as_ref()
+                    .is_some_and(|(key, _)| authorized(headers, key))
         });
+        count != keys.sessions.len()
+    }
+
+    pub(super) fn accept(&self, headers: &HeaderMap) -> Option<Access> {
+        let mut keys = self.keys.lock().unwrap();
+        keys.sessions.retain(Session::active);
+        // A reconnect key is valid only on this listener and for this
+        // grant. Replace a half-open socket instead of duplicating access.
+        if let Some(session) = keys.sessions.iter_mut().find(|s| {
+            s.generation == self.generation
+                && s.reconnect
+                    .as_ref()
+                    .is_some_and(|(key, until)| *until > Instant::now() && authorized(headers, key))
+        }) {
+            let scopes = session.scopes.clone()?;
+            let (revoke, revocation) = watch::channel(());
+            session.revoke = revoke;
+            session.connected = Instant::now();
+            if let Some((_, until)) = &mut session.reconnect {
+                *until = session.connected + RECONNECT_LIFETIME;
+            }
+            return Some(Access {
+                revocation,
+                scopes,
+                reconnect: None,
+            });
+        }
+        let invite = keys.redeem(self.generation, headers, |_| Ok(())).ok()?;
+        let (revoke, rx) = watch::channel(());
+        let reconnect = (invite.allow_reconnect
+            && headers.get("x-g3-remember").is_some_and(|v| v == "1")
+            && keys
+                .sessions
+                .iter()
+                .filter(|s| s.reconnect.is_some())
+                .count()
+                < 128)
+            .then(|| format!("desktop1.{}", Uuid::new_v4().simple()));
         keys.sessions.push(Session {
             generation: self.generation,
             id: Uuid::new_v4(),
@@ -78,8 +163,15 @@ impl Pairing {
             scopes: Some(invite.scopes.clone()),
             revoke,
             peer: None,
+            reconnect: reconnect
+                .clone()
+                .map(|key| (key, Instant::now() + RECONNECT_LIFETIME)),
         });
-        Some((rx, invite.scopes))
+        Some(Access {
+            revocation: rx,
+            scopes: invite.scopes,
+            reconnect,
+        })
     }
 
     pub(super) fn can_read(&self, headers: &HeaderMap) -> bool {
@@ -92,6 +184,12 @@ impl Pairing {
     }
 }
 
+/// Release a desktop grant without sending a pairing code to the server
+/// again. The URL, certificate pin and redirect policy match the handshake.
+pub async fn release_desktop(address: &str, key: &str) -> Result<()> {
+    peers::release_desktop(address, key).await
+}
+
 pub struct DesktopAccess {
     pub started: Instant,
     host: Host,
@@ -99,6 +197,83 @@ pub struct DesktopAccess {
     port: u16,
     pairing: Pairing,
     _service: JoinSet<()>,
+}
+
+/// The local owner can mint a new loopback-only invitation without restarting
+/// the server. Reuse the desktop's session list and revocation controls. On
+/// a headless server bind a listener only when the owner requests one.
+#[cfg(unix)]
+#[derive(Default)]
+pub(super) struct LocalInvites {
+    endpoint: Option<(u16, Pairing)>,
+    service: Option<DesktopAccess>,
+}
+
+#[cfg(unix)]
+impl LocalInvites {
+    pub(super) fn new(desktop: Option<&DesktopAccess>) -> Self {
+        Self {
+            endpoint: desktop.map(|s| (s.port, s.pairing.clone())),
+            service: None,
+        }
+    }
+    fn issue(
+        &mut self,
+        server: &Server,
+        label: String,
+        seconds: u64,
+        scopes: Vec<Scope>,
+        allow_reconnect: bool,
+    ) -> Result<Event> {
+        ensure!(
+            (1..=3600).contains(&seconds),
+            "Pairing links can last from 1 second to 1 hour."
+        );
+        ensure!(
+            label.chars().count() <= 96 && !label.contains(char::is_control),
+            "Invalid client label."
+        );
+        ensure!(
+            scopes.contains(&Scope::View),
+            "Desktop connections require orchestration:read."
+        );
+        ensure!(
+            !scopes.contains(&Scope::TerminalUse) || scopes.contains(&Scope::TerminalRead),
+            "Operating a terminal requires terminal:read."
+        );
+        let scopes = Scope::STANDARD
+            .into_iter()
+            .filter(|v| scopes.contains(v))
+            .collect();
+        if self.endpoint.is_none() {
+            let local = DesktopAccess::start(server.clone())?;
+            self.endpoint = Some((local.port, local.pairing.clone()));
+            self.service = Some(local);
+        }
+        let (port, pairing) = self.endpoint.as_ref().unwrap();
+        let mut keys = pairing.keys.lock().unwrap();
+        keys.local_invites.retain(|i| i.deadline > Instant::now());
+        ensure!(
+            keys.local_invites.len() < 32,
+            "Too many pending invitations. Use one, revoke access or let them expire."
+        );
+        let key = Uuid::new_v4().simple().to_string();
+        let invitation = Invitation {
+            id: Uuid::new_v4(),
+            generation: None,
+            key: key.clone(),
+            deadline: Instant::now() + Duration::from_secs(seconds),
+            label,
+            allow_reconnect,
+            scopes,
+        };
+        let record = invitation.record();
+        keys.local_invites.push(invitation);
+        Ok(Event::PairingUrl(
+            format!("http://127.0.0.1:{port}/#token={key}"),
+            record,
+        ))
+    }
 }
 impl DesktopAccess {
     pub fn start(server: Server) -> Result<Self> {
@@ -133,17 +308,24 @@ impl DesktopAccess {
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.port)
     }
-    pub fn create_link(&self, label: String, mut scopes: Vec<Scope>) -> String {
+    pub fn create_link(
+        &self,
+        label: String,
+        mut scopes: Vec<Scope>,
+        allow_reconnect: bool,
+    ) -> String {
         if !scopes.contains(&Scope::View) {
             scopes.push(Scope::View);
         }
         let key = Uuid::new_v4().simple().to_string();
         self.pairing.keys.lock().unwrap().invite = Some(Invitation {
+            id: Uuid::new_v4(),
             generation: self.network.as_ref().map(|n| n.generation),
             key: key.clone(),
             deadline: Instant::now() + Duration::from_secs(300),
             label,
             scopes,
+            allow_reconnect,
         });
         if let Some(n) = &self.network {
             format!("{}#token=lan1.{}.{key}", n.url, n.cert)
@@ -161,11 +343,7 @@ impl DesktopAccess {
     }
     pub fn sessions(&self) -> Vec<ConnectedClient> {
         let mut keys = self.pairing.keys.lock().unwrap();
-        keys.sessions.retain(|s| {
-            s.peer
-                .as_ref()
-                .map_or_else(|| !s.revoke.is_closed(), peers::Grant::active)
-        });
+        keys.sessions.retain(Session::active);
         keys.sessions
             .iter()
             .map(|s| ConnectedClient {
@@ -173,6 +351,8 @@ impl DesktopAccess {
                 label: s.label.clone(),
                 connected: s.connected,
                 scopes: s.scopes.clone(),
+                online: s.peer.is_some() || !s.revoke.is_closed(),
+                remembered: s.reconnect.is_some(),
             })
             .collect()
     }
@@ -197,14 +377,14 @@ impl DesktopAccess {
         let keys = self.pairing.keys.lock().unwrap();
         keys.mcp.is_some()
             || keys
+                .local_invites
+                .iter()
+                .any(|i| i.deadline > Instant::now())
+            || keys
                 .invite
                 .as_ref()
                 .is_some_and(|i| i.deadline > Instant::now())
-            || keys.sessions.iter().any(|s| {
-                s.peer
-                    .as_ref()
-                    .map_or_else(|| !s.revoke.is_closed(), peers::Grant::active)
-            })
+            || keys.sessions.iter().any(Session::active)
     }
     pub fn revoke(&self) {
         let mut keys = self.pairing.keys.lock().unwrap();

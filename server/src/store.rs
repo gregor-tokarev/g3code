@@ -49,6 +49,8 @@ fn ensure_private_dir(root: &Path, purpose: &str) -> Result<()> {
 }
 
 pub struct Store(Connection);
+mod attachments;
+mod usage;
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         let mut dir = std::fs::DirBuilder::new();
@@ -95,6 +97,12 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 3 {
+            usage::migrate(&db)?;
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS managed_worktree_path ON managed_worktrees(json_extract(data,'$.candidate.path'));",
+        )?;
         Ok(Self(db))
     }
 
@@ -113,7 +121,7 @@ impl Store {
         let mut settings = HashMap::<String, String>::with_capacity(5);
         {
             let mut stmt = self.0.prepare(
-                "SELECT id, data FROM settings WHERE id IN ('global','stash','text-generators','quota-sources','agents')",
+                "SELECT id, data FROM settings WHERE id IN ('global','stash','text-generators','quota-sources','agents','environment-id')",
             )?;
             for row in stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -122,11 +130,12 @@ impl Store {
                 settings.insert(id, data);
             }
         }
-        let quota_sources = take_setting::<Vec<crate::quota::Config>>(&mut settings, "quota-sources")?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|q| q.public)
-            .collect();
+        let quota_sources =
+            take_setting::<Vec<crate::quota::Config>>(&mut settings, "quota-sources")?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|q| q.public)
+                .collect();
         let generators = take_setting(&mut settings, "text-generators")?.unwrap_or_default();
         let options = take_setting(&mut settings, "global")?.unwrap_or_else(|| Options {
             // Settings can be edited before setup finishes.
@@ -136,7 +145,25 @@ impl Store {
         let stash = take_setting(&mut settings, "stash")?.unwrap_or_default();
         let custom_agents = take_setting(&mut settings, "agents")?.unwrap_or_default();
         let providers = crate::provider::discover(custom_agents, self)?;
+        let environment_id = match take_setting(&mut settings, "environment-id")? {
+            Some(id) => id,
+            None => {
+                let id = Id::new_v4();
+                self.put("settings", "environment-id", &id)?;
+                id
+            }
+        };
         let mut state = Snapshot {
+            environment_id,
+            multiple_models: true,
+            thread_transcripts: true,
+            model_prices: true,
+            usage_history: Some(self.usage_permissions(&providers)?),
+            project_view: true,
+            file_uploads: true,
+            direct_upload_bytes: MAX_DIRECT_FILE_BYTES,
+            triage_version: Some(env!("CARGO_PKG_VERSION").into()),
+            thread_groups: true,
             live_turn_diff: true,
             pull_actions: true,
             suggestions: Default::default(),
@@ -146,6 +173,7 @@ impl Store {
             client_scopes: None,
             exhausted_until: Default::default(),
             machine: String::new(),
+            machine_kind: crate::resources::machine::detect(),
             server_os: std::env::consts::OS.into(),
             time_zone: std::env::var("TZ")
                 .ok()
@@ -164,7 +192,23 @@ impl Store {
             providers,
             stash,
         };
+        // The timeline index locates one row without reading a conversation into memory.
+        // Imported conversations start at their first user message, forks at the fork.
+        let mut first_message = self.0.prepare_cached(
+            "SELECT json_extract(data, '$.timestamp') FROM messages WHERE thread=?1 ORDER BY rowid LIMIT 1"
+        )?;
         for t in &mut state.threads {
+            if t.created_at_ms.is_none() {
+                let first = if t.unsent || t.parent.is_some() {
+                    None
+                } else {
+                    first_message
+                        .query_row([t.id.to_string()], |row| row.get::<_, Option<i64>>(0))
+                        .optional()?
+                        .flatten()
+                };
+                t.created_at_ms = Some(first.unwrap_or(t.updated).saturating_mul(1000));
+            }
             if !t.unsent && t.latest_user_at.is_none() {
                 t.latest_user_at = self.latest_user_at(t.id)?;
             }
@@ -177,6 +221,16 @@ impl Store {
             }
             if t.last_error.is_none() {
                 t.last_error = Some(self.last_message_failed(t.id)?);
+            }
+            if t.unread.is_none() {
+                t.unread = Some(
+                    t.can_mark_read()
+                        && state
+                            .options
+                            .preferences
+                            .get(&format!("unread.{}", t.id))
+                            .is_some_and(|v| v == "true"),
+                );
             }
             if t.usage_by_provider.is_empty() {
                 t.usage_by_provider
@@ -246,11 +300,104 @@ impl Store {
         Ok(query.query_row([id.to_string()], |row| row.get(0))?)
     }
 
+    pub(super) fn activity(&self, id: Id, waiting: bool) -> Result<ThreadActivity> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT COUNT(*), COALESCE((SELECT json_extract(data,'$.agent_origin')
+             FROM messages WHERE thread=?1 AND json_extract(data,'$.role')='User'
+             ORDER BY rowid LIMIT 1),0) FROM messages WHERE thread=?1",
+        )?;
+        Ok(statement.query_row([id.to_string()], |row| {
+            Ok(ThreadActivity {
+                item_count: row.get(0)?,
+                agent_origin: row.get(1)?,
+                waiting,
+            })
+        })?)
+    }
+
     pub fn history(&self, id: Id) -> Result<Vec<Message>> {
         self.list(
             "SELECT data FROM messages WHERE thread=?1 ORDER BY rowid",
             [id.to_string()],
         )
+    }
+
+    pub(super) fn reference_items(
+        &self,
+        id: Id,
+        before: Option<i64>,
+        limit: usize,
+        chars: usize,
+        mut remaining: usize,
+    ) -> Result<(Vec<ThreadItem>, Option<i64>)> {
+        // Keyset pagination stays stable when a running thread appends a
+        // message. Never deserialize file lists, HTML renders or activity.
+        let mut query=self.0.prepare_cached("SELECT rowid,json_extract(data,'$.timestamp'),
+            json_extract(data,'$.role'),json_extract(data,'$.text') FROM messages
+            WHERE thread=?1 AND rowid<?2 AND json_extract(data,'$.role') IN ('User','Assistant','Plan')
+            ORDER BY rowid DESC LIMIT ?3")?;
+        let mut rows = query.query(params![
+            id.to_string(),
+            before.unwrap_or(i64::MAX),
+            i64::try_from(limit + 1)?
+        ])?;
+        let mut items: Vec<ThreadItem> = vec![];
+        let mut cursor = None;
+        while let Some(row) = rows.next()? {
+            if items.len() == limit {
+                cursor = items.last().map(|item| item.position);
+                break;
+            }
+            let role = match row.get_ref(2)?.as_str()? {
+                "User" => Role::User,
+                "Assistant" => Role::Assistant,
+                "Plan" => Role::Plan,
+                _ => continue,
+            };
+            let raw = row.get_ref(3)?.as_str()?;
+            let mut text = if matches!(role, Role::User) {
+                prompt_label(raw)
+            } else {
+                raw.to_owned()
+            };
+            let truncated = if let Some((offset, _)) = text.char_indices().nth(chars) {
+                text.truncate(offset);
+                true
+            } else {
+                false
+            };
+            let Some(left) = remaining.checked_sub(text.len()) else {
+                cursor = items.last().map(|item| item.position);
+                break;
+            };
+            remaining = left;
+            items.push(ThreadItem {
+                position: row.get(0)?,
+                timestamp: row.get(1)?,
+                role,
+                text,
+                truncated,
+            });
+        }
+        items.reverse();
+        Ok((items, cursor))
+    }
+
+    pub fn transcript_entries(&self, id: Id, limit: usize) -> Result<Vec<TranscriptEntry>> {
+        let mut query = self
+            .0
+            .prepare_cached("SELECT data FROM messages WHERE thread=?1 ORDER BY rowid")?;
+        let mut rows = query.query([id.to_string()])?;
+        let mut entries = Vec::new();
+        let mut remaining = limit;
+        while let Some(row) = rows.next()? {
+            let json = row.get_ref(0)?.as_bytes()?;
+            remaining = remaining
+                .checked_sub(json.len())
+                .context("This thread exceeds the attachment size limit. Try a shorter thread.")?;
+            entries.push(serde_json::from_slice(json)?);
+        }
+        Ok(entries)
     }
 
     pub fn latest_interruption(&self, thread: Id, notice: Id) -> Result<Vec<Message>> {
@@ -277,9 +424,20 @@ impl Store {
     }
 
     pub fn promote(&self, thread: &Thread, project: &Project) -> Result<()> {
+        self.save_workspace(std::slice::from_ref(thread), Some(project))
+    }
+    pub(super) fn save_workspace(
+        &self,
+        threads: &[Thread],
+        project: Option<&Project>,
+    ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        self.project(project)?;
-        self.put("threads", &thread.id.to_string(), thread)?;
+        if let Some(project) = project {
+            self.project(project)?;
+        }
+        for thread in threads {
+            self.put("threads", &thread.id.to_string(), thread)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -383,6 +541,26 @@ impl Store {
             );
         }
         self.put("settings", &id, variables)
+    }
+
+    pub fn activate_provider(
+        &self,
+        provider: &Provider,
+        variables: &BTreeMap<String, String>,
+        runtime: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        let name = &provider.name;
+        anyhow::ensure!(
+            self.provider_variables(name)?.is_empty() && self.provider_runtime(name)?.is_empty(),
+            "This provider already has saved settings. Choose a different instance ID."
+        );
+        self.save_provider_variables(name, variables)?;
+        for (key, value) in runtime {
+            crate::provider::Runtime::save(self, provider, key, value)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn agents(
@@ -521,7 +699,9 @@ impl Store {
         )?;
         t.checkpoints.push(TurnCheckpoint {
             turn,
-            can_rollback: true,
+            can_rollback: !patch.checkout_changed
+                && (t.project.is_none() || patch.branch.as_ref().is_some_and(|b| !b.is_empty())),
+            branch: patch.branch.clone(),
             changes: Some(patch.summary()),
             number: t.checkpoints.last().map_or(1, |c| c.number + 1),
             completed: now(),
@@ -602,6 +782,7 @@ impl Store {
         t.latest_turn = t.checkpoints.last().map(|c| c.turn);
         t.last_error = Some(self.last_message_failed(t.id)?);
         t.has_completed_run = Some(self.latest_run(t.id)?.1);
+        t.unread = Some(false);
         t.latest_user_at = self.latest_user_at(t.id)?;
         self.put("threads", &t.id.to_string(), t)?;
         tx.commit()?;
@@ -609,6 +790,18 @@ impl Store {
     }
     pub fn options(&self, s: &Options) -> Result<()> {
         self.put("settings", "global", s)
+    }
+    pub(crate) fn saved_links(&self) -> Result<Vec<crate::transport::pairing::peers::SavedLink>> {
+        Ok(self
+            .list("SELECT data FROM settings WHERE id='linked-machines'", [])?
+            .pop()
+            .unwrap_or_default())
+    }
+    pub(crate) fn save_links(
+        &self,
+        links: &[crate::transport::pairing::peers::SavedLink],
+    ) -> Result<()> {
+        self.put("settings", "linked-machines", &links)
     }
     pub fn generator_key(&self, id: Id) -> Result<String> {
         Ok(self
@@ -650,6 +843,15 @@ impl Store {
     }
     pub fn worktrees(&self) -> Result<Vec<crate::worktree_cleanup::Record>> {
         self.list("SELECT data FROM managed_worktrees ORDER BY rowid", [])
+    }
+    pub(super) fn worktree_at(
+        &self,
+        path: &Path,
+    ) -> Result<Option<crate::worktree_cleanup::Record>> {
+        Ok(self.list(
+            "SELECT data FROM managed_worktrees WHERE json_extract(data,'$.candidate.path')=?1 ORDER BY rowid DESC LIMIT 1",
+            [path.to_str()],
+        )?.pop())
     }
     pub fn remember_worktree(&self, record: &crate::worktree_cleanup::Record) -> Result<()> {
         self.put(
@@ -707,18 +909,54 @@ impl Store {
     }
 
     pub fn message(&self, m: &Message) -> Result<()> {
+        self.keep_attachments(&m.files)?;
         self.0.execute("INSERT INTO messages(id,thread,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![m.id.to_string(),m.thread.to_string(),serde_json::to_string(m)?])?;
         Ok(())
     }
 
-    pub fn fork(&self, t: &Thread, messages: &[Message]) -> Result<()> {
+    pub fn save_threads(&self, threads: &[Thread], messages: &[Message]) -> Result<()> {
         let transaction = self.0.unchecked_transaction()?;
-        self.put("threads", &t.id.to_string(), t)?;
+        for t in threads {
+            self.put("threads", &t.id.to_string(), t)?;
+        }
         for m in messages {
             self.message(m)?;
         }
         transaction.commit()?;
         Ok(())
+    }
+    /// Committing a received thread and ruling out a late import compete for
+    /// the same key. A missing receipt can only be reported after fencing it.
+    pub(super) fn finish_move(
+        &self,
+        source: Id,
+        transfer: Id,
+        incoming: Option<(&Thread, &[Message])>,
+    ) -> Result<Option<Id>> {
+        let key = format!("move.{source}.{transfer}");
+        let tx = self.0.unchecked_transaction()?;
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO settings(id,data) VALUES(?1,?2)",
+            params![
+                key,
+                serde_json::to_string(&incoming.map(|(thread, _)| thread.id))?
+            ],
+        )?;
+        if changed == 1
+            && let Some((thread, messages)) = incoming
+        {
+            self.put("threads", &thread.id.to_string(), thread)?;
+            for message in messages {
+                self.message(message)?;
+            }
+        }
+        let recorded: String =
+            tx.query_row("SELECT data FROM settings WHERE id=?1", [key], |row| {
+                row.get(0)
+            })?;
+        let id = serde_json::from_str(&recorded)?;
+        tx.commit()?;
+        Ok(id)
     }
     pub fn commit(&self, t: &Thread, message: Option<&Message>) -> Result<()> {
         self.commit_with_previous(t, message, None)

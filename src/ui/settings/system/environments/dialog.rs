@@ -15,6 +15,8 @@ pub(super) struct ConnectionForm {
     from_add_button: bool,
     ssh: bool,
     remote_tab: FocusHandle,
+    remember_button: FocusHandle,
+    remember: bool,
     ssh_tab: FocusHandle,
     panel: FocusHandle,
     submit: FocusHandle,
@@ -66,6 +68,9 @@ impl ConnectionForm {
         let field_start = stops.len();
         if self.pending.is_none() {
             stops.extend(fields.iter().map(|f| f.read(cx).focus_handle(cx)));
+            if !self.ssh {
+                stops.push(self.remember_button.clone());
+            }
             stops.push(self.submit.clone());
         }
         stops.push(self.close.clone());
@@ -78,7 +83,7 @@ impl ConnectionForm {
         };
         let compact = window.viewport_size().width < px(640.);
         let target = &stops[next];
-        if target == &self.submit {
+        if target == &self.submit || target == &self.remember_button {
             self.scroll.scroll_to_bottom();
         } else if next >= field_start && next + 1 < n {
             let index = next - field_start;
@@ -252,7 +257,7 @@ impl Workspace {
         self.set_environment_form(Some(Form::Forget(endpoint)), window, cx);
     }
 
-    pub(super) fn add_environment(
+    pub(in crate::ui) fn add_environment(
         &mut self,
         existing: Option<&Endpoint>,
         window: &mut Window,
@@ -297,6 +302,8 @@ impl Workspace {
             port: field("22", port, false),
             token: field("PAIRCODE", String::new(), true),
             remote_tab: cx.focus_handle(),
+            remember_button: cx.focus_handle(),
+            remember: false,
             ssh_tab: cx.focus_handle(),
             panel: cx.focus_handle(),
             submit: cx.focus_handle(),
@@ -391,6 +398,9 @@ impl Workspace {
         if let Some(Form::Add(form)) = &self.preferences.environment.dialog {
             match key {
                 "tab" => form.advance(shift, window, cx),
+                "enter" | "space" if !form.ssh && form.remember_button.is_focused(window) => {
+                    self.toggle_remember(cx)
+                }
                 "escape" => self.set_environment_form(None, window, cx),
                 "enter" | "space" if form.close.is_focused(window) => {
                     self.set_environment_form(None, window, cx)
@@ -434,7 +444,8 @@ impl Workspace {
                     state.error = Some("Enter a name.".into());
                     return;
                 }
-                cx.global_mut::<Routes>().save(endpoint, Some(name))
+                cx.global_mut::<Routes>()
+                    .save(endpoint, Some(RouteName::Custom(name)))
             }
             Some(Form::Peer(_)) => return self.submit_link(cx),
             Some(Form::Forget(endpoint)) => {
@@ -453,6 +464,26 @@ impl Workspace {
                         return;
                     }
                 };
+                let remember = form.remember && !form.ssh;
+                // Do not consume a single-use invitation for an already
+                // connected machine, even when Add was opened from a link.
+                let routes = cx.global::<Routes>();
+                if routes.connecting.contains(&endpoint)
+                    || routes.open.iter().any(|route| {
+                        route.endpoint.as_ref() == Some(&endpoint)
+                            && if route.workspace.entity_id() == self.host_id {
+                                !self.disconnected
+                            } else {
+                                !route.workspace.read(cx).disconnected
+                            }
+                    })
+                {
+                    state.connection_error(
+                        "This environment is already connected or connecting.".into(),
+                        cx,
+                    );
+                    return;
+                }
                 let id = uuid::Uuid::new_v4();
                 let base_dir = cx
                     .global::<Routes>()
@@ -478,7 +509,7 @@ impl Workspace {
                         {
                             return;
                         }
-                        let (client, name) = match connected {
+                        let crate::client::OpenedEnvironment{client,name,environment,grant} = match connected {
                             Ok(data) => data,
                             Err(e) => {
                                 if let Some(Form::Add(f)) = &mut state.dialog {f.pending = None;}
@@ -489,11 +520,6 @@ impl Workspace {
                         };
                         this.set_environment_form(None,w,cx);
                         let name=if name.is_empty(){endpoint.label()}else{name};
-                        let routes=cx.global_mut::<Routes>();
-                        if !routes.saved.iter().any(|r|r.endpoint==endpoint)
-                            && let Err(e)=routes.save(&endpoint,Some(name.clone())) {
-                            this.preferences.environment.error=Some(format!("Connected, but could not save the environment. {e}"));
-                        }
                         let already=cx.global::<Routes>().open.iter().find(|r|r.endpoint.as_ref()==Some(&endpoint)).map(|r|r.workspace.clone());
                         let view=if let Some(existing)=already && !(if existing.entity_id()==this.host_id {this.disconnected}else{existing.read(cx).disconnected}) {
                             existing
@@ -504,11 +530,17 @@ impl Workspace {
                                     this.preferences.environment.error=Some("Save pending edits before reconnecting.".into());return;
                                 }
                             }
-                            Desktop::attach(client,w,cx)
+                            let routes=cx.global_mut::<Routes>();
+                            if let Err(e)=routes.save(&endpoint,Some(RouteName::Reported(name.clone(),environment))) {
+                                this.preferences.environment.error=Some(format!("Connected, but could not save the environment. {e}"));
+                            }
+                            let view=Desktop::attach(client,w,cx);
+                            this.adopt_grant(&endpoint,grant,remember,cx);
+                            view
                         };
                         if this.client.chooser || this.client.endpoint.as_ref()==Some(&endpoint) && this.disconnected {
                             this.activate_other(&view,w,cx);
-                        }else{
+                        }else if this.preferences.environment.error.is_none(){
                             this.temporary_notice(format!("Connected to {name}"),cx);
                         }
                         cx.refresh_windows();
@@ -527,6 +559,16 @@ impl Workspace {
                 cx.refresh_windows();
             }
             Err(e) => self.preferences.environment.error = Some(e.to_string()),
+        }
+    }
+
+    fn toggle_remember(&mut self, cx: &mut Context<Self>) {
+        if let Some(Form::Add(f)) = &mut self.preferences.environment.dialog
+            && !f.ssh
+            && f.pending.is_none()
+        {
+            f.remember = !f.remember;
+            cx.notify();
         }
     }
 
@@ -842,6 +884,24 @@ impl Workspace {
                             .child(
                                 "Paste a full pairing URL here to fill both fields automatically.",
                             ),
+                    )
+                    .child(
+                        self.settings_click("remember-direct", cx, |this, _, cx| {
+                            this.toggle_remember(cx)
+                        })
+                        .track_focus(&form.remember_button)
+                        .when(form.remember_button.is_focused(window), |s| {
+                            s.shadow(self.inset_focus_ring(2.))
+                        })
+                        .justify_start()
+                        .gap(px(7.))
+                        .flex_none()
+                        .child(icon(if form.remember {
+                            "square-check"
+                        } else {
+                            "square"
+                        }))
+                        .child("Remember in the system credential store if allowed"),
                     ),
             );
         }
@@ -958,7 +1018,11 @@ impl Workspace {
                         .p(px(24.))
                         .gap(px(8.))
                         .child(title(heading).text_size(px(20.)).line_height(px(28.)))
-                        .child(div().text_color(self.dim()).child(message))
+                        .child(
+                            div()
+                                .text_color(self.dim())
+                                .child(broadcast::label(message, cx)),
+                        )
                         .when_some(form.as_ref(), |s, form| {
                             if let Form::Rename(_, input) = form {
                                 s.child(self.environment_field("Name", input, false, window, cx))

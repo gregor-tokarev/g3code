@@ -30,6 +30,8 @@ clap.workspace = true
 async-channel = "2"
 base64 = "0.22"
 flate2 = "1.1"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "mp3", "mp4", "flac", "vorbis"] }
 tempfile = "3"
 libc = "0.2"
 sha2 = "0.10"
@@ -51,6 +53,9 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 mathra = { version = "1.12.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["term"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
