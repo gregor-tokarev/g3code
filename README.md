@@ -12,6 +12,12 @@ https://github.com/user-attachments/assets/b7eacd78-88d0-4231-aa46-709835f2fdb7
   <a href="https://github.com/gregor-tokarev/g3code/releases/latest">Download</a>
 </p>
 
+Or install with Homebrew on macOS:
+
+```sh
+brew install --cask gregor-tokarev/tap/g3code
+```
+
 G3 Code is a partial port with its own storage. It can't share accounts or
 data with T3 Code.
 

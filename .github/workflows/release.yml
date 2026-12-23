@@ -298,3 +298,55 @@ jobs:
             if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
             gh release create "$TAG" dist/* --verify-tag --generate-notes "${flags[@]}"
           fi
+
+  homebrew:
+    needs: [prepare, publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: checksums
+      - name: Update Homebrew tap
+        env:
+          # Needs contents write access to gregor-tokarev/homebrew-tap.
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "Skipping Homebrew tap update (HOMEBREW_TAP_TOKEN not set)"
+            exit 0
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            echo "Skipping Homebrew tap update for prerelease $TAG"
+            exit 0
+          fi
+          dmg="G3-Code-$VERSION-macos-arm64.dmg"
+          sha=$(awk -v name="$dmg" '$2 == name {print $1}' checksums/SHA256SUMS.txt)
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Missing checksum for $dmg"; exit 1; }
+
+          git clone --depth 1 "https://x-access-token:$HOMEBREW_TAP_TOKEN@github.com/gregor-tokarev/homebrew-tap.git" tap
+          cd tap
+          cask=Casks/g3code.rb
+          current=$(sed -nE 's/^  version "([^"]+)"$/\1/p' "$cask")
+          if [[ "$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            echo "Skipping Homebrew tap update ($current is newer than $VERSION)"
+            exit 0
+          fi
+          sed -i -E \
+            -e "s/^  version \"[^\"]+\"$/  version \"$VERSION\"/" \
+            -e "s/^  sha256 \"[^\"]+\"$/  sha256 \"$sha\"/" "$cask"
+          grep -qxF "  version \"$VERSION\"" "$cask"
+          grep -qxF "  sha256 \"$sha\"" "$cask"
+          if git diff --quiet; then
+            echo "Homebrew tap already has $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: bump g3code to $TAG"
+          git push
