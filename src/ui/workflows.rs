@@ -6,7 +6,7 @@ mod inbox;
 mod transcript;
 use WorkflowRequest as Command;
 
-const GUIDE: &str = "https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md";
+const GUIDE: &str = "https://github.com/gregor-tokarev/g3code/blob/main/docs/workflows.md";
 
 enum Confirm {
     Discard(bool),

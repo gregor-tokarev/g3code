@@ -442,10 +442,7 @@ impl Workspace {
                 key,
                 "copy-version"
                     | "build-info"
-                    | "App Store"
-                    | "Google Play"
                     | "welcome"
-                    | "policy"
                     | "licenses"
                     | "cli-command"
                     | "cli-Add to PATH"

@@ -438,7 +438,7 @@ impl Workspace {
                 "Confirm",
             )
         } else {
-            ("G3 Connect","G3 Connect is unavailable in this build. To connect another G3 Code server, open Environments and choose Add environment.".to_owned(),"Learn more")
+            ("G3 Connect","G3 Connect is unavailable in this build. To connect another G3 Code server, open Environments and choose Add environment.".to_owned(),"Open Environments")
         };
         let body = col()
             .id("settings-confirmation")
@@ -571,7 +571,7 @@ impl Workspace {
                                 this.restore_device_defaults(w, cx);
                                 this.focus.focus(w, cx);
                             } else {
-                                cx.open_url("https://t3.codes/");
+                                this.act(Act::Settings("Environments"), w, cx);
                             }
                         })
                         .when_some(controls, |s, c| {

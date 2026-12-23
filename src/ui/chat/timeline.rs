@@ -87,7 +87,7 @@ pub(in crate::ui) fn prompt_url(
     repo: Option<&str>,
     selection: Option<(&str, &str)>,
 ) -> String {
-    const BASE: &str = "https://app.t3.codes/new?";
+    const BASE: &str = "g3code://new?";
     let mut url = url::form_urlencoded::Serializer::for_suffix(BASE.to_owned(), BASE.len());
     url.append_pair("prompt", prompt);
     if let Some(repo) = repo {

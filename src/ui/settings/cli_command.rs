@@ -375,7 +375,7 @@ impl Workspace {
         let button = |name: &'static str, action, disabled: bool| {
             let hover = self.over();
             // Install and Remove are one tab stop. Keep it mounted across the
-            // asynchronous operation so the next Tab reaches the mobile apps.
+            // asynchronous operation so the next Tab reaches the next row.
             let id = if disabled {
                 "cli-disabled"
             } else if action == Action::AddToPath {

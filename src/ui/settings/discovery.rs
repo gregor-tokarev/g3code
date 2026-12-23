@@ -26,87 +26,6 @@ impl Workspace {
                     .when(narrow, |s| s.flex_none().w_full()),
             )
     }
-
-    pub(super) fn welcome_phone(&self, narrow: bool, cx: &Context<Self>) -> Div {
-        let open = self.preferences.discovery.phone;
-        let height = px(if narrow { 28. } else { 24. });
-        let font = px(if narrow { 14. } else { 12. });
-        let step = |number| {
-            row().items_start().gap(px(12.)).child(
-                div()
-                    .flex_none()
-                    .w(px(12.))
-                    .text_color(self.dim())
-                    .child(number),
-            )
-        };
-        col().flex_none().child(row().min_h(px(40.)).py(px(4.)).gap(px(12.))
-            .child(row().justify_center().size(px(20.)).flex_none().child(icon("smartphone").size(px(16.)).text_color(self.dim())))
-            .child(div().flex_1().min_w_0().font_weight(weight()).child("Mobile app"))
-            .child(self.settings_click("phone-setup",cx,|this,_,_| this.preferences.discovery.phone^=true)
-                .px(px(7.)).gap(px(4.)).h(height).text_size(font).text_color(self.dim()).font_weight(FontWeight::NORMAL)
-                .child(if open {"Hide"}else{"Learn more"})
-                .child(icon(if open{"chevron-up"}else{"chevron-down"}).size(px(14.)))))
-        .when(open, |s|s.child(row().pt(px(8.)).pb(px(12.)).pl(px(32.)).gap(px(32.))
-            .child(col().flex_1().min_w_0().gap(px(20.))
-                .child(step("1").child(div().flex_1().min_w_0().child("Scan with your phone to get the app.")))
-                .child(step("2").child(col().flex_1().min_w_0().gap(px(8.)).items_start()
-                    .child("The mobile app requires the original desktop app and cannot pair with G3 Code.")
-                    .child(self.settings_button("phone-connect",cx,|this,_,_|this.preferences.dialog=Some(Dialog::Connect))
-                        .h(height).px(px(7.)).text_size(font).child("About G3 Connect")))))
-            // This is a store link, not an account token or a login action.
-            .child(row().flex_none().justify_center().size(px(136.)).bg(rgb(0xffffff)).rounded(px(8.)).child(mobile_qr()))))
-    }
-}
-
-// Static QR for https://t3.codes/mobile (version 2, ECC M). There is no pairing token.
-fn mobile_qr() -> impl IntoElement {
-    const MODULES: [u32; 25] = [
-        0b1111111011001011101111111,
-        0b1000001001010100101000001,
-        0b1011101000111010001011101,
-        0b1011101011100110101011101,
-        0b1011101010101011001011101,
-        0b1000001011000000101000001,
-        0b1111111010101010101111111,
-        0b0000000011000010100000000,
-        0b1000101110111000111111001,
-        0b1111010011000111110111010,
-        0b0110001111000101010001100,
-        0b1100000110010001001100110,
-        0b0011111010011000001001111,
-        0b1110000111100011100010010,
-        0b0001001001000001101111100,
-        0b0010010101101011011110110,
-        0b1101101010010000111111100,
-        0b0000000010001010100010000,
-        0b1111111010111010101010000,
-        0b1000001001010000100011101,
-        0b1011101010001000111111111,
-        0b1011101000100111111100111,
-        0b1011101001000010011001010,
-        0b1000001000101011010111110,
-        0b1111111011011111010000111,
-    ];
-    canvas(
-        |_, _, _| (),
-        |bounds, _, window, _| {
-            for (y, bits) in MODULES.into_iter().enumerate() {
-                for x in 0..25 {
-                    if bits & (1 << (24 - x)) == 0 {
-                        continue;
-                    }
-                    // Match the 124-pixel SVG with a two-module quiet zone.
-                    // Snap shared edges once so fractional widths leave no seams.
-                    let edge = |n: usize| px(((n + 2) as f32 * 124. / 29.).round());
-                    let origin = bounds.origin + point(edge(x), edge(y));
-                    let extent = size(edge(x + 1) - edge(x), edge(y + 1) - edge(y));
-                    window.paint_quad(fill(Bounds::new(origin, extent), rgb(0)));
-                }
-            }
-        },
-    )
-    .size(px(124.))
 }
 
 #[derive(Default)]
@@ -131,12 +50,10 @@ pub(super) struct Discovery {
     usage_toggled: bool,
     usage_persisted: bool,
     reviewing: bool,
-    phone: bool,
 }
 
 impl Discovery {
     pub(super) fn reset_view(&mut self) {
-        self.phone = false;
         self.scroll.set_offset(Point::default());
     }
 
@@ -147,9 +64,7 @@ impl Discovery {
             w.focus_next(cx);
         }
         let controls = self.controls.borrow();
-        if controls.get("privacy").is_some_and(|h| h.is_focused(w)) {
-            self.scroll.scroll_to_bottom();
-        } else if controls.get("all").is_some_and(|h| h.is_focused(w)) {
+        if controls.get("all").is_some_and(|h| h.is_focused(w)) {
             self.scroll.set_offset(Point::default());
         }
         self.reveal.set(true);

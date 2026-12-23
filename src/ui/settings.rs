@@ -54,7 +54,6 @@ mod workspace;
 mod worktrees;
 mod writing;
 
-const PRIVACY: &str = "https://t3.codes/privacy-policy";
 const DEFAULT_QUIT_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "Direct"
 } else {

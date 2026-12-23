@@ -97,9 +97,7 @@ Threads	Text generation model	generated thread titles source control content def
 Threads	Thread title instructions	generated thread titles prompt custom style naming rename regenerate
 About	Version	about check for updates download install upgrade release
 About	g3 command	cli terminal shell path install command line
-About	Mobile app	phone tablet iPhone iPad iOS Android App Store Google Play QR
 About	Welcome page	onboarding setup first run getting started agents import projects
-About	Privacy policy	telemetry analytics usage data tracking legal opt out
 Maintenance	Diagnostics	logs traces processes resource history failures spans cpu memory	Live Processes	Latest Failures	Most Common Failures	Slowest Spans	Top Span Names
 About	Open source licenses	Third-party notices
 Keybindings	Keybindings	keyboard shortcuts hotkeys commands bindings json

@@ -919,13 +919,6 @@ impl Workspace {
             if let Some(projects) = self.welcome_projects(narrow, window, cx) {
                 content = content.child(self.welcome_section("Projects", projects, narrow));
             }
-            if !self.client.remote {
-                content = content.child(self.welcome_section(
-                    "Phone",
-                    self.welcome_phone(narrow, cx),
-                    narrow,
-                ));
-            }
         }
         let footer_actions = row()
             .flex_none()
@@ -996,17 +989,11 @@ impl Workspace {
         let notice = row()
             .mt(px(32.))
             .flex_none()
-            .flex_wrap()
-            .gap_x(px(3.))
             .text_size(px(11.))
             .line_height(px(18.))
             .text_color(self.dim())
             .opacity(0.7)
-            .children("This native build does not collect product analytics. For the original app, see the"
-                .split_whitespace().map(|word| div().flex_none().child(word)))
-            .child(self.settings_control("privacy", cx, |_, _, cx| cx.open_url(PRIVACY))
-                .h(px(18.)).rounded(px(0.)).font_weight(FontWeight::NORMAL)
-                .underline().child("privacy policy."));
+            .child("G3 Code does not collect product analytics.");
         if chat_provider.is_none() {
             content = content.child(footer).child(spacer()).child(notice);
         }
