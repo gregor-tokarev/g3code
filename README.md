@@ -6,11 +6,7 @@
 
 <p align="center"><a href="https://github.com/pingdotgg/t3code">T3 Code</a>, rebuilt in Rust. An unofficial native port for macOS and Linux.</p>
 
-<p align="center">
-  <a href=".github/launch.mp4">
-    <img src=".github/launch.png" width="800" alt="Watch the launch video: G3 Code and T3 Code opening side by side">
-  </a>
-</p>
+https://github.com/user-attachments/assets/b7eacd78-88d0-4231-aa46-709835f2fdb7
 
 <p align="center">
   <a href="https://github.com/gregor-tokarev/g3code/releases/latest">Download</a>
