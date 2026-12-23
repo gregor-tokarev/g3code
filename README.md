@@ -20,3 +20,14 @@ https://github.com/user-attachments/assets/b7eacd78-88d0-4231-aa46-709835f2fdb7
 
 G3 Code is a partial port with its own storage. It can't share accounts or
 data with T3 Code.
+
+## Benchmarks
+
+| On Linux | T3 Code | G3 Code | Difference |
+| --- | ---: | ---: | ---: |
+| Launch, until everything is drawn | 2.68 s | **0.19 s** | 14× faster |
+| Response to a shortcut | 51 ms | **19 ms** | 2.7× faster |
+| Memory when idle | 596 MiB | **101 MiB** | 5.9× less |
+| Download (.deb) | 225 MB | **34 MB** | 6.6× smaller |
+
+Medians for T3 Code 0.1.17 and G3 Code 0.1.15 on a Ryzen 5 7430U with Radeon graphics.
