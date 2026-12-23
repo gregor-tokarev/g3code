@@ -40,7 +40,7 @@ impl Snapshot {
                 // continued independently in that child is a separate writer.
                 if other.cwd == thread.cwd
                     && other.parent == Some(thread.id)
-                    && !other.running
+                    && !other.has_live_provider()
                     && other.queue.is_empty()
                     && other.tasks.is_empty()
                     && other.delegation.as_ref().is_some_and(|task| {

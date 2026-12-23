@@ -212,6 +212,16 @@ impl Workspace {
     }
 
     pub(super) fn rewind_description(&self, id: Id, key: Id) -> &'static str {
+        if self.current().is_some_and(|t| {
+            t.id == id
+                && self
+                    .messages
+                    .iter()
+                    .skip_while(|m| m.id != key)
+                    .any(|m| t.checkpoints.iter().any(|c| c.turn == m.id && c.background))
+        }) {
+            return "Rewind messages only. A background agent was working after a reply. File restore could overwrite your own edits.";
+        }
         if self
             .current()
             .is_some_and(|t| t.id == id && !self.state.isolated_for_restore(t))
@@ -869,10 +879,10 @@ impl Workspace {
                 "Keep unfinished answers in your thread drafts? Quitting may stop running agents."
             }
             Menu::ConfirmQuit { restart: true } => {
-                "Restarting may discard unsaved edits and stop running agents. Restart anyway?"
+                "Restarting may discard unsaved edits and stop local agents or Git operations. Restart anyway?"
             }
             Menu::ConfirmQuit { .. } if self.desktop_running_agents(cx) => {
-                "Quitting can stop running agents on this device or over SSH. Quit anyway?"
+                "Quitting can stop local agents and Git operations. Remote work may continue. Quit anyway?"
             }
             Menu::ConfirmQuit { .. } if self.disconnected => {
                 "Disconnected. Save unsent work locally before quitting?"
@@ -1110,7 +1120,17 @@ impl Workspace {
                 model: value,
                 ..self.picker_selection().clone()
             }),
-            Field::Ask(id, q) => Act::Request(Request::Answer(id, q, value)),
+            Field::Ask(id, q) => {
+                if self
+                    .questions
+                    .get(&id)
+                    .is_some_and(|active| active.id == q && active.literal_text)
+                {
+                    Act::Request(Request::AnswerText(id, q, value))
+                } else {
+                    Act::Request(Request::Answer(id, q, value))
+                }
+            }
             Field::Comment(id) => {
                 if self.selected != Some(id) {
                     return;
@@ -2494,7 +2514,7 @@ impl Workspace {
                         if header && t.can_mark_read() {
                             add("mail-open", "Mark unread", "", Act::SetUnread(id, true));
                         }
-                        if header && !t.running && !t.conversation_locked() {
+                        if header && !t.has_live_provider() && !t.conversation_locked() {
                             add("git-fork", "Fork thread", "", Act::Fork(id, None));
                         }
                         if !header

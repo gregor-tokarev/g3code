@@ -99,7 +99,7 @@ impl Workspace {
                             let can_run = !self.disconnected
                                 && thread.section != Section::Archived
                                 && thread.active_turn != Some(task.prompt.id)
-                                && !thread.running
+                                && !thread.has_live_provider()
                                 && thread.queue.is_empty();
                             if can_run {
                                 stops.push(RunAutomation(task.id));
@@ -264,7 +264,7 @@ impl Workspace {
                 if let Some(thread) = self.current()
                     && !self.disconnected
                     && thread.section != Section::Archived
-                    && !thread.running
+                    && !thread.has_live_provider()
                     && thread.queue.is_empty()
                     && thread
                         .tasks

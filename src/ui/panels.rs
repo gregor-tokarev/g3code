@@ -733,7 +733,7 @@ impl Workspace {
                     && self.has_git_checkout()
                     && self
                         .current()
-                        .is_none_or(|t| t.checkpoints.is_empty() && !t.running)
+                        .is_none_or(|t| t.checkpoints.is_empty() && !t.has_live_provider())
                 {
                     self.cancel_restored_diff();
                     self.review_repository = None;

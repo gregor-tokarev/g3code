@@ -28,6 +28,7 @@ mod settings;
 mod shortcuts;
 mod sidebar;
 mod source;
+mod ssh_recovery;
 mod terminal;
 mod textarea;
 mod thread_search;
@@ -947,12 +948,11 @@ impl Workspace {
                         || this.details_open()
                         || (this.sidebar && this.consoles.iter().any(|c| c.process.is_some()))
                         || !this.setting_up.is_empty()
-                        || this.state.threads.iter().any(|t| t.running)
+                        || this.state.threads.iter().any(|t| t.has_live_provider())
                         || (this.sidebar
-                            && this
-                                .other_hosts(cx)
-                                .iter()
-                                .any(|(_, view)| view.state.threads.iter().any(|t| t.running)))
+                            && this.other_hosts(cx).iter().any(|(_, view)| {
+                                view.state.threads.iter().any(|t| t.has_live_provider())
+                            }))
                         || matches!(this.menu, Some(Menu::Field(Field::Wake(_))));
                     if this.settings == Some("Sharing & access")
                         || (this.sidebar && this.consoles.iter().any(|c| c.process.is_some()))
@@ -963,12 +963,11 @@ impl Workspace {
                                     .is_some_and(|t| t.section == Section::Snoozed)
                                 || matches!(this.menu, Some(Menu::Snooze(_)))))
                         || !this.setting_up.is_empty()
-                        || this.state.threads.iter().any(|t| t.running)
+                        || this.state.threads.iter().any(|t| t.has_live_provider())
                         || (this.sidebar
-                            && this
-                                .other_hosts(cx)
-                                .iter()
-                                .any(|(_, view)| view.state.threads.iter().any(|t| t.running)))
+                            && this.other_hosts(cx).iter().any(|(_, view)| {
+                                view.state.threads.iter().any(|t| t.has_live_provider())
+                            }))
                         || (matches!(this.menu, Some(Menu::Field(Field::Wake(_))))
                             && this.custom_snooze.calendar_changed())
                     {
@@ -1483,32 +1482,7 @@ impl Workspace {
                 "thread":id,"draft":draft,"files":files,"document":document,
                 "diff_comment":diff_comment,"unacknowledged":pending
             });
-            let dir = &self.client.recovery_dir;
-            let path = dir.join(format!("{}-{}.json", id, Id::new_v4()));
-            let result = (|| -> anyhow::Result<()> {
-                let mut folder = std::fs::DirBuilder::new();
-                let mut file = std::fs::File::options();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-                    folder.mode(0o700);
-                    file.mode(0o600);
-                }
-                folder.recursive(true).create(dir)?;
-                let output = file.create_new(true).write(true).open(&path)?;
-                serde_json::to_writer_pretty(&output, &data)?;
-                output.sync_all()?;
-                Ok(())
-            })();
-            self.toast = Some(match result {
-                Ok(()) => format!("Unsaved work recovered in {}", path.display()),
-                Err(e) => {
-                    self.recovery.push(data.to_string());
-                    format!(
-                        "Recovery file failed ({e}). Copy unsaved work from the command palette before quitting."
-                    )
-                }
-            });
+            self.recover_local_work(id, data);
         }
         if !keep_terminal {
             self.consoles.retain(|term| term.thread != id);
@@ -1546,6 +1520,34 @@ impl Workspace {
                 self.messages.clear();
             }
         }
+    }
+    fn recover_local_work(&mut self, id: Id, data: serde_json::Value) {
+        let dir = &self.client.recovery_dir;
+        let path = dir.join(format!("{}-{}.json", id, Id::new_v4()));
+        let result = (|| -> anyhow::Result<()> {
+            let mut folder = std::fs::DirBuilder::new();
+            let mut file = std::fs::File::options();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                folder.mode(0o700);
+                file.mode(0o600);
+            }
+            folder.recursive(true).create(dir)?;
+            let output = file.create_new(true).write(true).open(&path)?;
+            serde_json::to_writer_pretty(&output, &data)?;
+            output.sync_all()?;
+            Ok(())
+        })();
+        self.toast = Some(match result {
+            Ok(()) => format!("Unsaved work recovered in {}", path.display()),
+            Err(e) => {
+                self.recovery.push(data.to_string());
+                format!(
+                    "Recovery file failed ({e}). Copy unsaved work from the command palette before quitting."
+                )
+            }
+        });
     }
     fn receive(
         &mut self,
@@ -1809,7 +1811,10 @@ impl Workspace {
                         self.client.endpoint,
                         Some(crate::client::Endpoint::Direct(_))
                     )
-                    && snapshot.threads.iter().any(|thread| thread.running);
+                    && snapshot
+                        .threads
+                        .iter()
+                        .any(|thread| thread.has_live_provider());
                 if !pending.confirmed_running && (started || self.desktop_running_agents(cx)) {
                     self.show_menu(
                         Menu::ConfirmQuit {
@@ -1834,7 +1839,7 @@ impl Workspace {
                     event = api::Event::Ok;
                 } else {
                     self.pulse_stash(id, cx);
-                    self.toast = Some(format!("{reason} Saved the failed prompt in the stash."));
+                    self.toast = Some(format!("{reason} Saved a copy in Stash."));
                 }
             } else if !matches!(background, actions::AfterSend::Store)
                 && !matches!(event, api::Event::Error(_) | api::Event::Disconnected(_))
@@ -1912,8 +1917,31 @@ impl Workspace {
             self.save_draft_for(id);
         }
         use api::Event as E;
+        if let E::History(id, messages) = &event
+            && !self.disconnected
+            && matches!(
+                self.client.endpoint,
+                Some(crate::client::Endpoint::Ssh { .. })
+            )
+        {
+            self.reconcile_ssh_sends(*id, messages);
+        }
         let refresh = matches!(event, E::Resync(..));
+        let mut reconnected = false;
         let event = if let E::Resync(state, questions) = event {
+            if self.disconnected
+                && matches!(
+                    self.client.endpoint,
+                    Some(crate::client::Endpoint::Ssh { .. })
+                )
+            {
+                self.disconnected = false;
+                self.disconnect_delay = None;
+                self.disconnect_available = false;
+                self.toast = Some("SSH reconnected.".into());
+                reconnected = true;
+                settings::Desktop::sidebar_membership_changed(true, cx);
+            }
             let pending: HashSet<_> = questions.iter().map(|q| q.id).collect();
             let closed: Vec<_> = self
                 .questions
@@ -1922,7 +1950,11 @@ impl Workspace {
                 .map(|q| q.thread)
                 .collect();
             for id in closed {
-                if let Some(thread) = state.threads.iter().find(|t| t.id == id && !t.running) {
+                if let Some(thread) = state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id && !t.has_live_provider())
+                {
                     self.close_unanswered(thread, window, cx);
                 } else {
                     self.forget_question(id);
@@ -1960,6 +1992,9 @@ impl Workspace {
             E::Snapshot(state) => {
                 let foreground = self.is_foreground(cx);
                 self.apply_snapshot(state, refresh, foreground, None, false, window, cx);
+                if reconnected {
+                    self.resume_ssh_drafts();
+                }
             }
             E::Stash(prompts) => {
                 if prompts.is_empty() {
@@ -2067,6 +2102,8 @@ impl Workspace {
                 let restored =
                     previous.is_some_and(|t| t.last_file_rewind != thread.last_file_rewind);
                 let finished = previous.is_some_and(|t| t.running && !thread.running);
+                let background_finished =
+                    previous.is_some_and(|t| t.background_only && !thread.has_live_provider());
                 let was_active_subagent = previous.is_some_and(|t| {
                     t.side_chat
                         && t.running
@@ -2098,7 +2135,7 @@ impl Workspace {
                 if finished {
                     self.queue.landed = Some((id, std::time::Instant::now()));
                 }
-                if !thread.running {
+                if !thread.has_live_provider() {
                     self.close_unanswered(&thread, window, cx);
                 }
                 self.thread_undo
@@ -2212,10 +2249,10 @@ impl Workspace {
                         }
                     }
                 }
-                if finished && self.selected == Some(id) {
+                if (finished || background_finished) && self.selected == Some(id) {
                     self.branch_pull = None;
                     self.workspace(WorkspaceAction::Status);
-                    if proactive && self.panel.is_none() {
+                    if finished && proactive && self.panel.is_none() {
                         if self.has_active_subagents(id) {
                             self.open_panel(Panel::Agents);
                             self.panel_state.request_focus = false;
@@ -2489,10 +2526,15 @@ impl Workspace {
                 }
                 self.setting_up.clear();
                 for (_, (id, text, files, _)) in self.submissions.drain() {
-                    self.uncertain
-                        .entry(id)
-                        .or_default()
-                        .push(serde_json::json!({"text":text, "files":files}));
+                    let previous = self
+                        .state
+                        .threads
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.latest_turn);
+                    self.uncertain.entry(id).or_default().push(
+                        serde_json::json!({"text":text, "files":files, "previousTurn":previous}),
+                    );
                 }
                 self.toast = if !self.uncertain.is_empty()
                     || self.can_operate_threads() && !self.drafts.is_empty()

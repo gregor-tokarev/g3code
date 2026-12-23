@@ -981,14 +981,15 @@ impl Workspace {
             return;
         }
         if self.state.threads.iter().any(|t| {
-            t.running
+            t.has_live_provider()
                 && targets.iter().any(|exe| {
                     self.driver_for(&t.selection.provider)
                         .eq_ignore_ascii_case(exe)
                 })
         }) {
-            self.preferences.update_result =
-                Some("Wait for the running agents to finish before updating.".into());
+            self.preferences.update_result = Some(
+                "Finish or stop active and background work before updating these agents.".into(),
+            );
             return;
         }
         self.preferences.updating = true;

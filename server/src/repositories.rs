@@ -380,7 +380,7 @@ pub(super) fn recover(
         })
     {
         ensure!(
-            !old.running
+            !old.has_live_provider()
                 && !old.conversation_locked()
                 && !e.busy.contains_key(&old.id)
                 && old.queue.is_empty()
@@ -435,10 +435,6 @@ pub(super) fn view_project(
             .iter()
             .find(|p| p.id == project)
             .context("Project is no longer available.")?;
-        ensure!(
-            !engine.busy.values().any(|root| *root == p.path),
-            "Checkout operation in progress."
-        );
         Ok(p.path.clone())
     };
     let (root, home) = {
@@ -493,10 +489,6 @@ pub(super) fn project_file(
     let (root, home) = {
         let e = inner.lock().unwrap();
         let root = validate(&e)?;
-        ensure!(
-            !e.busy.values().any(|p| p == &root),
-            "Checkout operation in progress"
-        );
         (root, e.root.clone())
     };
     ensure!(root.canonicalize()? == root, "Project moved or missing");

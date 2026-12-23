@@ -63,12 +63,12 @@ impl Engine {
         );
         self.ensure_delegations_done(id)?;
         ensure!(
-            !t.running
+            !t.has_live_provider()
                 && !self
                     .state
                     .threads
                     .iter()
-                    .any(|other| other.cwd == t.cwd && other.running),
+                    .any(|other| other.cwd == t.cwd && other.has_live_provider()),
             "Stop running turns in this checkout before moving the thread."
         );
         ensure!(

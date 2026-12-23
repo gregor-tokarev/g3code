@@ -56,7 +56,7 @@ impl Engine {
                 && time >= reset
                 && time - reset <= 86400
                 && self.usage_setting(RESUME)
-                && !t.running
+                && !t.has_live_provider()
                 && t.queue.is_empty()
                 && t.sessions.contains_key(p)
                 && !matches!(t.section, Section::Archived | Section::Settled)

@@ -113,7 +113,8 @@ impl Workspace {
                     Section::Active
                         if working
                             && group.is_none()
-                            && (t.running || card.owner.setting_up.contains_key(&t.id))
+                            && (t.has_live_provider()
+                                || card.owner.setting_up.contains_key(&t.id))
                             && !card.owner.questions.contains_key(&t.id) =>
                     {
                         &mut shelves.working
@@ -799,9 +800,9 @@ impl Workspace {
                     } else {
                         (0, "Input", "message-circle-question-mark", rgb(0xa3b3ff))
                     }
-                } else if t.last_error == Some(true) && !t.running {
+                } else if t.last_error == Some(true) && !t.has_live_provider() {
                     (2, "Failed", "circle-alert", rgb(0xfb414a))
-                } else if t.running || card.owner.setting_up.contains_key(&t.id) {
+                } else if t.has_live_provider() || card.owner.setting_up.contains_key(&t.id) {
                     (3, "Working", "circle-dashed", rgb(0x51a2ff))
                 } else if card.owner.thread_unread(t) {
                     (4, "Unread", "circle-check", rgb(0x05bf72))

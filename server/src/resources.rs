@@ -2,6 +2,8 @@
 pub(crate) mod machine;
 mod process;
 use crate::{CleanupReport, HostResources, Pressure, ResourceBytes};
+#[cfg(unix)]
+pub(crate) use process::Descendants;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,

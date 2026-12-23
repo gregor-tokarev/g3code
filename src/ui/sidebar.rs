@@ -1587,13 +1587,17 @@ impl Workspace {
                 })
                 .when(pinned && !after_mark, |r| r.child(pin()))
         });
-        let result = unread && !draft && !t.running && preparing.is_none();
+        let result = unread && !draft && !t.has_live_provider() && preparing.is_none();
         let failed = result && t.last_error == Some(true);
-        let show_woke =
-            woke && !draft && !t.running && preparing.is_none() && question.is_none() && !failed;
+        let show_woke = woke
+            && !draft
+            && !t.has_live_provider()
+            && preparing.is_none()
+            && question.is_none()
+            && !failed;
         let status_badge = (!draft
             && (question.is_some()
-                || t.running
+                || t.has_live_provider()
                 || preparing.is_some()
                 || failed
                 || (!show_woke && result)))
@@ -1610,6 +1614,9 @@ impl Workspace {
                         self.tr("Input"),
                         rgb(if light { 0x4f39f6 } else { 0xa3b3ff }),
                     ),
+                    None if t.background_only => {
+                        ("circle-dashed", self.tr("Background"), rgb(0x51a2ff))
+                    }
                     None if failed => (
                         "circle-alert",
                         self.tr("Failed"),

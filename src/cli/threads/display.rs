@@ -3,6 +3,8 @@ use super::*;
 pub(super) fn status(t: &Thread) -> &'static str {
     if t.running {
         "running"
+    } else if t.background_only {
+        "background"
     } else if t.last_error == Some(true) {
         "failed"
     } else if t.has_completed_run == Some(false) && t.latest_turn.is_some() {

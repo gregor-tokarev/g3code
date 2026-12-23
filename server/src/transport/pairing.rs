@@ -211,6 +211,18 @@ pub(super) struct LocalInvites {
 
 #[cfg(unix)]
 impl LocalInvites {
+    pub(super) fn active(&self) -> bool {
+        self.endpoint.as_ref().is_some_and(|(_, pairing)| {
+            let keys = pairing.keys.lock().unwrap();
+            let now = Instant::now();
+            keys.local_invites
+                .iter()
+                .chain(&keys.invite)
+                .any(|i| i.deadline > now)
+                || keys.sessions.iter().any(Session::active)
+        })
+    }
+
     pub(super) fn new(desktop: Option<&DesktopAccess>) -> Self {
         Self {
             endpoint: desktop.map(|s| (s.port, s.pairing.clone())),

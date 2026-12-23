@@ -93,6 +93,7 @@ impl Dialogs {
             Instant::now() + Duration::from_millis(ms)
         });
         let question = Question {
+            literal_text: false,
             id: Id::new_v4(),
             turn: session.run_id,
             thread: session.thread.id,
@@ -151,10 +152,11 @@ impl Dialogs {
                 bail!("Pi exited while waiting for an answer ({}). Retry the turn.", status?);
             }
             reply = session.replies.recv() => {
-                let (id, answer, _) = reply.context("Question cancelled")?;
-                if id != key {
+                let reply = reply.context("Question cancelled")?;
+                if reply.id != key {
                     return Ok(None);
                 }
+                let answer = reply.text;
                 let mut message = json!({"type":"extension_ui_response", "id": active.native});
                 if active.confirm {
                     message["confirmed"] = json!(answer == "Allow once");

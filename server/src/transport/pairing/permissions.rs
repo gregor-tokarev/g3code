@@ -235,6 +235,7 @@ pub fn permits(scopes: &[Scope], req: &Request) -> bool {
             planned_worktree: Some(_),
             ..
         }
+        | Request::CancelGit(_)
         | Request::CancelWorktree(..)
         | Request::SubmitModels(..)
         | Request::SubmitInWorktree(..) => has(Operate) && has(Git),
@@ -263,6 +264,7 @@ pub fn permits(scopes: &[Scope], req: &Request) -> bool {
         | Request::SteerQueued(..)
         | Request::Interrupt(_)
         | Request::Answer(..)
+        | Request::AnswerText(..)
         | Request::Stash(..)
         | Request::RestoreStash(..)
         | Request::RemoveStash(_)

@@ -22,6 +22,10 @@ fn main() -> Result<()> {
 
 fn start() -> Result<()> {
     #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(g3_server::PROVIDER_HOST_ARG.as_ref()) {
+        return g3_server::run_provider_host();
+    }
+    #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
         return g3_server::run_pty_holder();
     }
@@ -30,6 +34,9 @@ fn start() -> Result<()> {
         return gtk_folder::run_dialog();
     }
     let args = cli::Args::parse();
+    if args.command.is_none() && args.connect.is_none() {
+        updater::register_startup();
+    }
     if args.connect.is_some() && matches!(args.command, Some(cli::Command::Usage(_))) {
         anyhow::bail!("Read usage on the host without --connect or G3_URL.");
     }
@@ -118,7 +125,14 @@ fn start() -> Result<()> {
     }
     let client = client::Client::start(base, args.connect, args.command.is_none())?;
     match args.command {
-        Some(cmd) => runtime.block_on(cli::run(client, cmd)),
+        Some(cmd) => runtime.block_on(async move {
+            let local = client.local.clone();
+            let result = cli::run(client, cmd).await;
+            if let Some(server) = local {
+                server.shutdown_runs().await;
+            }
+            result
+        }),
         None => ui::launch(client, args.path),
     }
 }

@@ -1,118 +1,32 @@
 use super::*;
+mod agents;
+mod approvals;
 mod goals;
 mod html;
+mod terminals;
+pub(super) use terminals::Terminals;
 
-// Only Codex owns session approvals. Do not cache them here or opt into a
-// persistent execpolicy or network amendment offered alongside a decision.
-const APPROVAL_DECISIONS: [(&str, &str); 4] = [
-    ("Allow once", "accept"),
-    ("Decline", "decline"),
-    ("Cancel", "cancel"),
-    ("Always allow this session", "acceptForSession"),
-];
-
-async fn approval(session: &mut Session, params: &Value, detail: String) -> Result<Value> {
-    // Older command requests and file-change requests omit this optional list.
-    let allowed = |decision: &str| match &params["availableDecisions"] {
-        Value::Null => true,
-        // T3 also lets the user refuse an individual command when Codex
-        // lists only Accept and Cancel. Cancel would abandon the entire turn.
-        Value::Array(choices) => {
-            decision == "decline" || choices.iter().any(|v| v.as_str() == Some(decision))
+async fn cancel_request(session: &mut Session, id: &Value, method: &str) -> Result<()> {
+    let reply = match method {
+        "mcpServer/elicitation/request" => json!({"id":id,"result":{"action":"cancel"}}),
+        "item/permissions/requestApproval" => {
+            json!({"id":id,"result":{"permissions":{},"scope":"turn"}})
         }
-        _ => false,
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({"id":id,"result":{"decision":"cancel"}})
+        }
+        _ => json!({"id":id,"error":{"code":-32602,"message":"No matching active Codex turn"}}),
     };
-    let choices: Vec<_> = APPROVAL_DECISIONS
-        .iter()
-        .filter(|(_, decision)| allowed(decision))
-        .map(|(label, _)| (*label).to_owned())
-        .collect();
-    if choices.is_empty() {
-        bail!("Codex offered no supported approval decisions");
-    }
-    let answer = session.ask(detail, choices).await?;
-    let (_, decision) = APPROVAL_DECISIONS
-        .iter()
-        .find(|(label, decision)| answer == *label && allowed(decision))
-        .context("Unsupported approval response")?;
-    Ok(json!({"decision":decision}))
+    session.send(reply).await
 }
 
-// A tool invocation can require a separate MCP confirmation even when the
-// provider has already decided to call it. Never grant a persistent choice.
-fn one_time_content(p: &Value) -> Option<Value> {
-    if p["mode"] != "form" {
-        return None;
-    }
-    let schema = p["requestedSchema"].as_object()?;
-    let mut content = json!({});
-    if let Some(fields) = schema.get("properties") {
-        for (key, field) in fields.as_object()? {
-            let options = field["oneOf"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|option| &option["const"])
-                .chain(field["enum"].as_array().into_iter().flatten());
-            if let Some(choice) = options.filter_map(Value::as_str).find(|value| {
-                matches!(
-                    value
-                        .to_ascii_lowercase()
-                        .replace(['_', '-', ' '], "")
-                        .as_str(),
-                    "once"
-                        | "accept"
-                        | "allow"
-                        | "approve"
-                        | "allowonce"
-                        | "acceptonce"
-                        | "approveonce"
-                        | "allowthistime"
-                        | "allowonceonly"
-                )
-            }) {
-                content[key] = json!(choice);
-            } else if field["type"] == "boolean"
-                && ["persist", "remember", "always", "session"]
-                    .iter()
-                    .any(|word| key.to_ascii_lowercase().contains(word))
-            {
-                content[key] = json!(false);
-            }
-        }
-    }
-    if let Some(required) = schema.get("required").filter(|v| !v.is_null()) {
-        for key in required.as_array()? {
-            content.get(key.as_str()?)?;
-        }
-    }
-    Some(content)
-}
-
-async fn mcp_approval(session: &mut Session, p: &Value) -> Result<Value> {
-    let Some(content) = one_time_content(p) else {
-        // An unsupported form is not a refusal by the user.
-        return Ok(json!({"action":"cancel"}));
-    };
-    let selection = &session.prompt.selection;
-    if selection.permission != Permission::FullAccess || selection.plan {
-        let detail = format!("{}\n{}", s(&p["serverName"]), s(&p["message"]));
-        let answer = session
-            .ask(
-                detail,
-                vec!["Allow once".into(), "Decline".into(), "Cancel".into()],
-            )
-            .await?;
-        match answer.as_str() {
-            "Allow once" => (),
-            "Decline" => return Ok(json!({"action":"decline"})),
-            _ => return Ok(json!({"action":"cancel"})),
-        }
-    }
-    Ok(json!({"action":"accept","content":content}))
-}
-
-async fn respond(session: &mut Session, id: &Value, method: &str, p: &Value) -> Result<bool> {
+async fn respond(
+    session: &mut Session,
+    id: &Value,
+    method: &str,
+    p: &Value,
+    origin: &str,
+) -> Result<bool> {
     let result = match method {
         "item/tool/call" => html::call(session, p).await,
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -120,31 +34,34 @@ async fn respond(session: &mut Session, id: &Value, method: &str, p: &Value) -> 
                 .as_str()
                 .or(p["grantRoot"].as_str())
                 .unwrap_or("Apply file changes");
-            let mut detail = format!("{}\n{}", s(&p["reason"]), action);
+            let mut detail = format!("{origin}{}\n{}", s(&p["reason"]), action);
+            if !p["additionalPermissions"].is_null() {
+                detail.push_str(&format!(
+                    "\nExtra permissions\n{}",
+                    p["additionalPermissions"]
+                ));
+            }
+            if let Some(host) = p["networkApprovalContext"]["host"].as_str() {
+                detail.push_str(&format!("\nNetwork access · {host}"));
+            }
             if let Some(cwd) = p["cwd"].as_str() {
                 detail.push_str(&format!("\n{cwd}"));
             }
-            approval(session, p, detail).await?
+            approvals::approval(session, p, detail).await?
         }
         "item/tool/requestUserInput" => {
             let mut answers = json!({});
             let mut remaining = 100;
             for q in p["questions"].as_array().context("No questions")? {
-                let answer = session.ask_options(q, &mut remaining).await?;
+                let mut question = q.clone();
+                question["question"] = json!(format!("{origin}{}", s(&q["question"])));
+                let answer = session.ask_options(&question, &mut remaining).await?;
                 answers[s(&q["id"])] = json!({"answers":[answer]});
             }
             json!({"answers":answers})
         }
-        "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
-        "mcpServer/elicitation/request"
-            if session
-                .tools
-                .orchestration_name()
-                .is_some_and(|name| p["serverName"] == name) =>
-        {
-            mcp_approval(session, p).await?
-        }
-        "mcpServer/elicitation/request" => json!({"action":"decline","content":null}),
+        "item/permissions/requestApproval" => approvals::permissions(session, p, origin).await?,
+        "mcpServer/elicitation/request" => approvals::mcp(session, p, origin).await?,
         _ => {
             session
                 .send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported request"}}))
@@ -160,12 +77,45 @@ async fn respond(session: &mut Session, id: &Value, method: &str, p: &Value) -> 
     Ok(accepted)
 }
 
+fn item_status(item: &Value, method: &str) -> ActivityStatus {
+    match s(&item["status"]) {
+        "declined" => ActivityStatus::Declined,
+        "failed" | "cancelled" => ActivityStatus::Failed,
+        "inProgress" => ActivityStatus::Pending,
+        _ if method == "item/started" => ActivityStatus::Pending,
+        _ if item["exitCode"].as_i64().is_some_and(|code| code != 0)
+            || item["result"]["isError"] == true
+            || !item["error"].is_null() =>
+        {
+            ActivityStatus::Failed
+        }
+        _ => ActivityStatus::Completed,
+    }
+}
+
 pub(super) async fn run(
     session: &mut Session,
     mut steering: mpsc::Receiver<String>,
     controls: Option<&ModelControls>,
+    terminals: &mut Terminals,
 ) -> Result<()> {
-    session.call(1,"initialize",json!({"clientInfo":{"name":"g3code","title":"G3 Code","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
+    if terminals.handoff {
+        terminals.handoff = false;
+        session.codex_open = true;
+        if matches!(session.command(), Some(ProviderCommand::Feedback(_))) {
+            return session.feedback(terminals).await;
+        }
+        let thread = session.previous().context("Missing active Codex session")?;
+        session
+            .call(
+                2,
+                "thread/resume",
+                json!({"threadId":thread, "excludeTurns":true}),
+            )
+            .await?;
+    } else {
+        session.call(1,"initialize",json!({"clientInfo":{"name":"g3code","title":"G3 Code","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
+    }
     let sel = session.prompt.selection.clone();
     let (approval, reviewer, sandbox) = match if sel.plan {
         Permission::Supervised
@@ -182,9 +132,9 @@ pub(super) async fn run(
         ),
     };
     let mut active_turn = None;
-    let mut pending_tasks: Option<(String, Vec<AgentTask>)> = None;
-    let mut command_requests = std::collections::HashMap::new();
+    let mut awaiting_start = false;
     let mut thread_id = String::new();
+    let mut fresh_start = None;
     let mut previous_total = Value::Null;
     let mut error = None;
     let mut quota_error = false;
@@ -193,14 +143,32 @@ pub(super) async fn run(
     let mut activating = false;
     let mut compact_start = None;
     let mut continuation = None;
+    let mut waiting_for_children = false;
     loop {
         if continuation.is_some()
             && !activating
             && session.goal_status() != Some(GoalStatus::Active)
         {
+            continuation = None;
+            waiting_for_children = true;
+        }
+        if waiting_for_children && !terminals.agents.working() {
             return Ok(());
         }
+        session.interrupt = active_turn
+            .as_ref()
+            .map(|turn| {
+                json!({
+                    "jsonrpc":"2.0", "id":91, "method":"turn/interrupt",
+                    "params":{"threadId":thread_id,"turnId":turn}
+                })
+            })
+            .or_else(|| terminals.agents.interrupt());
         let value = tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if waiting_for_children => {
+                terminals.agents.refresh(session).await?;
+                continue;
+            }
             _ = async { tokio::time::sleep_until(compact_start.unwrap()).await }, if compact_start.is_some() => {
                 bail!("Codex did not start context compaction");
             }
@@ -210,10 +178,16 @@ pub(super) async fn run(
                 if activating {
                     bail!("Codex did not confirm goal activation");
                 }
-                return Ok(());
+                continuation = None;
+                waiting_for_children = true;
+                continue;
             }
             frame = session.read_frame() => frame?,
-            Some(text) = steering.recv(), if active_turn.is_some() => {
+            Some(text) = steering.recv(), if active_turn.is_some() || waiting_for_children => {
+                if waiting_for_children {
+                    session.emit(Update::Steered(Err(anyhow::anyhow!("Codex is waiting for its agents. Queue the next message to send when they finish.")))).await?;
+                    continue;
+                }
                 match ProviderCommand::parse(&text, &[]) {
                     Some(ProviderCommand::Clear) => session.call(4,"thread/goal/clear",
                         json!({"threadId":thread_id, "origin":"user"})).await?,
@@ -228,6 +202,15 @@ pub(super) async fn run(
                 continue;
             }
         };
+        if value["method"].is_null()
+            && let Some(request) = value["id"].as_str().and_then(|s| s.strip_prefix("agent/"))
+        {
+            terminals
+                .agents
+                .metadata(session, request, &value["result"]["thread"])
+                .await?;
+            continue;
+        }
         if value["id"] == 4 && value["method"].is_null() {
             if value["result"].get("goal").is_some() || value["result"].get("cleared").is_some() {
                 session.record_goal(&value["result"]["goal"]).await?;
@@ -237,46 +220,116 @@ pub(super) async fn run(
                 .await?;
             continue;
         }
+        if value["id"] == 2
+            && value["method"].is_null()
+            && let Some(point) = session.fork
+        {
+            // Older app-servers may silently ignore lastTurnId. Verify the
+            // returned history *before* disclosing the new prompt or allowing
+            // the fork to continue a goal inherited from a later turn.
+            let fork = &value["result"]["thread"];
+            let tip = fork["turns"].as_array().and_then(|turns| turns.last());
+            let exact = value["error"].is_null()
+                && fork["id"].is_string()
+                && fork["id"] != point.session.to_string()
+                && tip.is_some_and(|turn| {
+                    turn["id"] == point.through.to_string() && turn["status"] == "completed"
+                });
+            if !exact {
+                session.use_transcript().await?;
+                session
+                    .call(
+                        2,
+                        "thread/start",
+                        fresh_start
+                            .take()
+                            .context("Missing fresh session settings")?,
+                    )
+                    .await?;
+                continue;
+            }
+            // A fork copies the source's *current* goal, even for a cut in
+            // the past. The new conversation must start without that goal.
+            session.clear_goal(s(&fork["id"]), terminals).await?;
+            session.fork = None;
+        }
+        if terminals.late_status(&value) {
+            continue;
+        }
         let value = Session::check_frame(value)?;
         let method = s(&value["method"]);
         let p = &value["params"];
         let result = &value["result"];
+        let root = !thread_id.is_empty() && p["threadId"] == thread_id;
+        let turn = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
+        let current = root && active_turn.is_some() && turn == active_turn.as_deref();
         if !method.is_empty() && !value["id"].is_null() {
-            let accepted = respond(session, &value["id"], method, p).await?;
-            if method == "item/commandExecution/requestApproval"
-                && let (Some(key), Some(command)) = (p["itemId"].as_str(), p["command"].as_str())
+            let standalone = method == "mcpServer/elicitation/request" && turn.is_none();
+            let child = terminals.agents.origin(p);
+            let origin = if current || (root && active_turn.is_some() && standalone) {
+                ""
+            } else if !root
+                && (turn.is_some() || standalone)
+                && method != "item/tool/call"
+                && let Some(label) = child.as_deref()
             {
-                let mut caption = command.to_owned();
-                if let Some(cwd) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
-                    caption.push_str(" cwd ");
-                    caption.push_str(cwd);
-                }
-                // Keep the approved command and working directory visible while
-                // the command runs, including commands that take minutes to finish.
-                let caption = caption.into_boxed_str();
-                let status = if accepted {
-                    ActivityStatus::Pending
-                } else {
-                    ActivityStatus::Declined
-                };
-                session
-                    .tool(key, status, &format!("$ {command}"), Some(caption.clone()))
-                    .await?;
-                command_requests.insert(key.to_owned(), caption);
+                label
+            } else {
+                cancel_request(session, &value["id"], method).await?;
+                continue;
+            };
+            let accepted = respond(session, &value["id"], method, p, origin).await?;
+            if method == "item/commandExecution/requestApproval" {
+                terminals.approved(session, p, origin, accepted).await?;
             }
             continue;
+        }
+        if !method.is_empty() && method != "account/rateLimits/updated" {
+            if matches!(method, "item/started" | "item/completed")
+                && p["item"]["type"] == "commandExecution"
+            {
+                let child = if root {
+                    None
+                } else {
+                    terminals.agents.origin(p)
+                };
+                if current || child.is_some() || terminals.tracked(p) {
+                    terminals
+                        .item(session, p, method, child.as_deref().unwrap_or(""))
+                        .await?;
+                }
+                continue;
+            }
+            if !root {
+                if !thread_id.is_empty() && (active_turn.is_some() || terminals.agents.working()) {
+                    terminals
+                        .agents
+                        .event(session, &thread_id, method, p)
+                        .await?;
+                }
+                continue;
+            }
+            // The start notification may precede the RPC reply. Only that
+            // notification can establish a turn before the reply is known.
+            if method != "turn/started"
+                && !current
+                && !(turn.is_none()
+                    && matches!(method, "thread/goal/updated" | "thread/goal/cleared"))
+            {
+                continue;
+            }
         }
         match value["id"].as_u64() {
             Some(1) => {
                 session.send(json!({"method":"initialized"})).await?;
                 match session.command() {
-                    Some(ProviderCommand::Feedback(_)) => return session.feedback().await,
+                    Some(ProviderCommand::Feedback(_)) => return session.feedback(terminals).await,
                     Some(
                         ProviderCommand::Clear
                         | ProviderCommand::Pause
                         | ProviderCommand::Show
                         | ProviderCommand::Resume,
-                    ) if session.previous().is_none() => {
+                    ) if session.previous().is_none() && session.fork.is_none() => {
                         return session
                             .part("goal", Role::Assistant, "No goal is set.", false)
                             .await;
@@ -291,6 +344,14 @@ pub(super) async fn run(
                 let method = if let Some(id) = session.previous() {
                     params["threadId"] = json!(id);
                     "thread/resume"
+                } else if let Some(point) = session.fork {
+                    let mut fresh = params.clone();
+                    fresh["dynamicTools"] = html::tools();
+                    fresh_start = Some(fresh);
+                    params["threadId"] = json!(point.session);
+                    params["lastTurnId"] = json!(point.through);
+                    params["deferGoalContinuation"] = json!(true);
+                    "thread/fork"
                 } else {
                     params["dynamicTools"] = html::tools();
                     "thread/start"
@@ -318,7 +379,7 @@ pub(super) async fn run(
                         .await?;
                     continue;
                 }
-                let content = match session.prepare_goal(id).await? {
+                let content = match session.prepare_goal(id, terminals).await? {
                     goals::Start::Finished => return Ok(()),
                     goals::Start::Normal => Some(session.text()),
                     goals::Start::Goal(objective) => {
@@ -386,13 +447,19 @@ pub(super) async fn run(
                 } else if controls.is_some_and(|c| c.fast_default) {
                     params["serviceTier"] = json!("default");
                 }
+                awaiting_start = true;
                 session.call(3, "turn/start", params).await?;
             }
             Some(3) => {
                 let id = result["turn"]["id"]
                     .as_str()
                     .context("Missing Codex turn ID")?;
-                active_turn = Some(id.to_owned());
+                if awaiting_start {
+                    active_turn = Some(id.to_owned());
+                    awaiting_start = false;
+                } else if active_turn.as_deref() != Some(id) {
+                    continue;
+                }
                 if activate {
                     activating = true;
                     session
@@ -404,12 +471,6 @@ pub(super) async fn run(
                             }),
                         )
                         .await?;
-                }
-                // Notifications may reach us before the turn/start response.
-                if let Some((turn, tasks)) = pending_tasks.take()
-                    && turn == id
-                {
-                    session.emit(Update::AgentTasks(tasks)).await?;
                 }
             }
             Some(5) => {
@@ -434,8 +495,7 @@ pub(super) async fn run(
                 }
             }
             "turn/started"
-                if (continuation.is_some() || compact_start.is_some())
-                    && p["threadId"] == thread_id =>
+                if awaiting_start || continuation.is_some() || compact_start.is_some() =>
             {
                 active_turn = Some(
                     p["turn"]["id"]
@@ -444,7 +504,9 @@ pub(super) async fn run(
                         .to_owned(),
                 );
                 compact_start = None;
+                awaiting_start = false;
                 continuation = None;
+                session.completed_turn = None;
                 error = None;
                 quota_error = false;
                 retry = 0;
@@ -467,14 +529,6 @@ pub(super) async fn run(
             "turn/plan/updated" => {
                 // A todo list is a complete turn snapshot, separate from the
                 // user-facing Markdown proposal streamed by item/plan/delta.
-                let turn = s(&p["turnId"]);
-                if turn.is_empty()
-                    || thread_id.is_empty()
-                    || p["threadId"].as_str() != Some(thread_id.as_str())
-                    || active_turn.as_deref().is_some_and(|active| active != turn)
-                {
-                    continue;
-                }
                 if let Ok(mut tasks) = serde_json::from_value::<Vec<AgentTask>>(p["plan"].clone()) {
                     for (i, task) in tasks.iter_mut().enumerate() {
                         task.step = match task.step.trim() {
@@ -482,11 +536,7 @@ pub(super) async fn run(
                             step => step.to_owned(),
                         };
                     }
-                    if active_turn.is_some() {
-                        session.emit(Update::AgentTasks(tasks)).await?;
-                    } else {
-                        pending_tasks = Some((turn.to_owned(), tasks));
-                    }
+                    session.emit(Update::AgentTasks(tasks)).await?;
                 }
             }
             "item/agentMessage/delta" | "item/plan/delta" => {
@@ -504,20 +554,11 @@ pub(super) async fn run(
                 let key = s(&item["id"]);
                 // Started items are visible before the approval is resolved. An
                 // interrupted turn may never produce a corresponding completion.
-                let status = match s(&item["status"]) {
-                    "declined" => ActivityStatus::Declined,
-                    "failed" | "cancelled" => ActivityStatus::Failed,
-                    "inProgress" => ActivityStatus::Pending,
-                    _ if method == "item/started" => ActivityStatus::Pending,
-                    _ if item["exitCode"].as_i64().is_some_and(|code| code != 0)
-                        || item["result"]["isError"] == true
-                        || !item["error"].is_null() =>
-                    {
-                        ActivityStatus::Failed
-                    }
-                    _ => ActivityStatus::Completed,
-                };
+                let status = item_status(item, method);
                 match s(&item["type"]) {
+                    "collabAgentToolCall" | "subAgentActivity" => {
+                        terminals.agents.item(session, &thread_id, item).await?;
+                    }
                     "contextCompaction" => {
                         let message = if method == "item/started" {
                             "Compacting context"
@@ -533,33 +574,6 @@ pub(super) async fn run(
                             Role::Assistant
                         };
                         session.part(key, role, s(&item["text"]), false).await?;
-                    }
-                    "commandExecution" => {
-                        if method == "item/completed"
-                            && item["status"] == "completed"
-                            && item["exitCode"] == 0
-                        {
-                            session
-                                .created_pulls(s(&item["command"]), s(&item["aggregatedOutput"]))
-                                .await;
-                        }
-                        let summary = if method == "item/completed" {
-                            command_requests.remove(key)
-                        } else {
-                            None
-                        };
-                        let output = s(&item["aggregatedOutput"])
-                            .chars()
-                            .take(12000)
-                            .collect::<String>();
-                        session
-                            .tool(
-                                key,
-                                status,
-                                &format!("$ {}\n{output}", s(&item["command"])),
-                                summary,
-                            )
-                            .await?;
                     }
                     "fileChange" => {
                         let paths = item["changes"]
@@ -688,13 +702,18 @@ pub(super) async fn run(
                             .unwrap_or("Turn interrupted")
                     );
                 }
+                session
+                    .record_point("Codex", &thread_id, s(&turn["id"]))
+                    .await?;
+                session.completed_turn = Some((thread_id.clone(), s(&turn["id"]).to_owned()));
+                active_turn = None;
                 if activating || session.goal_status() == Some(GoalStatus::Active) {
-                    active_turn = None;
                     continuation =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
                 } else {
-                    session.completed_turn = Some((thread_id, s(&turn["id"]).to_owned()));
-                    return Ok(());
+                    // Codex may complete the root while native agents are
+                    // still editing files or waiting on a user decision.
+                    waiting_for_children = true;
                 }
             }
             _ => {}

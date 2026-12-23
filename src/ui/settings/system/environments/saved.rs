@@ -30,6 +30,16 @@ impl Routes {
                 (self.receipt(endpoint) != Some(*receipt)).then(|| (address.clone(), key.clone()))
             })
             .collect::<Vec<_>>();
+        // GPUI gives asynchronous quit handlers just 200 ms. Give the local
+        // process tree a bounded head start before handing control to AppKit.
+        if let Some(server) = local.clone() {
+            let (finished, wait) = std::sync::mpsc::channel();
+            tokio::spawn(async move {
+                server.shutdown_runs().await;
+                let _ = finished.send(());
+            });
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+        }
         let cleanup = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             if let Some(server) = local {
@@ -123,10 +133,24 @@ impl Workspace {
 
     pub(in crate::ui) fn disconnected_banner(&self, cx: &Context<Self>) -> Div {
         let name = broadcast::label(self.desktop_host_name(cx), cx);
-        let detail = if self.access_revoked {
-            "This device’s access was revoked. Pair again with a new invitation."
+        let detail = if let Some(reason) = self.client.ssh_failure() {
+            if reason.to_lowercase().contains("permission denied") {
+                "SSH permission denied. Check that your key is unlocked, then reconnect.".to_owned()
+            } else {
+                reason
+                    .lines()
+                    .last()
+                    .unwrap_or(&reason)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            }
+        } else if self.access_revoked {
+            "This device’s access was revoked. Pair again with a new invitation.".to_owned()
+        } else if self.client.retrying_ssh() {
+            "Reconnecting over SSH. Check pending sends before retrying.".to_owned()
         } else {
-            "Check that the host is running and reachable."
+            "Check that the host is running and reachable.".to_owned()
         };
         let mut notice = row()
             .mt(px(8.))

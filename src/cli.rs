@@ -230,9 +230,9 @@ pub async fn run(mut client: Client, command: Command) -> Result<()> {
                     Some((question, line)) = input.recv() => {
                         if waiting.as_ref().is_some_and(|p|p.id==question) {
                             waiting = None;
-                            let line: std::io::Result<String> = line;
+                            let line: std::io::Result<Request> = line;
                             let answer = line.with_context(||format!("Check thread {id} to continue."))?;
-                            answering = Some(client.send(Request::Answer(id, question, answer))?);
+                            answering = Some(client.send(answer)?);
                         }
                         continue;
                     }

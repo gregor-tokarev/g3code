@@ -4,6 +4,69 @@ use std::time::Instant;
 
 const LIMIT: usize = 64;
 
+// Some providers give every shell its own process group. Capture the tree
+// *before* asking the provider to interrupt, while parent links still exist.
+// Check birth times again before signalling a possibly reparented process.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct Descendants(std::collections::HashMap<u32, u64>);
+
+#[cfg(unix)]
+impl Descendants {
+    pub fn capture(&mut self, root: u32) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut sample = ProcessSnapshot::default();
+            let Some(mut reader) = platform::Reader::open(&mut sample) else {
+                return;
+            };
+            // Previously captured shells may have been reparented while
+            // interrupting the provider. Follow their children too, but only
+            // if this is still the same process.
+            let mut queue = vec![root];
+            queue.extend(self.0.iter().filter_map(|(&pid, &birth)| {
+                reader
+                    .read(pid, None)
+                    .filter(|p| p.start_ticks == birth)
+                    .map(|_| pid)
+            }));
+            let mut visited = std::collections::HashSet::new();
+            while let Some(parent) = queue.pop() {
+                if !visited.insert(parent) {
+                    continue;
+                }
+                for pid in reader.children(parent, false) {
+                    if pid > 1
+                        && let Some(child) = reader.read(pid, Some(parent))
+                    {
+                        self.0.insert(pid, child.start_ticks);
+                        queue.push(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn signal(&self, signal: nix::sys::signal::Signal) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use nix::{sys::signal::kill, unistd::Pid};
+            let mut sample = ProcessSnapshot::default();
+            let Some(mut reader) = platform::Reader::open(&mut sample) else {
+                return;
+            };
+            for (&pid, &start) in &self.0 {
+                if reader
+                    .read(pid, None)
+                    .is_some_and(|p| p.start_ticks == start)
+                {
+                    let _ = kill(Pid::from_raw(pid as i32), signal);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn collect() -> Option<ProcessSnapshot> {
     let started = Instant::now();
@@ -21,7 +84,7 @@ pub(super) fn collect() -> Option<ProcessSnapshot> {
         row.name
             .retain(|c| !c.is_control() && c != '/' && c != '\\');
         reader.sample.rows.push(row);
-        for child in reader.children(pid) {
+        for child in reader.children(pid, true) {
             if queue.len() == LIMIT {
                 reader.sample.limited = true;
                 break;
@@ -120,27 +183,29 @@ mod platform {
             })
         }
 
-        pub fn children(&mut self, pid: u32) -> Vec<u32> {
+        pub fn children(&mut self, pid: u32, sampling: bool) -> Vec<u32> {
             let mut ids = Vec::new();
             let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
                 self.sample.skipped += 1;
                 return ids;
             };
-            // Each thread has its own children list. Bound total probes even
-            // when the desktop spawns a tool with a very large worker pool.
+            // Only telemetry has a probe budget. Stop must visit the shells
+            // of every worker, including large build pools.
             for task in tasks.flatten() {
-                if self.tasks == 0 {
+                if sampling && self.tasks == 0 {
                     self.sample.limited = true;
                     break;
                 }
-                self.tasks -= 1;
+                if sampling {
+                    self.tasks -= 1;
+                }
                 if let Some(data) = self.proc_file(task.path().join("children")) {
                     ids.extend(
                         data.split_whitespace()
                             .filter_map(|id| id.parse::<u32>().ok())
-                            .take(LIMIT),
+                            .take(if sampling { LIMIT } else { usize::MAX }),
                     );
-                    if ids.len() >= LIMIT {
+                    if sampling && ids.len() >= LIMIT {
                         break;
                     }
                 } else {
@@ -233,21 +298,27 @@ mod platform {
             })
         }
 
-        pub fn children(&mut self, pid: u32) -> Vec<u32> {
-            let mut ids = [0u32; LIMIT];
-            // SAFETY: the buffer size is in bytes, the return value is a PID count.
-            let count = unsafe {
-                libc::proc_listchildpids(
-                    pid as i32,
-                    ids.as_mut_ptr().cast(),
-                    size_of_val(&ids) as i32,
-                )
-            };
-            if count < 0 {
-                self.sample.skipped += 1;
-                return Vec::new();
+        pub fn children(&mut self, pid: u32, sampling: bool) -> Vec<u32> {
+            let mut ids = vec![0u32; LIMIT];
+            loop {
+                // SAFETY: the buffer size is in bytes, the return value is a PID count.
+                let count = unsafe {
+                    libc::proc_listchildpids(
+                        pid as i32,
+                        ids.as_mut_ptr().cast(),
+                        size_of_val(ids.as_slice()) as i32,
+                    )
+                };
+                if count < 0 {
+                    self.sample.skipped += 1;
+                    return Vec::new();
+                }
+                if sampling || (count as usize) < ids.len() {
+                    ids.truncate(count as usize);
+                    return ids;
+                }
+                ids.resize(ids.len() * 2, 0);
             }
-            ids[..(count as usize).min(LIMIT)].to_vec()
         }
     }
 }

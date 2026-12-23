@@ -43,6 +43,8 @@ mod workflows;
 mod workspace;
 mod worktree_cleanup;
 pub use protocol::*;
+#[cfg(unix)]
+pub use provider::host::{PROVIDER_HOST_ARG, run_provider_host};
 pub use reqwest as http_client;
 pub use workspace::compare_file_names;
 
@@ -91,6 +93,8 @@ fn short_hostname() -> Option<String> {
 
 #[derive(Clone)]
 pub struct Server {
+    workspace_stop: tokio_util::sync::CancellationToken,
+    git_jobs: tokio_util::task::TaskTracker,
     /// Scoped copies for paired clients retain their Git permission.
     restore_worktrees: bool,
     usage_scan: Arc<tokio::sync::Mutex<()>>,
@@ -106,6 +110,7 @@ struct Engine {
     _lock: std::fs::File,
     peers: transport::pairing::peers::Outgoing,
     scheduling: bool,
+    shutting_down: bool,
     next_wake: Option<i64>,
     loop_wake: Arc<tokio::sync::Notify>,
     root: PathBuf,
@@ -119,10 +124,11 @@ struct Engine {
     remote_delegations: HashMap<Id, delegation::Control>,
     predicting: HashMap<Id, provider::Pending>,
     titles: HashMap<Id, titles::Pending>,
-    partial: HashMap<(Id, String), Message>,
+    // Preserve the order of messages that could not yet be written to SQLite.
+    partial: indexmap::IndexMap<(Id, String), Message>,
     terminals: terminal::Terminals,
     busy: HashMap<Id, PathBuf>,
-    setting_up: HashMap<Id, (Id, tokio::sync::watch::Sender<bool>)>,
+    setting_up: HashMap<Id, (Id, tokio_util::sync::CancellationToken)>,
     removing_worktrees: std::collections::HashSet<PathBuf>,
     updates: mpsc::Sender<(Id, Update)>,
     repository_probes: mpsc::UnboundedSender<(Id, PathBuf)>,
@@ -183,6 +189,7 @@ impl Server {
             _lock: lock,
             peers,
             scheduling: false,
+            shutting_down: false,
             next_wake: state.threads.iter().filter_map(|thread| thread.wake).min(),
             loop_wake: loop_wake.clone(),
             root,
@@ -196,7 +203,7 @@ impl Server {
             remote_delegations: HashMap::new(),
             predicting: HashMap::new(),
             titles: HashMap::new(),
-            partial: HashMap::new(),
+            partial: Default::default(),
             terminals,
             busy: HashMap::new(),
             setting_up: HashMap::new(),
@@ -333,6 +340,8 @@ impl Server {
             Self::probe_sign_in_startup(&inner, startup_generations);
         });
         let server = Self {
+            workspace_stop: Default::default(),
+            git_jobs: tokio_util::task::TaskTracker::new(),
             restore_worktrees: true,
             usage_scan: Default::default(),
             resources,
@@ -486,6 +495,37 @@ impl Server {
         engine.scheduling = true;
         engine.loop_wake.notify_one();
     }
+    pub fn git_in_progress(&self) -> bool {
+        !self.git_jobs.is_empty()
+    }
+    /// Only the owner of an embedded or standalone engine calls this. Losing
+    /// a client connection (including an SSH tunnel) must leave agents alive.
+    pub async fn shutdown_runs(&self) {
+        self.workspace_stop.cancel();
+        self.git_jobs.close();
+        let finished = {
+            let mut engine = self.inner.lock().unwrap();
+            engine.shutting_down = true;
+            engine.scheduling = false;
+            engine.titles.clear();
+            engine.predicting.clear();
+            engine
+                .runs
+                .values()
+                .map(|run| {
+                    run.stop.cancel();
+                    run.finished.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            for signal in finished {
+                signal.cancelled().await;
+            }
+            self.git_jobs.wait().await;
+        })
+        .await;
+    }
     /// Direct synchronous snapshot plus optional thread history for
     /// zero-round-trip initial hydration in an embedded desktop window.
     pub fn initial_snapshot_and_history(
@@ -522,6 +562,24 @@ impl Server {
     }
     pub async fn request(&self, req: Request) -> Result<Event> {
         self.request_at(req, None).await
+    }
+    fn begin_interrupt(
+        &self,
+        id: Id,
+    ) -> Result<impl Future<Output = Result<Event>> + Send + 'static + use<>> {
+        let mut engine = self.inner.lock().unwrap();
+        engine.handle(Request::Interrupt(id))?;
+        let finished = engine.runs.get(&id).map(|run| run.finished.clone());
+        Ok(async move {
+            if let Some(finished) = finished {
+                tokio::time::timeout(std::time::Duration::from_secs(15), finished.cancelled())
+                    .await
+                    .context(
+                        "Stop requested. Waiting for the agent to exit and the turn to be saved.",
+                    )?;
+            }
+            Ok(Event::Ok)
+        })
     }
     async fn request_at(&self, req: Request, expected: Option<PathBuf>) -> Result<Event> {
         if let Request::SubmitModels(id, batch) = req {
@@ -560,6 +618,9 @@ impl Server {
         if let Request::Link(action) = req {
             return self.link_request(action).await;
         }
+        if let Request::Interrupt(id) = req {
+            return self.begin_interrupt(id)?.await;
+        }
         if let Request::Generator(command) = req {
             return self.generator_request(command).await;
         }
@@ -576,6 +637,7 @@ impl Server {
             )?),
             Request::SteerQueued(id, turn, key) => {
                 let mut engine = self.inner.lock().unwrap();
+                engine.check_queued_edit(id, key)?;
                 let thread = engine.thread(id)?;
                 let prompt = thread
                     .queue
@@ -608,7 +670,24 @@ impl Server {
         };
         let inner = self.inner.clone();
         let restore_worktrees = self.restore_worktrees;
-        tokio::task::spawn_blocking(move || {
+        let stop = progress
+            .as_ref()
+            .map_or_else(|| self.workspace_stop.clone(), |job| job.cancelled.clone());
+        let modifying = match &req {
+            Request::Workspace(_, action) => action.writes_git(),
+            Request::SubmitInWorktree(..)
+            | Request::CheckoutPull { .. }
+            | Request::CreateProject { .. }
+            | Request::OpenProjectFolder {
+                origin: Some(_), ..
+            }
+            | Request::RecoverWorkspace { .. }
+            | Request::RemoveUnusedWorktree(_) => true,
+            _ => false,
+        };
+        let guard = modifying.then(|| self.git_jobs.token());
+        tokio::task::spawn_blocking(move || workspace::STOP.sync_scope(stop, || {
+            let _guard = guard;
             if let Some(id) = worktree_cleanup::launch_target(&req) {
                 return worktree_cleanup::dispatch(&inner, id, req, restore_worktrees);
             }
@@ -816,7 +895,7 @@ impl Server {
                     }
                     if let Some(prompt)=&first_prompt {
                         let plan=t.planned_worktree.as_ref().context("Worktree selection changed. Check the draft and try again.")?;
-                        ensure!(!t.running && t.queue.is_empty() && t.project.is_some(),"Workspace in use");
+                        ensure!(!t.has_live_provider() && t.queue.is_empty() && t.project.is_some(),"Workspace in use");
                         ensure!(matches!(&action,WorkspaceAction::Worktree(WorktreeRequest::Create{start_ref,start_remote,from_remote,..})
                             if start_ref==&plan.start_ref && start_remote==&plan.start_remote && *from_remote==plan.from_remote),"The selected starting branch changed.");
                         e.validate(t,prompt)?;
@@ -827,18 +906,24 @@ impl Server {
                     );
                     if let WorkspaceAction::TurnDiff(turn, ignore) = action {
                         let result = |patch| Event::Workspace(id, WorkspaceResult::Diff(patch));
-                        if t.checkpoints.iter().any(|c| c.turn == turn) {
+                        // A saved reply can still have running commands. Use
+                        // the live baseline until the last command finishes.
+                        let baseline = e.runs.get(&id).filter(|r| r.id == turn)
+                            .and_then(|r| r.baseline.get()).cloned();
+                        if baseline.is_none() && t.checkpoints.iter().any(|c| c.turn == turn) {
                             return Ok(result(e.db.turn_diff(id, turn, ignore)?));
                         }
                         ensure!(t.active_turn == Some(turn), "Turn unavailable in this checkout");
-                        let baseline = e.runs.get(&id).filter(|r| r.id == turn).and_then(|r| r.baseline.get()).cloned();
                         drop(e);
                         let Some(before) = baseline else { return Ok(result(String::new())) };
                         let patch = tokio::runtime::Handle::current().block_on(before.finish());
                         let e = inner.lock().unwrap();
                         let t = e.thread(id)?;
                         ensure!(t.cwd == path, "Workspace changed during operation");
-                        if t.checkpoints.iter().any(|c| c.turn == turn) {
+                        // Completion may have raced the scan. The final saved
+                        // patch wins, as does the last good patch if a scan fails.
+                        if (t.active_turn != Some(turn) || patch.is_none())
+                            && t.checkpoints.iter().any(|c| c.turn == turn) {
                             return Ok(result(e.db.turn_diff(id, turn, ignore)?));
                         }
                         ensure!(t.active_turn == Some(turn), "Turn unavailable in this checkout");
@@ -848,7 +933,7 @@ impl Server {
                         return Ok(result(checkpoints::review_path_headers(text)));
                     }
                     ensure!(
-                        !e.busy.values().any(|p| p == &path),
+                        action.concurrent_read() || !e.busy.values().any(|p| p == &path),
                         "Checkout operation in progress"
                     );
                     if let (Some(job), Some(prompt), WorkspaceAction::Worktree(WorktreeRequest::Create {branch, cwd, ..})) =
@@ -858,9 +943,10 @@ impl Server {
                         job.start_naming(&e, t, prompt, branch)?;
                     }
                     if changing {
+                        let safe_while_idle = matches!(action, WorkspaceAction::CommitChanges {feature:false,..} | WorkspaceAction::Publish(_));
                         ensure!(
                             !e.state.threads.iter().any(|t| t.cwd == path
-                                && (t.running
+                                && (t.running || t.background_only && !safe_while_idle
                                     || !t.queue.is_empty()
                                     || t.tasks.iter().any(|a| a.next.is_some()))),
                             "A thread is using this checkout"
@@ -1011,7 +1097,7 @@ impl Server {
                         if let Err(error) = result {
                             e.terminals.close(id, action.terminal);
                             let detail = format!("{error:#}");
-                            anyhow::bail!("Worktree created. {}. Check the draft before sending again.", detail.trim_end_matches('.'));
+                            anyhow::bail!("Worktree created. {}. Check the worktree before sending again. Setup will not rerun automatically.", detail.trim_end_matches('.'));
                         }
                         ensure!(e.thread(id)?.cwd == *path, "The worktree changed while running setup.");
                     }
@@ -1020,7 +1106,7 @@ impl Server {
                     }
                 }
                 if let Some(prompt)=first_prompt {
-                    if let WorkspaceResult::WorktreeWarning(_,warning)=result {anyhow::bail!("Worktree created. {warning}. Check the draft and send again.");}
+                    if let WorkspaceResult::WorktreeWarning(_,warning)=result {anyhow::bail!("Worktree created. {warning}. Check the worktree before sending again. Setup will not rerun automatically.");}
                     ensure!(matches!(result,WorkspaceResult::Worktree(_)),"No worktree created");
                     if let Some(job)=progress.as_ref(){job.check()?;}
                     return e.handle(Request::SubmitDraft(id,prompt));
@@ -1061,7 +1147,7 @@ impl Server {
                 Self::probe_sign_in(&inner, true);
             }
             result
-        })
+        }))
         .await?
     }
 }
@@ -1113,7 +1199,7 @@ impl Engine {
     }
     fn may_predict(&self, id: Id) -> bool {
         self.thread(id).is_ok_and(|t| {
-            !t.running
+            !t.has_live_provider()
                 && !t.conversation_locked()
                 && !t.sessions.is_empty()
                 && t.section != Section::Archived
@@ -1127,11 +1213,20 @@ impl Engine {
         }
     }
     fn publish(&mut self, mut thread: Thread, message: Option<Message>) {
+        if let Some(run) = self.runs.get(&thread.id)
+            && run.dispatching.is_none()
+            && run.followup(&thread).is_some()
+        {
+            run.queued.notify_one();
+        }
         if let Some(wake) = thread.wake {
             self.next_wake = Some(self.next_wake.map_or(wake, |previous| previous.min(wake)));
             self.loop_wake.notify_one();
         }
-        if thread.running || thread.sessions.is_empty() || thread.section == Section::Archived {
+        if thread.has_live_provider()
+            || thread.sessions.is_empty()
+            || thread.section == Section::Archived
+        {
             self.cancel_suggestion(thread.id);
         }
         thread.revision = self
@@ -1214,7 +1309,7 @@ impl Engine {
             for &key in plan.threads.keys() {
                 let thread = self.thread(key)?;
                 ensure!(
-                    !thread.running
+                    !thread.has_live_provider()
                         && !matches!(thread.transfer, Some(ThreadTransfer::Sending { .. }))
                         && !self.busy.contains_key(&key)
                         && !self.setting_up.contains_key(&key)
@@ -1296,16 +1391,45 @@ impl Engine {
         self.thread(id)?;
         let mut history = self.db.history(id)?;
         for ((thread, _), m) in &self.partial {
-            if *thread == id
-                && let Some(row) = history.iter_mut().find(|r| r.id == m.id)
-            {
-                *row = m.clone();
+            if *thread == id {
+                if let Some(row) = history.iter_mut().find(|r| r.id == m.id) {
+                    *row = m.clone();
+                } else {
+                    history.push(m.clone());
+                }
             }
         }
         Ok(history)
     }
     fn handle(&mut self, req: Request) -> Result<Event> {
         match &req {
+            Request::ResetProvider(name)
+            | Request::SetProviderRuntime { name, .. }
+            | Request::SetProviderVariable { name, .. }
+            | Request::AddAgent {
+                activate_builtin: true,
+                name,
+                ..
+            } => {
+                // Claude and Codex keep their processes for follow-ups. Changing
+                // the environment mid-run would silently end background work.
+                let name = name.trim();
+                if self
+                    .state
+                    .providers
+                    .iter()
+                    .any(|p| p.name == name && matches!(p.driver_name(), "Claude" | "Codex"))
+                {
+                    ensure!(
+                        !self
+                            .state
+                            .threads
+                            .iter()
+                            .any(|t| t.has_live_provider() && t.selection.provider == name),
+                        "Wait for {name} to finish or stop its work before changing launch settings."
+                    );
+                }
+            }
             Request::Task(id, _)
             | Request::SideChat(id, ..)
             | Request::Stash(id, ..)
@@ -1409,7 +1533,10 @@ impl Engine {
                     !self.removing_worktrees.contains(&source.cwd),
                     "Worktree cleanup in progress."
                 );
-                ensure!(!source.running, "Wait for the current turn before forking");
+                ensure!(
+                    !source.has_live_provider(),
+                    "Wait for the current turn before forking"
+                );
                 ensure!(self.thread(id).is_err(), "Thread already exists");
                 let mut messages = self.db.history(source.id)?;
                 if let Some(key) = through {
@@ -1437,16 +1564,26 @@ impl Engine {
                     updated: now(),
                     ..Default::default()
                 };
+                let remapped: HashMap<_, _> =
+                    messages.iter().map(|m| (m.id, Id::new_v4())).collect();
+                let copied = |key: Id| remapped.get(&key).copied();
                 for message in &mut messages {
-                    message.id = Id::new_v4();
+                    message.id = remapped[&message.id];
                     message.thread = id;
+                    message.steered_turn = message.steered_turn.and_then(copied);
+                    message.resumed_from = message.resumed_from.and_then(copied);
+                    message.interrupted_prompt = message.interrupted_prompt.and_then(copied);
+                    if message.activity_status == Some(ActivityStatus::Pending) {
+                        message.mark_interrupted();
+                    }
                 }
+                t.resume_through = messages.last().map(|m| m.id);
                 let mut changed = Vec::with_capacity(2);
                 if self.fork_group(&mut source, &mut t) {
                     changed.push(source);
                 }
                 changed.push(t);
-                self.db.save_threads(&changed, &messages)?;
+                self.db.save_fork(&changed, &messages, &remapped)?;
                 for thread in changed {
                     self.publish(thread, None);
                 }
@@ -1594,7 +1731,7 @@ impl Engine {
                 self.ensure_delegations_done(id)?;
                 let mut t = self.thread(id)?.clone();
                 ensure!(
-                    !t.running && t.queue.is_empty(),
+                    !t.has_live_provider() && t.queue.is_empty(),
                     "Finish the current turn and queue first"
                 );
                 let history = self.db.history(id)?;
@@ -1617,6 +1754,11 @@ impl Engine {
                 t.draft = m.text.clone();
                 t.draft_files = m.files.clone();
                 t.clear_sessions();
+                t.resume_through = history
+                    .iter()
+                    .take_while(|m| m.id != key)
+                    .last()
+                    .map(|m| m.id);
                 let result = self.db.rewind(&mut t, key, turns.as_deref(), &self.root);
                 if rollback {
                     workspace::invalidate_repo_cache(&t.cwd);
@@ -1681,7 +1823,7 @@ impl Engine {
             } => {
                 let t = self.thread(thread)?;
                 self.check_post(t, &selection)?;
-                let queued = t.running;
+                let queued = t.has_live_provider();
                 let prompt = Prompt {
                     agent_origin: true,
                     text,
@@ -1737,7 +1879,12 @@ impl Engine {
                 t.queued_at.insert(prompt.id, now());
                 t.queue.insert(0, prompt);
                 self.save(t, None)?;
-                slot.send((question, "Decline".into(), 0));
+                slot.send(provider::Reply {
+                    id: question,
+                    text: "Decline".into(),
+                    files: 0,
+                    literal: false,
+                });
                 self.runs.get_mut(&thread).unwrap().pending = None;
                 self.emit(Event::Answered(thread, question));
                 return Ok(Event::Thread(Box::new(self.thread(thread)?.clone())));
@@ -1750,8 +1897,19 @@ impl Engine {
                     control.cancel(None)?;
                     return Ok(Event::Ok);
                 }
-                let run = self.runs.remove(&id).context("No active turn")?;
-                run.task.abort();
+                let paused = self.thread(id)?.queue.iter().map(|p| p.id).collect();
+                let run = self.runs.get_mut(&id).context("No active turn")?;
+                run.paused = paused;
+                run.stop.cancel();
+                run.dispatching = None;
+                run.parked = None;
+                if let Some(ending) = &mut run.ending {
+                    // The provider finished, but the database hasn't caught
+                    // up. Preserve its result and suppress queued work.
+                    ending.resume = false;
+                    ending.reset = None;
+                }
+                run.pending = None;
                 // Stop cancels the automatic title job for this turn only.
                 // A manual Regenerate title request has its own lifetime.
                 if self
@@ -1761,43 +1919,21 @@ impl Engine {
                 {
                     self.titles.remove(&id);
                 }
-                let mut notice = Message::new(id, Role::Notice, "Turn interrupted");
-                // Codex opens and records the session before it starts a
-                // turn. Other providers may send the prompt first.
-                let thread = self.thread(id)?;
-                if thread.sessions.is_empty()
-                    && self
-                        .state
-                        .providers
-                        .iter()
-                        .any(|p| p.name == thread.selection.provider && p.driver_name() == "Codex")
-                {
-                    notice.interrupted_prompt = Some(run.id);
-                }
-                if !thread.checkpoints.iter().any(|c| c.turn == run.id)
-                    && let Some(before) = run.baseline.get()
-                    && let Some(patch) = before.clone().interrupted()
-                {
-                    let mut t = thread.clone();
-                    match self.db.checkpoint(&mut t, run.id, patch) {
-                        Ok(()) => self.publish(t, None),
-                        Err(e) => self.emit(Event::Error(format!(
-                            "Could not save interrupted turn: {e}"
-                        ))),
-                    }
-                }
-                self.finish(run.id, id, Some(notice), false, None)?;
             }
             Request::Answer(thread, id, text) => {
-                self.answer_question(thread, id, text, Vec::new())?
+                self.answer_question(thread, id, text, Vec::new(), false)?
+            }
+            Request::AnswerText(thread, id, text) => {
+                self.answer_question(thread, id, text, Vec::new(), true)?
             }
             Request::AnswerWithFiles {
                 thread,
                 question,
                 text,
                 files,
-            } => self.answer_question(thread, question, text, files)?,
+            } => self.answer_question(thread, question, text, files, false)?,
             Request::CancelWorktree(id, prompt) => setup::Setup::cancel(self, id, prompt)?,
+            Request::CancelGit(_) => anyhow::bail!("Cancel Git on the connection that started it."),
             Request::AddQuotaSource { .. } | Request::RemoveQuotaSource(..) => {
                 quota::configure(self, req)?;
             }
@@ -2269,7 +2405,7 @@ impl Engine {
                 let keep_pr = value("keep-pr") == Some("true");
                 let cutoff = time - 86400 * days;
                 t.section == Section::Active
-                    && !t.running
+                    && !t.has_live_provider()
                     && !t.never_settle
                     && (!keep_pr || t.linked_pulls.is_empty())
                     && !t.unsent
@@ -2494,7 +2630,7 @@ impl Engine {
             Edit::Rewind(_) | Edit::RewindWithFiles { .. } => unreachable!(),
             Edit::ClearSession => {
                 ensure!(
-                    !t.running && t.queue.is_empty(),
+                    !t.has_live_provider() && t.queue.is_empty(),
                     "Finish the current turn and queue first"
                 );
                 t.clear_sessions();
@@ -2508,7 +2644,7 @@ impl Engine {
             }
             Edit::PlanWorktree(plan) => {
                 ensure!(
-                    !t.running && !self.busy.contains_key(&id) && t.queue.is_empty(),
+                    !t.has_live_provider() && !self.busy.contains_key(&id) && t.queue.is_empty(),
                     "Workspace in use"
                 );
                 ensure!(
@@ -2602,7 +2738,7 @@ impl Engine {
                     "The conversation changed. Review its configuration again."
                 );
                 ensure!(
-                    !t.running
+                    !t.has_live_provider()
                         && t.queue.is_empty()
                         && !self.busy.contains_key(&id)
                         && t.delegation.is_none()
@@ -2645,7 +2781,7 @@ impl Engine {
                     );
                 }
                 ensure!(
-                    section != Section::Archived || !t.running,
+                    section != Section::Archived || !t.has_live_provider(),
                     "Stop this thread before archiving it"
                 );
                 t.unsent = false;
@@ -2787,7 +2923,7 @@ impl Engine {
                 return Ok(());
             }
             Edit::ResumeQueued(key) => {
-                ensure!(!t.running, "A turn is already running");
+                ensure!(!t.has_live_provider(), "A turn is already running");
                 let index = t
                     .queue
                     .iter()
@@ -2798,10 +2934,10 @@ impl Engine {
             }
             Edit::ContinueInterrupted(notice, selection) => {
                 let prompt = self.interrupted_prompt(&t, notice, &selection)?;
-                return self.start_turn(t, prompt, None, false, Some(notice));
+                return self.start_turn(t, prompt, None, false, Some(notice), None);
             }
             Edit::ResumeQueue => {
-                ensure!(!t.running, "A turn is already running");
+                ensure!(!t.has_live_provider(), "A turn is already running");
                 ensure!(!t.queue.is_empty(), "No queued message");
                 let prompt = t.queue.remove(0);
                 return self.launch_turn(t, prompt);
@@ -2826,7 +2962,7 @@ impl Engine {
                     "Remove queued messages and pause scheduled tasks before moving"
                 );
                 ensure!(
-                    !t.running && !self.busy.contains_key(&id),
+                    !t.has_live_provider() && !self.busy.contains_key(&id),
                     "Workspace in use"
                 );
                 let cwd = if t.unsent {
@@ -2860,7 +2996,7 @@ impl Engine {
                 // Another client may have used this chat since the tab was opened.
                 if t.side_chat
                     && t.unsent
-                    && !t.running
+                    && !t.has_live_provider()
                     && t.draft.is_empty()
                     && t.draft_files.is_empty()
                     && t.tasks.is_empty()
@@ -2874,7 +3010,7 @@ impl Engine {
             }
             Edit::Delete => {
                 ensure!(
-                    !t.running && !self.busy.contains_key(&id),
+                    !t.has_live_provider() && !self.busy.contains_key(&id),
                     "Workspace in use"
                 );
                 self.db.remove(id, false)?;
@@ -2900,6 +3036,10 @@ impl Engine {
         Ok(())
     }
     fn check_queued_edit(&self, id: Id, key: Id) -> Result<()> {
+        ensure!(
+            self.runs.get(&id).and_then(|r| r.dispatching) != Some(key),
+            "This message is already being sent."
+        );
         ensure!(
             self.runs
                 .get(&id)
@@ -2929,7 +3069,7 @@ impl Engine {
         let run = self
             .runs
             .get_mut(&id)
-            .filter(|r| r.id == turn)
+            .filter(|r| r.id == turn && !r.stop.is_cancelled() && r.ending.is_none())
             .context("That turn has ended")?;
         ensure!(run.pending.is_none(), "Answer the current question first");
         ensure!(run.steering.is_none(), "Waiting for the previous follow-up");
@@ -2949,6 +3089,7 @@ impl Engine {
         Ok(rx)
     }
     fn submit(&mut self, id: Id, mut prompt: Prompt, draft: bool) -> Result<Event> {
+        ensure!(!self.shutting_down, "Server is shutting down");
         let mut t = self.thread(id)?.clone();
         let key = Id::new_v4();
         prompt.id = key;
@@ -2956,7 +3097,7 @@ impl Engine {
             t.draft.clear();
             t.draft_files.clear();
         }
-        if t.running {
+        if t.has_live_provider() {
             self.enqueue(t, prompt)?;
             self.clear_woke(id);
             if let Some(question) = self.runs.get(&id).and_then(|run| run.pending.clone()) {
@@ -2990,7 +3131,7 @@ impl Engine {
         Ok(())
     }
     fn interrupted_prompt(&self, t: &Thread, notice: Id, selection: &Selection) -> Result<Prompt> {
-        ensure!(!t.running, "A turn is already running");
+        ensure!(!t.has_live_provider(), "A turn is already running");
         let history = self.db.latest_interruption(t.id, notice)?;
         ensure!(
             selection.provider == t.selection.provider
@@ -3026,6 +3167,12 @@ impl Engine {
         })
     }
     fn validate(&self, t: &Thread, prompt: &Prompt) -> Result<()> {
+        ensure!(
+            !t.background_only
+                || t.selection == prompt.selection
+                || self.runs.get(&t.id).is_some_and(|r| r.stop.is_cancelled()),
+            "Stop background work before changing the provider, model, permissions or plan mode."
+        );
         self.validate_prompt(t, prompt)?;
         ensure!(
             !workspace::missing_folder(&t.cwd)?,
@@ -3132,7 +3279,7 @@ impl Engine {
                 t.prompt_cache_expires
                     .is_some_and(|expiry| expiry > time && expiry - time <= 120)
                     && !t.conversation_locked()
-                    && !t.running
+                    && !t.has_live_provider()
                     && !t.unsent
                     && !t.side_chat
                     && t.queue.is_empty()
@@ -3168,7 +3315,7 @@ impl Engine {
         }
     }
     fn launch_turn(&mut self, t: Thread, prompt: Prompt) -> Result<()> {
-        self.start_turn(t, prompt, None, false, None)
+        self.start_turn(t, prompt, None, false, None, None)
     }
     fn start_turn(
         &mut self,
@@ -3177,7 +3324,9 @@ impl Engine {
         previous_owner: Option<Thread>,
         fresh: bool,
         resumed_from: Option<Id>,
+        parked: Option<Box<provider::Parked>>,
     ) -> Result<()> {
+        ensure!(!self.shutting_down, "Server is shutting down");
         ensure!(
             t.planned_worktree.is_none(),
             "Create the selected worktree or choose Current checkout before sending."
@@ -3216,6 +3365,14 @@ impl Engine {
             t.context_window = None;
         }
         let mut effective = prompt.clone();
+        let provider = self
+            .state
+            .providers
+            .iter()
+            .find(|p| p.name == prompt.selection.provider)
+            .context("Unknown provider")?
+            .clone();
+        let mut runtime = provider::Runtime::load(&self.db, &provider)?;
         effective.restrict_thread_reads();
         let prompt_body = provider_reviews(&prompt.text);
         // Expand only direct children in this checkout. Keep the original prompt
@@ -3264,7 +3421,7 @@ impl Engine {
                 retry = attempt.resumed_from;
                 history = earlier;
             }
-            effective.text = if t.side_chat
+            let transcript = if t.side_chat
                 && t.delegation.is_none()
                 && history.is_empty()
                 && let Some(parent) = t.parent
@@ -3276,12 +3433,26 @@ impl Engine {
             } else {
                 handoff::prepend(history, &effective.text)
             };
+            if let Some(through) = t.resume_through
+                && history.last().is_some_and(|m| m.id == through)
+                && matches!(provider.driver_name(), "Claude" | "Codex")
+            {
+                runtime.fork = self.db.native_point(&t, through, &provider)?;
+            }
+            if runtime.fork.is_some() {
+                fallback = Some(transcript);
+            } else {
+                runtime.shortened = t.resume_through.is_some() && effective.text != transcript;
+                effective.text = transcript;
+            }
         } else if !fresh && !matches!(prompt.selection.provider.as_str(), "Claude" | "Codex") {
             // Older clients saved ACP session IDs even for agents without loadSession.
             fallback = Some(handoff::prepend(&self.db.history(id)?, &effective.text));
         }
         t.selection = prompt.selection.clone();
         t.running = true;
+        t.background_only = false;
+        t.background_edits = parked.is_some();
         t.active_turn = Some(prompt.id);
         t.latest_turn = Some(prompt.id);
         t.queued_at.remove(&prompt.id);
@@ -3294,15 +3465,11 @@ impl Engine {
         m.id = prompt.id;
         m.selection = Some(Box::new(t.selection.clone()));
         m.files = prompt.files.clone();
-        let provider = self
-            .state
-            .providers
-            .iter()
-            .find(|p| p.name == t.selection.provider)
-            .context("Unknown provider")?
-            .clone();
-        let mut runtime = provider::Runtime::load(&self.db, &provider)?;
         runtime.gateway = self.gateway.prepare();
+        runtime.unattended = parked.is_none()
+            && (t.delegation.as_ref().is_some_and(|d| d.turn == prompt.id)
+                || t.tasks.iter().any(|task| task.prompt.id == prompt.id)
+                || self.workflow_turn(prompt.id));
         runtime.private |= runtime.gateway.is_some();
         runtime.suggest = self.state.options.suggest_next_prompt(t.project)
             && !t.side_chat
@@ -3330,6 +3497,9 @@ impl Engine {
             .is_some()
         {
             effective.text.clone_from(&prompt.text);
+            if runtime.fork.is_some() {
+                fallback = Some(prompt.text.clone());
+            }
             if provider.driver_name() == "Pi" {
                 fallback = None;
             }
@@ -3356,6 +3526,7 @@ impl Engine {
             fallback,
             self.updates.clone(),
             self.root.clone(),
+            parked,
         );
         self.runs.insert(id, run);
         Ok(())
@@ -3403,6 +3574,11 @@ impl Engine {
             }
             return Ok(());
         };
+        if run.stop.is_cancelled()
+            && matches!(update, Update::Question(_) | Update::Orchestration { .. })
+        {
+            return Ok(());
+        }
         match update {
             Update::Orchestration {
                 name,
@@ -3421,11 +3597,112 @@ impl Engine {
                 }
                 let _ = ready.send(());
             }
+            Update::NativePoint(driver, point) => run.native_point = Some((driver, point)),
             Update::Checkpoint(patch) => {
-                let mut t = self.thread(id)?.clone();
-                self.db.checkpoint(&mut t, run_id, patch)?;
-                self.publish(t, None);
+                run.checkpoint = Some(patch);
+                if run.replied {
+                    let mut thread = self
+                        .state
+                        .threads
+                        .iter()
+                        .find(|t| t.id == id)
+                        .unwrap()
+                        .clone();
+                    // Keep the patch in the run if this write fails. The final
+                    // save can retry it after a temporary database lock.
+                    self.db.finish_turn(
+                        &mut thread,
+                        run_id,
+                        std::iter::empty(),
+                        None,
+                        run.checkpoint.as_ref(),
+                        None,
+                    )?;
+                    run.checkpoint = None;
+                    self.publish(thread, None);
+                }
             }
+            Update::ClaimFollowup(reply) => {
+                // Serialize the hand-off with queue edits. Once claimed, the
+                // prompt must stay in the queue until its checkpoint is saved.
+                run.dispatching = self
+                    .state
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| run.followup(t));
+                let _ = reply.send(run.dispatching.is_some());
+            }
+            Update::Parked(process) => {
+                if !run.stop.is_cancelled() {
+                    run.parked = Some(process);
+                }
+            }
+            Update::Background(ready) => {
+                if run.stop.is_cancelled() || run.ending.is_some() {
+                    return Ok(());
+                }
+                let report = ready && !run.replied;
+                let mut thread = self.thread(id)?.clone();
+                thread.background_only = ready;
+                thread.background_edits = true;
+                thread.running = !ready;
+                thread.has_completed_run = Some(ready);
+                thread.unread = Some(ready && !thread.side_chat);
+                thread.updated = now();
+                if report {
+                    for ((thread, key), row) in &mut self.partial {
+                        if *thread == id
+                            && key.starts_with("tool:command:")
+                            && row.activity_status == Some(ActivityStatus::Pending)
+                        {
+                            row.activity_kind = Some(ActivityKind::Background);
+                            let _ = self.events.send(Event::Message(row.clone()));
+                        }
+                    }
+                    if let Some(task) = thread.tasks.iter_mut().find(|t| t.prompt.id == run_id) {
+                        task.last_success = Some(true);
+                    }
+                    let run = self.runs.get_mut(&id).unwrap();
+                    let mut saved = thread.clone();
+                    if let Err(error) = self.db.finish_turn(
+                        &mut saved,
+                        run_id,
+                        self.partial.values().filter(|m| m.thread == id),
+                        None,
+                        run.checkpoint.as_ref(),
+                        run.native_point,
+                    ) {
+                        let updates = self.updates.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            let _ = updates.send((run_id, Update::RetryBackground)).await;
+                        });
+                        self.publish(thread, None);
+                        return Err(
+                            error.context("Could not save the reply. Retrying automatically.")
+                        );
+                    }
+                    run.checkpoint = None;
+                    run.native_point = None;
+                    run.replied = true;
+                    if let Some(next) = saved.queue.iter().find(|p| !run.paused.contains(&p.id))
+                        && next.selection != saved.selection
+                    {
+                        self.emit(Event::TurnEnded(next.id, Some("Stop background work to switch settings, then resume this queued message.".into())));
+                    }
+                    self.publish(saved, None);
+                    self.emit(Event::TurnEnded(run_id, None));
+                } else {
+                    self.save_progress(thread)?;
+                }
+            }
+            Update::RetryBackground => {
+                if !run.replied && self.thread(id)?.background_only {
+                    return self.update(owner, run_id, Update::Background(true));
+                }
+            }
+            Update::BackgroundStopped => self.stop_background_rows(id)?,
             Update::UsageBlocked => run.blocked = true,
             Update::UsageLimit(reset) => {
                 run.limit_reset = reset;
@@ -3509,11 +3786,12 @@ impl Engine {
             Update::ForgetSession => {
                 let mut t = self.thread(id)?.clone();
                 t.sessions.remove(&t.selection.provider);
+                t.claude_cost = None;
                 t.context_window = None;
                 t.prompt_cache_expires = None;
                 self.save(t, None)?;
             }
-            Update::Session(session) => self.record_session(id, session)?,
+            Update::Session(session) => self.record_session(id, session, false)?,
             Update::ExtensionStatus { key, text } => {
                 let mut t = self.thread(id)?.clone();
                 if text.is_empty() {
@@ -3532,7 +3810,7 @@ impl Engine {
                 self.publish(t, None);
             }
             Update::CodexSession(session, ready) => {
-                self.record_session(id, session)?;
+                self.record_session(id, session, true)?;
                 let _ = ready.send(());
             }
             Update::Html(page) => {
@@ -3555,12 +3833,21 @@ impl Engine {
                     let mut m = Message::new(id, role, text);
                     m.approval_summary = approval_summary;
                     m.activity_status = activity_status;
+                    m.activity_kind = if entry.1.starts_with("tool:agent:") {
+                        Some(ActivityKind::Agent)
+                    } else if entry.1.starts_with("tool:background:") {
+                        Some(ActivityKind::Background)
+                    } else {
+                        None
+                    };
                     if let Some(previous) = self.partial.get(&entry) {
                         m.id = previous.id;
+                        m.activity_kind = m.activity_kind.or(previous.activity_kind);
                     }
-                    self.db.message(&m)?;
                     self.partial.insert(entry, m.clone());
+                    let saved = self.db.message(&m);
                     self.emit(Event::Message(m));
+                    saved?;
                 }
             }
             Update::Usage {
@@ -3606,8 +3893,24 @@ impl Engine {
                     .sessions
                     .get(&sample.provider)
                     .map(|session| import::usage::native_key(&driver, session));
+                if driver == "Claude"
+                    && let (Some(key), Some(total)) = (sample.native_session, sample.cost_usd)
+                {
+                    // A pre-upgrade session has no reliable baseline. Use
+                    // token pricing for that first reply, then exact deltas.
+                    sample.cost_usd = t.claude_cost.filter(|&(session, _)| session == key).map(
+                        |(_, previous)| {
+                            if total >= previous {
+                                total - previous
+                            } else {
+                                total
+                            }
+                        },
+                    );
+                    t.claude_cost = Some((key, total));
+                }
                 sample.record(&mut t.usage_samples, &driver);
-                self.save(t, None)?;
+                self.save_progress(t)?;
             }
             Update::PromptCacheExpiry(expiry) => {
                 let mut t = self.thread(id)?.clone();
@@ -3615,73 +3918,157 @@ impl Engine {
                 self.save(t, None)?;
             }
             Update::Done(result, sample) => {
-                let reset = run
-                    .limit_reset
-                    .filter(|_| result.is_err() && run.blocked && run.pending.is_none());
+                let stopped = run.stop.is_cancelled();
+                let reset = run.limit_reset.filter(|_| {
+                    !stopped && result.is_err() && run.blocked && run.pending.is_none()
+                });
                 // An unacknowledged promotion must never auto-launch a second copy.
                 let unresolved =
                     run.pause_queue || run.steering.as_ref().is_some_and(|s| s.queued.is_some());
-                self.runs.remove(&id);
-                let success = result.is_ok() && !unresolved;
-                self.finish(
-                    run_id,
-                    id,
+                let resume = !stopped && result.is_ok() && !unresolved;
+                run.pending = None;
+                let notice = if stopped {
+                    let mut notice = Message::new(
+                        id,
+                        Role::Notice,
+                        if run.replied {
+                            "Background work stopped"
+                        } else {
+                            "Turn interrupted"
+                        },
+                    );
+                    // Only Codex waits for the server to record the session
+                    // before sending the prompt. Earlier stops are retryable.
+                    let thread = self.thread(id)?;
+                    if thread.sessions.is_empty()
+                        && self.state.providers.iter().any(|p| {
+                            p.name == thread.selection.provider && p.driver_name() == "Codex"
+                        })
+                    {
+                        notice.interrupted_prompt = Some(run_id);
+                    }
+                    Some(notice)
+                } else {
                     result
                         .err()
-                        .map(|e| Message::new(id, Role::Error, format!("{e:#}"))),
-                    success,
+                        .map(|e| Message::new(id, Role::Error, format!("{e:#}")))
+                };
+                self.runs.get_mut(&id).unwrap().ending = Some(provider::Ending {
+                    notice,
                     reset,
-                )?;
+                    resume,
+                    attempts: 0,
+                });
+                self.try_finish(id)?;
                 // finish() may already have started the next queued prompt.
-                if let Some(sample) = sample
+                if resume
+                    && let Some(sample) = sample
                     && self.may_predict(id)
                     && self.thread(id)?.queue.is_empty()
                 {
                     self.predicting.insert(id, sample.start());
                 }
             }
+            Update::RetryFinish => self.try_finish(id)?,
         }
         Ok(())
     }
-    fn record_session(&mut self, id: Id, session: String) -> Result<()> {
+    // Live provider state can arrive only once. Keep it in the engine during
+    // a transient write failure so finish_turn can persist it on the next try.
+    fn save_progress(&mut self, thread: Thread) -> Result<()> {
+        let result = self.db.commit(&thread, None);
+        self.publish(thread, None);
+        result
+    }
+    fn record_session(&mut self, id: Id, session: String, required: bool) -> Result<()> {
         let mut t = self.thread(id)?.clone();
+        t.resume_through = None;
         if t.sessions.get(&t.selection.provider) != Some(&session) {
             t.context_window = None;
+            t.claude_cost = self
+                .state
+                .providers
+                .iter()
+                .any(|p| p.name == t.selection.provider && p.driver_name() == "Claude")
+                .then(|| (import::usage::native_key("Claude", &session), 0.));
             t.sessions.insert(t.selection.provider.clone(), session);
         }
-        self.save(t, None)
+        if required {
+            self.save(t, None)
+        } else {
+            self.save_progress(t)
+        }
     }
-    fn finish(
-        &mut self,
-        run_id: Id,
-        id: Id,
-        notice: Option<Message>,
-        resume: bool,
-        reset: Option<i64>,
-    ) -> Result<()> {
-        for ((tid, _), m) in &self.partial {
-            if *tid == id {
-                self.db.message(m)?;
+    fn stop_background_rows(&mut self, id: Id) -> Result<()> {
+        let mut changed = Vec::new();
+        for ((thread, _), message) in &mut self.partial {
+            if *thread == id
+                && message.activity_kind == Some(ActivityKind::Background)
+                && message.activity_status == Some(ActivityStatus::Pending)
+            {
+                message.mark_interrupted();
+                let _ = self.events.send(Event::Message(message.clone()));
+                changed.push(message.clone());
             }
         }
-        self.partial.retain(|(tid, _), _| *tid != id);
-        self.db.discard_baseline(run_id)?;
+        self.db.save_threads(&[], &changed)
+    }
+    fn try_finish(&mut self, id: Id) -> Result<()> {
+        let Err(error) = self.finish(id) else {
+            return Ok(());
+        };
+        let Some(run) = self.runs.get_mut(&id) else {
+            return Err(error);
+        };
+        let Some(ending) = &mut run.ending else {
+            return Err(error);
+        };
+        let run_id = run.id;
+        let updates = self.updates.clone();
+        let delay = 1_u64 << ending.attempts.min(4);
+        ending.attempts = ending.attempts.saturating_add(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            let _ = updates.send((run_id, Update::RetryFinish)).await;
+        });
+        if ending.attempts == 1 {
+            return Err(error.context("Could not save the completed turn. Retrying automatically. Queued messages will wait."));
+        }
+        Ok(())
+    }
+    fn finish(&mut self, id: Id) -> Result<()> {
+        let run = self.runs.get(&id).context("No active turn")?;
+        let run_id = run.id;
+        let ending = run.ending.as_ref().context("The turn has not ended")?;
+        let notice = ending.notice.clone();
+        let reset = ending.reset;
+        let resume = !self.shutting_down && (ending.resume || run.stop.is_cancelled());
         let mut t = self.thread(id)?.clone();
         // Publish the end of a turn without reporting an unanswered question as
         // answered. Clients use this distinction to recover unfinished forms.
         t.running = false;
+        t.background_only = false;
         t.active_turn = None;
         t.startup_retry = notice
             .as_ref()
             .filter(|m| m.interrupted_prompt.is_some())
             .map(|m| m.id);
         t.has_completed_run = Some(
-            notice
-                .as_ref()
-                .is_none_or(|m| !matches!(m.role, Role::Notice)),
+            run.replied
+                || notice
+                    .as_ref()
+                    .is_none_or(|m| !matches!(m.role, Role::Notice)),
         );
-        t.unread = Some(t.has_completed_run == Some(true) && !t.side_chat);
+        if !run.replied || notice.is_some() {
+            t.unread =
+                Some(t.has_completed_run == Some(true) && !t.side_chat && !run.stop.is_cancelled());
+        }
         if notice.is_some() {
+            t.last_error = Some(
+                notice
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.role, Role::Error)),
+            );
             t.prompt_cache_expires = None;
             t.pause_active_goal();
         }
@@ -3699,25 +4086,75 @@ impl Engine {
             self.arm_recovery(&mut t, reset);
         }
         let failure = notice.as_ref().map(|m| m.text.clone());
-        let queued = !t.queue.is_empty();
+        let next = run.dispatching.or_else(|| {
+            t.queue
+                .iter()
+                .find(|p| !run.paused.contains(&p.id))
+                .map(|p| p.id)
+        });
+        let handoff = resume && next.is_some() && run.parked.is_some();
+        for message in self.partial.values_mut().filter(|m| {
+            m.thread == id
+                && m.activity_status == Some(ActivityStatus::Pending)
+                && !(handoff && m.activity_kind == Some(ActivityKind::Background))
+        }) {
+            message.mark_interrupted();
+            let _ = self.events.send(Event::Message(message.clone()));
+        }
         workspace::invalidate_repo_cache(&t.cwd);
-        self.save(t, notice)?;
-        self.emit(Event::TurnEnded(run_id, failure));
+        self.db.finish_turn(
+            &mut t,
+            run_id,
+            self.partial.values().filter(|m| m.thread == id),
+            notice.as_ref(),
+            run.checkpoint.as_ref(),
+            run.native_point,
+        )?;
+        self.partial.retain(|(tid, _), m| {
+            *tid != id
+                || handoff
+                    && m.activity_kind == Some(ActivityKind::Background)
+                    && m.activity_status == Some(ActivityStatus::Pending)
+        });
+        let mut run = self.runs.remove(&id).unwrap();
+        self.publish(t, notice);
+        run.finished.cancel();
+        if !run.replied {
+            self.emit(Event::TurnEnded(run_id, failure));
+        }
         if completed_task && let Err(err) = self.deliver_delegation(id) {
             self.emit(Event::Error(format!(
                 "Could not notify the parent thread. {err:#}"
             )));
         }
-        if queued {
-            if resume && self.edit(id, Edit::ResumeQueue).is_ok() {
-                return Ok(());
+        let mut started = false;
+        if resume && let Some(key) = next {
+            let mut thread = self.thread(id)?.clone();
+            if let Some(index) = thread.queue.iter().position(|p| p.id == key) {
+                let prompt = thread.queue.remove(index);
+                match self.start_turn(thread, prompt, None, false, None, run.parked.take()) {
+                    Ok(()) => started = true,
+                    Err(error) => {
+                        self.emit(Event::Error(format!(
+                            "Could not start the queued message. {error:#}"
+                        )));
+                        if handoff {
+                            self.stop_background_rows(id)?;
+                        }
+                    }
+                }
             }
-            for prompt in &self.thread(id)?.queue {
+        }
+        for prompt in &self.thread(id)?.queue {
+            if !started || run.paused.contains(&prompt.id) && run.stop.is_cancelled() {
                 self.emit(Event::TurnEnded(
                     prompt.id,
                     Some("Queue paused. Resume it in the thread.".into()),
                 ));
             }
+        }
+        if started && let Some(next) = self.runs.get_mut(&id) {
+            next.paused = run.paused;
         }
         Ok(())
     }

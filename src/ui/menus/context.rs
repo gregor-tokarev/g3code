@@ -230,7 +230,10 @@ impl Workspace {
             | Act::Request(Request::Edit(id, Edit::Organize(Section::Archived, _))) => id,
             _ => return true,
         };
-        self.state.threads.iter().any(|t| t.id == id && !t.running)
+        self.state
+            .threads
+            .iter()
+            .any(|t| t.id == id && !t.has_live_provider())
     }
 
     pub(in crate::ui) fn focus_first_thread_option(&mut self, menu: Menu, cx: &App) {

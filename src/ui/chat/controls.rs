@@ -233,7 +233,7 @@ impl Render for ComposerTextareaView {
 
 impl Workspace {
     fn has_live_work(&self, thread: &api::Thread) -> bool {
-        thread.running
+        thread.has_live_provider()
             || self.setting_up.contains_key(&thread.id)
             || self
                 .state
@@ -1466,6 +1466,8 @@ impl Workspace {
                 rgb(0xe33c44),
                 "square",
             )
+        } else if stop && thread.background_only {
+            (Act::Stop, "Stop background work", rgb(0xe33c44), "square")
         } else if stop {
             (Act::Stop, "Stop", rgb(0xe33c44), "square")
         } else if command.is_none()
@@ -1557,7 +1559,11 @@ impl Workspace {
         }
         if stop {
             button = button
-                .aria_label("Stop generation")
+                .aria_label(if thread.background_only {
+                    "Stop background work"
+                } else {
+                    "Stop generation"
+                })
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(div().size(px(8.)).rounded(px(1.)).bg(rgb(0xffffff)));
         } else {

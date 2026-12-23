@@ -3,8 +3,79 @@
 use super::*;
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::{io::AsyncWriteExt, process::Command as Process};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+
+// Sending and cutting over to a new transport must be mutually exclusive.
+// A command with unknown delivery must never be replayed on reconnect.
+#[derive(Clone, Default)]
+pub(super) struct Gate(Arc<Mutex<State>>);
+
+#[derive(Default, PartialEq)]
+pub(super) enum State {
+    #[default]
+    Online,
+    Retrying,
+    Closed(String),
+}
+
+impl Gate {
+    pub(super) fn online(&self) -> Result<MutexGuard<'_, State>> {
+        let state = self.0.lock().unwrap();
+        ensure!(
+            *state == State::Online,
+            "SSH disconnected. Wait for the host to reconnect."
+        );
+        Ok(state)
+    }
+
+    pub(super) fn close(&self, reason: String) {
+        *self.0.lock().unwrap() = State::Closed(reason);
+    }
+
+    pub(super) fn failure(&self) -> Option<String> {
+        match &*self.0.lock().unwrap() {
+            State::Closed(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn retrying(&self) -> bool {
+        *self.0.lock().unwrap() == State::Retrying
+    }
+}
+
+pub(super) fn check_version(state: &g3_server::Snapshot) -> Result<()> {
+    // Version zero is the earlier desktop protocol. New optional commands
+    // have capability flags. A patch release needn't interrupt scheduled work.
+    ensure!(
+        matches!(state.local_protocol, 0 | g3_server::LOCAL_PROTOCOL_VERSION),
+        "G3 Code {} on this host uses an incompatible protocol. Update G3 Code on both devices and reconnect.",
+        state.server_version
+    );
+    Ok(())
+}
+
+fn permanent(error: &anyhow::Error) -> bool {
+    let reason = format!("{error:#}").to_lowercase();
+    [
+        "permission denied",
+        "authentication failed",
+        "too many authentication failures",
+        "host key verification failed",
+        "remote host identification has changed",
+        "host key has changed",
+        "no matching host key",
+        "no supported authentication methods",
+        "bad configuration option",
+        "needs linux or apple silicon",
+        "database disk image is malformed",
+        "unsafe server directory",
+    ]
+    .iter()
+    .any(|pattern| reason.contains(pattern))
+}
 
 fn command(target: &Endpoint) -> Process {
     let Endpoint::Ssh {
@@ -27,6 +98,10 @@ fn command(target: &Endpoint) -> Process {
             "StrictHostKeyChecking=yes",
             "-o",
             "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
         ]);
     if !username.is_empty() {
         ssh.arg("-l").arg(username);
@@ -149,45 +224,169 @@ mv -f "$tmp" {path}"#
     Ok(format!("exec sh -c {}", shlex::try_quote(&start)?))
 }
 
-pub(super) async fn connect(
-    target: Endpoint,
-    requests: Receiver<Command>,
-    events: Sender<Reply>,
-) -> Result<()> {
-    let run = prepare(&target).await?;
-    let mut child = command(&target)
+struct Tunnel {
+    _child: tokio::process::Child,
+    outgoing: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+    incoming: FramedRead<tokio::process::ChildStdout, LinesCodec>,
+    diagnostic: tokio::task::JoinHandle<String>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.diagnostic.abort();
+    }
+}
+
+async fn open(target: &Endpoint) -> Result<Tunnel> {
+    let run = prepare(target).await?;
+    let mut child = command(target)
         .arg(run)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut outgoing = FramedWrite::new(child.stdin.take().unwrap(), LinesCodec::new());
-    let mut incoming = FramedRead::new(
+    let outgoing = FramedWrite::new(child.stdin.take().unwrap(), LinesCodec::new());
+    let incoming = FramedRead::new(
         child.stdout.take().unwrap(),
         LinesCodec::new_with_max_length(64 << 20),
     );
     let mut stderr = child.stderr.take().unwrap();
     let diagnostic = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
-        let mut buf = [0; 2048];
-        let n = stderr.read(&mut buf).await.unwrap_or(0);
+        let mut buf = Vec::new();
+        let _ = (&mut stderr).take(8192).read_to_end(&mut buf).await;
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        String::from_utf8_lossy(&buf[..n]).trim().to_owned()
+        String::from_utf8_lossy(&buf).trim().to_owned()
     });
-    loop {
-        tokio::select! {
-            req = requests.recv() => {
-                let Ok(cmd) = req else {return Ok(())};
-                outgoing.send(serde_json::to_string(&cmd)?).await?;
-            }
-            line = incoming.next() => {
-                let Some(line) = line else {
-                    let reason = tokio::time::timeout(Duration::from_secs(1), diagnostic)
-                        .await.ok().and_then(Result::ok).unwrap_or_default();
-                    bail!("The SSH server stopped. {reason}")
-                };
-                events.send(serde_json::from_str(&line?)?).await?;
+    Ok(Tunnel {
+        _child: child,
+        outgoing,
+        incoming,
+        diagnostic,
+    })
+}
+
+impl Tunnel {
+    async fn receive(&mut self) -> Result<Reply> {
+        let Some(line) = self.incoming.next().await else {
+            let reason = tokio::time::timeout(Duration::from_secs(1), &mut self.diagnostic)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            bail!("The SSH connection closed. {reason}")
+        };
+        Ok(serde_json::from_str(&line?)?)
+    }
+
+    async fn relay(&mut self, requests: &Receiver<Command>, events: &Sender<Reply>) -> Result<()> {
+        loop {
+            tokio::select! {
+                req = requests.recv() => {
+                    let Ok(cmd) = req else {return Ok(())};
+                    self.outgoing.send(serde_json::to_string(&cmd)?).await?;
+                }
+                reply = self.receive() => {
+                    let reply = reply?;
+                    events.send(reply).await?;
+                }
             }
         }
+    }
+}
+
+async fn reopen(target: &Endpoint) -> Result<(Tunnel, Event)> {
+    let mut tunnel = open(target).await?;
+    tunnel
+        .outgoing
+        .send(serde_json::to_string(&Command {
+            serial: 0,
+            request: Request::Snapshot,
+        })?)
+        .await?;
+    loop {
+        let reply = tunnel.receive().await?;
+        if reply.serial == Some(0) {
+            return Ok((tunnel, reply.event));
+        }
+    }
+}
+
+pub(super) async fn connect(
+    target: Endpoint,
+    requests: Receiver<Command>,
+    events: Sender<Reply>,
+    gate: Gate,
+) -> Result<()> {
+    // Confirm the host before allowing even the first queued command through.
+    let (mut tunnel, initial) = reopen(&target).await?;
+    let expected = match initial {
+        Event::Resync(state, _) | Event::Snapshot(state) => {
+            check_version(&state)?;
+            ensure!(
+                !state.environment_id.is_nil() && state.client_scopes.is_none(),
+                "Invalid SSH workspace."
+            );
+            state.environment_id
+        }
+        _ => bail!("The SSH host did not return a workspace."),
+    };
+    loop {
+        let Err(error) = tunnel.relay(&requests, &events).await else {
+            return Ok(());
+        };
+        if permanent(&error) {
+            return Err(error);
+        }
+        drop(tunnel);
+        *gate.0.lock().unwrap() = State::Retrying;
+        while requests.try_recv().is_ok() {}
+        events
+            .send(Reply {
+                serial: None,
+                event: Event::Disconnected(format!("{error:#}")),
+            })
+            .await?;
+        let mut delay = 1;
+        let (fresh, event) = loop {
+            // No sender can enqueue an operation while the gate is shut.
+            // Closing the host in Settings also cancels an in-flight retry.
+            let attempt = tokio::select! {
+                _ = requests.recv() => return Ok(()),
+                result = async {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    tokio::time::timeout(Duration::from_secs(90), reopen(&target)).await
+                } => result,
+            };
+            match attempt {
+                Ok(Ok(connection)) => break connection,
+                Ok(Err(error)) if permanent(&error) => return Err(error),
+                _ => {}
+            }
+            delay = (delay * 2).min(30);
+        };
+        let (state, questions) = match event {
+            Event::Resync(state, questions) => (state, questions),
+            Event::Snapshot(state) => {
+                check_version(&state)?;
+                bail!(
+                    "This host cannot recover pending questions automatically. Update the host and reconnect."
+                )
+            }
+            _ => bail!("The SSH host did not return a workspace."),
+        };
+        check_version(&state)?;
+        ensure!(
+            state.environment_id == expected && state.client_scopes.is_none(),
+            "The SSH host points to a different workspace. Check the host before reconnecting."
+        );
+        tunnel = fresh;
+        *gate.0.lock().unwrap() = State::Online;
+        events
+            .send(Reply {
+                serial: None,
+                event: Event::Resync(state, questions),
+            })
+            .await?;
     }
 }

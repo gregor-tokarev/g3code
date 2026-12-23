@@ -2287,7 +2287,7 @@ impl Workspace {
                     "Checking for changes…".into()
                 } else if self.current().is_some_and(|t| t.unsent) {
                     "Changes will appear here when the first turn starts.".into()
-                } else if self.current().is_some_and(|t| t.running) {
+                } else if self.current().is_some_and(|t| t.has_live_provider()) {
                     if self.state.live_turn_diff {
                         "No changes yet in this turn.".into()
                     } else {

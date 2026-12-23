@@ -140,6 +140,7 @@ async fn handle(
 #[derive(Default)]
 pub(crate) struct Session {
     pub(super) entries: Vec<Entry>,
+    configured: bool,
     // Owned by this provider turn. Keep it out of the user's MCP registry,
     // discovery, probes, and the user's gateway revocation domain.
     orchestration: Option<Entry>,
@@ -154,12 +155,20 @@ impl Drop for Session {
 }
 
 impl Session {
+    // A running Codex process retains its initial MCP configuration. A
+    // registry change cancels the original relay, even when edits are later
+    // undone. Never reuse it for a new turn after that cancellation.
+    pub(crate) fn current(&self, prepared: &Option<Prepared>) -> bool {
+        self.configured == prepared.is_some() && !self.revoke.is_cancelled()
+    }
+
     pub(crate) async fn open(prepared: Option<Prepared>) -> Result<Self> {
         let Some(Prepared { entries, revoke }) = prepared else {
             return Ok(Self::default());
         };
         let mut targets = BTreeMap::new();
         let mut result = Self::default();
+        result.configured = true;
         result.revoke = revoke.clone();
         let mut listener = None;
         for config in entries {
@@ -274,17 +283,28 @@ impl Session {
             params["config"][format!("mcp_servers.{}", e.name)] = server;
         }
     }
-    pub(crate) fn claude(&mut self, cmd: &mut Command) -> Result<()> {
-        let servers = self
-            .visible()
+    pub(crate) fn claude_servers(&self) -> BTreeMap<&String, Value> {
+        self.visible()
             .map(|e| (&e.name, Self::agent(e, true)))
-            .collect::<BTreeMap<_, _>>();
+            .collect()
+    }
+    #[cfg(unix)]
+    pub(crate) fn claude_config_path(&self) -> Option<std::path::PathBuf> {
+        self.claude_config
+            .as_ref()
+            .map(|file| file.path().to_owned())
+    }
+    pub(crate) fn claude(&mut self, cmd: &mut Command) -> Result<()> {
+        let servers = self.claude_servers();
         if servers.is_empty() {
             return Ok(());
         }
         // Never put credential values on argv. Keep this 0600 file alive with
         // the process, including when Claude needs to reopen it.
-        let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+        let mut file = tempfile::Builder::new()
+            .prefix("g3-claude-")
+            .suffix(".json")
+            .tempfile()?;
         serde_json::to_writer(&mut file, &json!({"mcpServers":servers}))?;
         file.flush()?;
         cmd.arg("--mcp-config").arg(file.path());

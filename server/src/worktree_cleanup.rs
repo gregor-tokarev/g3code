@@ -233,7 +233,7 @@ impl Record {
             || t.project != project
             || t.cwd != *root
             || t.unsent
-            || t.running
+            || t.has_live_provider()
             || !t.queue.is_empty()
             || !t.draft.is_empty()
             || !t.draft_files.is_empty()

@@ -118,7 +118,14 @@ pub async fn handle(server: Server, msg: Value, read_only: bool) -> Value {
 }
 
 fn meta(t: &Thread, options: &Options) -> Value {
-    let mut result = json!({"threadId":t.id,"title":t.title,"projectId":t.project,"section":t.section,"status":if t.running{"running"}else{"idle"},"updatedAt":t.updated,"provider":t.selection.provider,"model":t.selection.model});
+    let status = if t.running {
+        "running"
+    } else if t.background_only {
+        "background"
+    } else {
+        "idle"
+    };
+    let mut result = json!({"threadId":t.id,"title":t.title,"projectId":t.project,"section":t.section,"status":status,"updatedAt":t.updated,"provider":t.selection.provider,"model":t.selection.model});
     if options.thread_groups_enabled()
         && let Some(group) = &t.group
     {
@@ -356,7 +363,13 @@ pub(crate) async fn local(
                         if let Some(q) = e.runs.get(&id).and_then(|r| r.pending.as_ref()) {
                             return Ok(json!({"thread":meta(t, &e.state.options),"question":q}));
                         }
-                        if !t.running {
+                        // A newly queued message can be waiting for the previous
+                        // turn's background process to finish saving its reply.
+                        let handing_off = e
+                            .runs
+                            .get(&id)
+                            .is_some_and(|r| r.dispatching.is_some() || r.followup(t).is_some());
+                        if !t.running && !handing_off {
                             return Ok(json!({"thread":meta(t, &e.state.options)}));
                         }
                     }

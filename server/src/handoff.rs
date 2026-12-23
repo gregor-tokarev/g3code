@@ -1,6 +1,15 @@
 //! Portable transcripts for new sessions and explicit side-chat references.
 //! Omit activity logs, questions, attachments, and private reasoning.
-use crate::{Message, Role};
+use crate::{Id, Message, Role};
+
+/// Recorded from provider events, never accepted from a client or import.
+#[derive(Clone, Copy)]
+pub(crate) struct Point {
+    pub session: Id,
+    pub through: Id,
+}
+
+pub(crate) const SHORTENED: &str = "G3 couldn't reopen the original session here. The agent has a shortened copy of the chat without tool results.";
 
 fn truncate(text: &str, budget: usize) -> &str {
     &text[..text.floor_char_boundary(budget.min(text.len()))]

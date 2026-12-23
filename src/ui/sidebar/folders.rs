@@ -57,9 +57,9 @@ impl ProjectFolder<'_> {
                 let thread = card.thread;
                 if owner.questions.contains_key(&thread.id) {
                     Some(0)
-                } else if thread.last_error == Some(true) && !thread.running {
+                } else if thread.last_error == Some(true) && !thread.has_live_provider() {
                     Some(1)
-                } else if thread.running || owner.setting_up.contains_key(&thread.id) {
+                } else if thread.has_live_provider() || owner.setting_up.contains_key(&thread.id) {
                     Some(2)
                 } else if owner.thread_unread(thread) {
                     Some(3)

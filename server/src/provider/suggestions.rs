@@ -1,12 +1,10 @@
 //! The provider predicts a follow-up only after a user turn has succeeded. Keep
 //! the live stream long enough to sample without delaying turn completion.
 use super::*;
-use tokio::process::Child;
 
 const PREDICT: &str = "Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing.";
 
 pub(crate) struct Sample {
-    child: Child,
     session: Session,
 }
 
@@ -22,8 +20,8 @@ impl Drop for Pending {
 }
 
 impl Sample {
-    pub(super) fn new(child: Child, session: Session) -> Self {
-        Self { child, session }
+    pub(super) fn new(session: Session) -> Self {
+        Self { session }
     }
     pub(crate) fn start(mut self) -> Pending {
         let run = self.session.run_id;
@@ -37,7 +35,6 @@ impl Sample {
                 .session
                 .emit(Update::Suggestion(self.session.thread.id, text))
                 .await;
-            let _ = self.child.kill().await;
         });
         Pending { run, task }
     }

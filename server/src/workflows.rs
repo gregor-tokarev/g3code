@@ -82,6 +82,18 @@ fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
 }
 
 impl State {
+    #[cfg(unix)]
+    pub(crate) fn has_live_work(&self) -> bool {
+        !self.workers.is_empty()
+            || self.durable.runs.iter().any(|r| {
+                matches!(r.status.as_str(), "queued" | "running") || r.open() && r.wake.is_some()
+            })
+            || self
+                .files
+                .values()
+                .any(|f| f.definitions.iter().any(|d| !d.triggers.is_empty()))
+    }
+
     pub(super) fn new(root: &Path) -> Self {
         let journal = root.join("workflow-runs.json");
         let mut durable = Journal::default();
