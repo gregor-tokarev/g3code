@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -127,6 +127,7 @@ fn tools(can_read: bool) -> Value {
 struct Turn {
     id: Id,
     readable_threads: Vec<ThreadReference>,
+    cached_catalog: bool,
     authorization: String,
     events: mpsc::Sender<(Id, Update)>,
     revoke: CancellationToken,
@@ -211,7 +212,9 @@ impl Turn {
                 json!({"protocolVersion":version,"serverInfo":{"name":"g3-subagents","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools":tools(!self.readable_threads.is_empty())}),
+            // Codex caches the catalog across turns in the same process.
+            // Authorization always checks the current prompt in call().
+            "tools/list" => json!({"tools":tools(self.cached_catalog || !self.readable_threads.is_empty())}),
             "tools/call" => match self.call(params).await {
                 Ok(v) => json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false}),
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
@@ -222,7 +225,12 @@ impl Turn {
     }
 }
 
-async fn dispatch(State(turn): State<Arc<Turn>>, req: Request) -> Result<Response, StatusCode> {
+type Slot = Arc<Mutex<Weak<Turn>>>;
+
+async fn dispatch(State(slot): State<Slot>, req: Request) -> Result<Response, StatusCode> {
+    // Bind before reading any bytes. A request in flight at a hand-off
+    // must never be evaluated using the next message's permissions.
+    let turn = slot.lock().unwrap().upgrade().ok_or(StatusCode::GONE)?;
     tokio::select! {
         biased;
         _ = turn.revoke.cancelled() => Err(StatusCode::GONE),
@@ -230,32 +238,61 @@ async fn dispatch(State(turn): State<Arc<Turn>>, req: Request) -> Result<Respons
     }
 }
 
-/// Dropping the guard also disables requests on already accepted connections.
-/// Its lifetime ends before next-prompt prediction, even on interruption.
-pub(super) async fn serve(
-    tools: &mut crate::gateway::Session,
-    prompt: &Prompt,
-    events: mpsc::Sender<(Id, Update)>,
-) -> Result<(DropGuard, String)> {
+// Only the listening socket and its private transport credential belong
+// to the process. A parked process has no active grant.
+pub(super) struct Bridge {
+    slot: Slot,
+    pub(super) secret: String,
+    _listener: DropGuard,
+}
+
+pub(super) struct Grant(Arc<Turn>);
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.0.revoke.cancel();
+    }
+}
+
+impl Bridge {
+    pub(super) fn grant(
+        &self,
+        prompt: &Prompt,
+        events: mpsc::Sender<(Id, Update)>,
+        cached_catalog: bool,
+    ) -> Grant {
+        let turn = Arc::new(Turn {
+            id: prompt.id,
+            readable_threads: prompt.readable_threads.clone(),
+            cached_catalog,
+            authorization: format!("Bearer {}", self.secret),
+            events,
+            revoke: CancellationToken::new(),
+        });
+        let mut slot = self.slot.lock().unwrap();
+        if let Some(previous) = slot.upgrade() {
+            previous.revoke.cancel();
+        }
+        *slot = Arc::downgrade(&turn);
+        Grant(turn)
+    }
+}
+
+pub(super) async fn serve(tools: &mut crate::gateway::Session) -> Result<Bridge> {
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let secret = format!("{}{}", Id::new_v4().simple(), Id::new_v4().simple());
-    let authorization = format!("Bearer {secret}");
     tools.set_orchestration(
         format!("http://{}/mcp", socket.local_addr()?),
-        authorization.clone(),
+        format!("Bearer {secret}"),
     );
     let revoke = CancellationToken::new();
-    let guard = revoke.clone().drop_guard();
-    let state = Arc::new(Turn {
-        id: prompt.id,
-        readable_threads: prompt.readable_threads.clone(),
-        authorization,
-        events,
-        revoke: revoke.clone(),
-    });
-    let router = Router::new()
-        .route("/mcp", post(dispatch))
-        .with_state(state);
+    let slot = Slot::default();
+    let bridge = Bridge {
+        slot: slot.clone(),
+        secret,
+        _listener: revoke.clone().drop_guard(),
+    };
+    let router = Router::new().route("/mcp", post(dispatch)).with_state(slot);
     tokio::spawn(async move {
         tokio::select! {
             biased;
@@ -263,5 +300,5 @@ pub(super) async fn serve(
             _ = axum::serve(socket, router) => (),
         }
     });
-    Ok((guard, secret))
+    Ok(bridge)
 }

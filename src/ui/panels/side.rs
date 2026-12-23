@@ -723,9 +723,8 @@ impl Workspace {
         }
         let files = self.attachments.get(&id).cloned().unwrap_or_default();
         if text.trim().is_empty() && files.is_empty() {
-            if t.running {
-                self.request(Request::Interrupt(id))
-            }
+            // Enter in an empty composer must not stop work. The explicit
+            // button handles interruption, just as in the main chat.
             return;
         }
         let trimmed = text.trim();
@@ -1395,7 +1394,8 @@ impl Workspace {
                 composer = composer.pt(px(6.));
             }
         }
-        let stop = t.running && empty;
+        let question = t.delegation.is_none() && self.questions.contains_key(&id);
+        let stop = !question && t.has_live_provider() && empty;
         let submitting = self.submissions.values().any(|s| s.0 == id);
         let enabled = !self.disconnected
             && (!submitting || !empty)
@@ -1424,7 +1424,11 @@ impl Workspace {
                         .child(div().min_w_0().truncate().child("Open provider settings")),
                 )
             });
-        let action = if stop {
+        let action = if question {
+            "Open question"
+        } else if stop && t.background_only {
+            "Stop background work"
+        } else if stop {
             "Stop"
         } else if t.running {
             "Queue"
@@ -1455,7 +1459,9 @@ impl Workspace {
             })
             .when(!stop, |s| {
                 s.child(
-                    if t.running {
+                    if question {
+                        icon("arrow-up-right")
+                    } else if t.running {
                         icon("list-plus")
                     } else {
                         send_arrow()
@@ -1470,7 +1476,13 @@ impl Workspace {
             .when(enabled, |s| {
                 s.cursor_pointer()
                     .hover(|s| s.opacity(0.85))
-                    .on_click(cx.listener(|this, _, w, cx| this.send_side(w, cx)))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if stop {
+                            this.request(Request::Interrupt(id));
+                        } else {
+                            this.send_side(w, cx);
+                        }
+                    }))
             })
             .map(|s| crate::ui::chat::action_hint(s, self.tr(action)));
         composer = if resting {

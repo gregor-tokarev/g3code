@@ -2,7 +2,7 @@ use super::*;
 use std::path::Path;
 use std::sync::Weak;
 use std::time::Instant;
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 /// All the worktrees in one multi-model send share a single Git result.
 /// This value is never supplied by a client.
@@ -14,9 +14,10 @@ pub(crate) struct Setup {
     pub(super) batch_base: Option<BatchBase>,
     server: Weak<Mutex<Engine>>,
     tx: broadcast::Sender<Event>,
-    cancelled: watch::Sender<bool>,
+    pub(super) cancelled: CancellationToken,
     name: Option<tokio::task::JoinHandle<Result<String>>>,
     naming: Naming,
+    pub(super) temporary_branch: Option<String>,
     fallback: String,
     thread: Id,
     prompt: Id,
@@ -28,7 +29,7 @@ pub(crate) struct Setup {
 
 impl Setup {
     pub fn start(server: &Server, thread: Id, prompt: Id) -> Result<Self> {
-        let (cancelled, _) = watch::channel(false);
+        let cancelled = server.workspace_stop.child_token();
         {
             let mut e = server.inner.lock().unwrap();
             ensure!(
@@ -44,6 +45,7 @@ impl Setup {
             cancelled,
             name: None,
             naming: Naming::Semantic,
+            temporary_branch: None,
             fallback: String::new(),
             thread,
             prompt,
@@ -57,7 +59,7 @@ impl Setup {
     }
     pub fn check(&self) -> Result<()> {
         ensure!(
-            !*self.cancelled.borrow(),
+            !self.cancelled.is_cancelled(),
             "Worktree setup cancelled. Your message was not sent."
         );
         Ok(())
@@ -90,7 +92,7 @@ impl Setup {
             .get(&thread)
             .context("Worktree setup has already finished.")?;
         ensure!(*id == prompt, "This request has already finished.");
-        cancelled.send_replace(true);
+        cancelled.cancel();
         Ok(())
     }
 }
@@ -168,16 +170,16 @@ impl Setup {
             Naming::Static(prefix) => format!("{prefix}/{token}"),
             _ => format!("g3/{token}"),
         };
+        self.temporary_branch = Some(branch.clone());
         Ok(())
     }
 
     fn generated_name(&mut self) -> Option<String> {
         let task = self.name.as_mut()?;
-        let mut cancelled = self.cancelled.subscribe();
         let value = tokio::runtime::Handle::current().block_on(async {
             tokio::select! {
                 result = task => result.ok()?.ok(),
-                _ = cancelled.wait_for(|cancel| *cancel) => None,
+                _ = self.cancelled.cancelled() => None,
             }
         })?;
         if matches!(self.naming, Naming::Custom) {

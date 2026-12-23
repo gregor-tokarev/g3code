@@ -99,7 +99,9 @@ fn prevent_idle() -> oneshot::Sender<()> {
 impl Workspace {
     pub(in crate::ui) fn maintain(&mut self, window: &Window) {
         let local = !self.client.remote && !self.disconnected;
-        if local && self.pref_on("keep-awake", true) && self.state.threads.iter().any(|t| t.running)
+        if local
+            && self.pref_on("keep-awake", true)
+            && self.state.threads.iter().any(|t| t.has_live_provider())
         {
             self.preferences
                 .maintenance
@@ -423,7 +425,7 @@ impl Workspace {
         let awake = if running.is_some_and(oneshot::Sender::is_closed) {
             "The computer could not be kept awake. Check your system power settings, then turn this off and on to retry."
         } else {
-            "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep."
+            "Prevent idle sleep during local agent work, including background commands. A development server can keep the computer awake until you stop it. Closing a laptop lid still puts it to sleep."
         };
         let remote = "This setting is only available on an embedded local server.";
         let profile = self.preference("background-activity", "Balanced");

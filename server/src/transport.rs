@@ -17,6 +17,7 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, path::PathBuf};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
@@ -134,6 +135,22 @@ async fn upgrade(
     response
 }
 
+/// Standalone hosts and detached SSH workers both need time to interrupt
+/// providers before Tokio shuts down.
+pub async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 /// Keep slow file and Git requests ordered on their own bounded queue. The
 /// request loop remains available for agent control and live notifications.
 pub struct Connection {
@@ -143,6 +160,10 @@ pub struct Connection {
     work: mpsc::Sender<(Command, std::path::PathBuf)>,
     replies: mpsc::Receiver<Reply>,
     pending: tokio::task::JoinSet<Reply>,
+    checkouts: tokio::task::JoinSet<Reply>,
+    outstanding: HashMap<u64, (PathBuf, bool)>,
+    tails: HashMap<PathBuf, tokio::sync::oneshot::Receiver<()>>,
+    git: HashMap<u64, tokio_util::sync::CancellationToken>,
 }
 
 impl Connection {
@@ -193,6 +214,10 @@ impl Connection {
             work,
             replies,
             pending: tokio::task::JoinSet::new(),
+            checkouts: Default::default(),
+            outstanding: Default::default(),
+            tails: Default::default(),
+            git: Default::default(),
         }
     }
 
@@ -210,6 +235,25 @@ impl Connection {
             {
                 Err(anyhow::anyhow!("Too many pending requests"))
             }
+            Request::Interrupt(id) => {
+                // Initiate Stop in wire order. Only the wait for process
+                // cleanup is asynchronous, independent of the slow RPC cap.
+                match self.server.begin_interrupt(*id) {
+                    Ok(wait) => {
+                        self.pending
+                            .spawn(async move { Reply::result(serial, wait.await) });
+                        return None;
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Request::CancelGit(key) => match self.git.get(key) {
+                Some(stop) => {
+                    stop.cancel();
+                    Ok(Event::Ok)
+                }
+                None => Err(anyhow::anyhow!("This Git operation has already finished.")),
+            },
             Request::Steer(..)
             | Request::SteerQueued(..)
             | Request::SearchMessages(_)
@@ -266,15 +310,88 @@ impl Connection {
             | Request::ProjectFile(id, ..)
             | Request::SubmitModels(id, ..)
             | Request::SubmitInWorktree(id, ..) => {
-                let engine = self.server.inner.lock().unwrap();
-                match engine.thread(*id) {
-                    Err(e) => Err(e),
-                    Ok(t) => match self.work.try_send((command, t.cwd.clone())) {
-                        Ok(()) => return None,
-                        Err(_) => Err(anyhow::anyhow!(
+                let cwd = self
+                    .server
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .thread(*id)
+                    .map(|t| t.cwd.clone());
+                let read = match &command.request {
+                    Request::Workspace(_, action) => action.concurrent_read(),
+                    Request::DesktopRead(..)
+                    | Request::DesktopTree(..)
+                    | Request::ProjectFile(..) => true,
+                    _ => false,
+                };
+                match cwd {
+                    Err(error) => Err(error),
+                    Ok(path)
+                        if self.checkouts.len() >= 128
+                            || self
+                                .outstanding
+                                .values()
+                                .filter(|(p, plain)| *p == path && *plain == read)
+                                .count()
+                                >= 16 =>
+                    {
+                        Err(anyhow::anyhow!(
                             "Workspace queue full. Retry when the current operation finishes."
-                        )),
-                    },
+                        ))
+                    }
+                    Ok(_) if self.outstanding.contains_key(&serial) => {
+                        Err(anyhow::anyhow!("Duplicate workspace request."))
+                    }
+                    Ok(path) => {
+                        // Keep writes ordered. A long hook must not hold up
+                        // file browsing or review, even in the same checkout.
+                        self.tails.retain(|_, tail| {
+                            matches!(
+                                tail.try_recv(),
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            )
+                        });
+                        let (done, tail) = tokio::sync::oneshot::channel();
+                        self.outstanding.insert(serial, (path.clone(), read));
+                        let previous = (!read)
+                            .then(|| self.tails.insert(path.clone(), tail))
+                            .flatten();
+                        let mut server = self.server.clone();
+                        server.workspace_stop = server.workspace_stop.child_token();
+                        let git = matches!(&command.request, Request::Workspace(_, a) if a.writes_git())
+                            || matches!(
+                                &command.request,
+                                Request::SubmitInWorktree(..) | Request::SubmitModels(..)
+                            );
+                        if git {
+                            self.git.insert(serial, server.workspace_stop.clone());
+                        }
+                        // A connection only owns the reply. In particular,
+                        // disconnecting after claim_batch must not abandon
+                        // the remaining prompts with an already cleared draft.
+                        let job = async move {
+                            if let Some(previous) = previous {
+                                let _ = previous.await;
+                            }
+                            let result = if server.workspace_stop.is_cancelled() {
+                                Err(anyhow::anyhow!("Workspace operation cancelled."))
+                            } else {
+                                server.request_at(command.request, Some(path)).await
+                            };
+                            let _ = done.send(());
+                            Reply::result(serial, result)
+                        };
+                        let job = if git {
+                            self.server.git_jobs.spawn(job)
+                        } else {
+                            tokio::spawn(job)
+                        };
+                        self.checkouts.spawn(async move {
+                            job.await
+                                .unwrap_or_else(|error| Reply::result(serial, Err(error.into())))
+                        });
+                        return None;
+                    }
                 }
             }
             _ => {
@@ -295,6 +412,13 @@ impl Connection {
     pub async fn next_reply(&mut self) -> Reply {
         let event = tokio::select! {
             Some(reply) = self.replies.recv() => return reply,
+            Some(Ok(reply)) = self.checkouts.join_next() => {
+                if let Some(serial) = reply.serial {
+                    self.git.remove(&serial);
+                    self.outstanding.remove(&serial);
+                }
+                return reply;
+            }
             Some(Ok(reply)) = self.pending.join_next() => return reply,
             event = self.events.recv() => event.unwrap_or_else(|_| self.server.resync(&mut self.events)),
             output = async { self.terminal.as_mut().unwrap().recv().await }, if self.terminal.is_some() => {

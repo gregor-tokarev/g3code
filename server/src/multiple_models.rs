@@ -35,7 +35,7 @@ impl Engine {
             draft.unsent
                 && !draft.side_chat
                 && draft.delegation.is_none()
-                && !draft.running
+                && !draft.has_live_provider()
                 && draft.queue.is_empty()
                 && draft.project == Some(batch.project)
                 && draft.cwd == *cwd

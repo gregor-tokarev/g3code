@@ -310,7 +310,9 @@ impl Engine {
         owner.tasks[index].next = prepared.next;
         let result = prepared.path.and_then(|path| {
             ensure!(
-                !owner.running && owner.queue.is_empty(),
+                (!owner.has_live_provider()
+                    || owner.background_only && owner.tasks[index].mode == TaskMode::NewThread)
+                    && owner.queue.is_empty(),
                 "Finish the current turn and queue first."
             );
             self.launch_prepared(owner.clone(), index, prepared.time, Some(path))
@@ -352,7 +354,11 @@ impl Engine {
                 ..thread.selection.clone()
             };
         }
-        if mode == TaskMode::NewThread && !thread.unsent {
+        if thread.background_only && mode == TaskMode::Continue {
+            // A scheduled continuation can use the same live process only
+            // with unchanged permissions. enqueue validates the selection.
+            self.enqueue(thread, prompt)
+        } else if mode == TaskMode::NewThread && !thread.unsent {
             // Keep just one owner for the schedule. Transfer ownership in the same
             // transaction as the first message so a restart cannot replay the run.
             let task = thread.tasks.remove(index);
@@ -369,7 +375,7 @@ impl Engine {
                 selection: prompt.selection.clone(),
                 ..Default::default()
             };
-            self.start_turn(next, prompt, Some(thread), true, None)
+            self.start_turn(next, prompt, Some(thread), true, None, None)
         } else {
             if let Some(path) = checkout
                 && thread.cwd != path
@@ -378,7 +384,7 @@ impl Engine {
                 thread.cwd = path;
                 thread.clear_sessions();
             }
-            self.start_turn(thread, prompt, None, mode != TaskMode::Continue, None)
+            self.start_turn(thread, prompt, None, mode != TaskMode::Continue, None, None)
         }
     }
 
@@ -395,7 +401,7 @@ impl Engine {
             TaskAction::Save(_) => unreachable!(),
             TaskAction::Run(key) => {
                 ensure!(
-                    !t.running && t.queue.is_empty(),
+                    !t.has_live_provider() && t.queue.is_empty(),
                     "Finish the current turn and queue first"
                 );
                 let index = t
@@ -465,7 +471,14 @@ impl Engine {
             .filter_map(|t| {
                 t.tasks
                     .iter()
-                    .position(|task| task.next.is_some_and(|at| at <= time))
+                    .position(|task| {
+                        task.next.is_some_and(|at| at <= time)
+                            && (!t.background_only
+                                || task.mode == TaskMode::NewThread
+                                || task.mode == TaskMode::Continue
+                                    && task.prompt.selection.permission == t.selection.permission
+                                    && task.prompt.selection.plan == t.selection.plan)
+                    })
                     .map(|i| (t.id, i))
             })
             .collect();

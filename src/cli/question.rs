@@ -63,10 +63,15 @@ impl PromptInput {
         if hide {
             eprintln!("Private answer. Input is hidden.");
         }
+        if q.literal_text {
+            eprintln!(
+                r"To enter a button name as text, put a backslash before it, for example \Cancel."
+            );
+        }
         Ok(input)
     }
 
-    pub fn read(q: &Question) -> io::Result<String> {
+    pub fn read(q: &Question) -> io::Result<Request> {
         let mut answer = String::new();
         let read = io::stdin().read_line(&mut answer)?;
         if read == 0 || answer.trim().is_empty() && !q.allows_empty() {
@@ -85,7 +90,15 @@ impl PromptInput {
         if matches!(q.input, None | Some(QuestionInput::Choice)) {
             answer = answer.trim().to_owned();
         }
-        Ok(answer)
+        if q.literal_text
+            && let Some(value) = answer.strip_prefix('\\')
+            && q.choices
+                .iter()
+                .any(|choice| value.trim_start_matches('\\') == choice)
+        {
+            return Ok(Request::AnswerText(q.thread, q.id, value.to_owned()));
+        }
+        Ok(Request::Answer(q.thread, q.id, answer))
     }
 }
 

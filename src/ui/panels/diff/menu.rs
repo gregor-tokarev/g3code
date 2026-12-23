@@ -134,7 +134,9 @@ impl Workspace {
         }
         let turns = self.current().map_or(&[][..], |t| t.checkpoints.as_slice());
         let has_turns = !turns.is_empty();
-        let active = self.current().is_some_and(|t| t.running || t.unsent);
+        let active = self
+            .current()
+            .is_some_and(|t| t.has_live_provider() || t.unsent);
         let turn_count = turns.len();
         let len = if has_turns { 5 } else { 4 };
         let commits = self.panel_state.diff.commits.as_deref().unwrap_or_default();
@@ -230,7 +232,11 @@ impl Workspace {
             .filter(|v| *v != "Turn" || !turns.is_empty())
             .enumerate()
         {
-            let label = if i == 2 && self.current().is_some_and(|t| t.running || t.unsent) {
+            let label = if i == 2
+                && self
+                    .current()
+                    .is_some_and(|t| t.has_live_provider() || t.unsent)
+            {
                 "Current turn"
             } else {
                 label

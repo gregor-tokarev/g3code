@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Runtime {
+    pub fork: Option<crate::handoff::Point>,
+    pub shortened: bool,
     pub gateway: Option<crate::gateway::Prepared>,
     pub executable: String,
     pub env: BTreeMap<String, String>,
@@ -14,6 +16,7 @@ pub(crate) struct Runtime {
     pub compact: Option<u32>,
     pub ask_resume: bool,
     pub suggest: bool,
+    pub unattended: bool,
     /// Original slash input plus whether the discovery cache knew this command.
     pub pi_command: Option<(String, bool)>,
 }
@@ -82,6 +85,8 @@ impl Runtime {
             None
         };
         Ok(Self {
+            fork: None,
+            shortened: false,
             gateway: None,
             env,
             executable,
@@ -90,6 +95,7 @@ impl Runtime {
             compact,
             ask_resume: true,
             suggest: false,
+            unattended: false,
             pi_command: None,
         })
     }

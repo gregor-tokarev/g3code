@@ -6,6 +6,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -16,6 +17,8 @@ use url::Url;
 const RELEASES: &str = "https://github.com/gregor-tokarev/g3code/releases";
 const API: &str = "https://api.github.com/repos/gregor-tokarev/g3code/releases";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LOCK_FILE: &str = ".g3code-update.lock";
+const STAGING_PREFIX: &str = ".g3code-update-";
 
 #[derive(Clone, Deserialize)]
 pub struct Manifest {
@@ -323,7 +326,8 @@ pub async fn download(
 ) -> Result<Prepared> {
     let current = install_path().context("No replaceable installation.")?;
     let dir = tempfile::Builder::new()
-        .prefix(".g3code-update-")
+        .prefix(STAGING_PREFIX)
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(
             current
                 .parent()
@@ -370,7 +374,6 @@ pub async fn download(
         let new = extract(&archive, &current, dir.path())?;
         #[cfg(target_os = "linux")]
         let new = {
-            use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&archive, fs::Permissions::from_mode(0o755))?;
             archive
         };
@@ -424,16 +427,126 @@ fn extract(archive: &Path, current: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(new)
 }
 
+// Only the lock is shared by local accounts. An exclusive flock on a
+// read-only descriptor works on both supported platforms. The file never
+// contains data, and the installer keeps the lock through G3's restart.
+fn install_lock(parent: &Path, create: bool) -> Result<fs::File> {
+    let path = parent.join(LOCK_FILE);
+    let read_lock = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+    };
+    let file = if create {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+        {
+            Ok(file) => {
+                file.set_permissions(fs::Permissions::from_mode(0o644))?;
+                file
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_lock()?,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        read_lock()?
+    };
+    ensure!(file.metadata()?.is_file(), "Invalid update lock.");
+    file.try_lock()
+        .context("Another update is still installing in this folder.")?;
+    Ok(file)
+}
+
+fn owned_stage(dir: &Path) -> bool {
+    dir.file_name()
+        .is_some_and(|s| s.to_string_lossy().starts_with(STAGING_PREFIX))
+        && dir.symlink_metadata().is_ok_and(|m| {
+            m.is_dir() && m.mode() & 0o022 == 0
+            // SAFETY: geteuid takes no arguments.
+            && m.uid() == unsafe { libc::geteuid() }
+        })
+}
+
+fn private_stage(dir: &Path) -> bool {
+    owned_stage(dir) && dir.symlink_metadata().is_ok_and(|m| m.mode() & 0o077 == 0)
+}
+
+// A force-killed installer cannot run its exit trap. Record the file
+// identities before swapping, so a successful launch can safely recognize
+// that exact update. A folder name alone never authorizes deleting a backup.
+fn receipt(dir: &Path, new: &Path, old: &Path) -> std::io::Result<String> {
+    let identity = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino()));
+    Ok(format!(
+        "{:?} {:?} {:?}",
+        identity(dir)?,
+        identity(new)?,
+        identity(old)?
+    ))
+}
+
+fn clean_interrupted(app: &Path) -> Result<()> {
+    let parent = app.parent().context("Missing installation folder.")?;
+    let _lock = install_lock(parent, false)?;
+    for entry in fs::read_dir(parent)?.flatten() {
+        let dir = entry.path();
+        if private_stage(&dir)
+            && let Ok(expected) = receipt(&dir, app, &dir.join("previous"))
+            && dir
+                .join("install-id")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+            && let Ok(record) = fs::read_to_string(dir.join("install-id"))
+            && expected == record
+        {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
 impl Prepared {
     pub fn install(&mut self, base: &Path) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+
         let dir = self.dir.as_ref().context("Prepared update is missing.")?;
-        let mut backup = self.current.as_os_str().to_owned();
-        backup.push(".previous");
+        // The advisory lock survives the old desktop via the installer's
+        // stdin. The OS releases it on any exit, including a forced quit.
+        let lock = install_lock(
+            dir.path()
+                .parent()
+                .context("Missing installation folder.")?,
+            true,
+        )?;
         ensure!(
-            !Path::new(&backup).try_exists()?,
-            "The previous backup still exists."
+            private_stage(dir.path()),
+            "Invalid update staging directory."
         );
-        Command::new("/bin/sh")
+        let id = receipt(dir.path(), &self.new, &self.current)?;
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.path().join("install-id"))?
+            .write_all(id.as_bytes())?;
+        let mut installer = Command::new("/bin/sh");
+        // SAFETY: setsid is async-signal-safe and uses no shared state.
+        unsafe {
+            installer.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        installer
             .args(["-c", include_str!("updater/install.sh"), "g3code-installer"])
             .arg(std::process::id().to_string())
             .arg(&self.current)
@@ -441,7 +554,7 @@ impl Prepared {
             .arg(dir.path())
             .arg(base)
             .arg(env::consts::OS)
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(lock))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
@@ -452,14 +565,42 @@ impl Prepared {
     }
 }
 
+fn pending_dir(app: &Path) -> Option<PathBuf> {
+    let dir = PathBuf::from(env::var_os("G3CODE_UPDATE_PENDING")?);
+    // Older installers created owner-writable, world-readable directories.
+    // They still need the startup acknowledgement when upgrading to G3.
+    (dir.parent() == app.parent() && owned_stage(&dir)).then_some(dir)
+}
+
+pub fn register_startup() {
+    let Some(dir) = install_path().and_then(|app| pending_dir(&app)) else {
+        return;
+    };
+    if !private_stage(&dir) || !dir.join("pending").is_file() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(mut file) = fs::File::create_new(dir.join("pid")) {
+        use std::io::Write;
+        let _ = writeln!(file, "{}", std::process::id());
+    }
+    // The installer's async shell job ignores SIGINT across exec. Restore
+    // normal Ctrl-C handling before starting workers or their child processes.
+    #[cfg(target_os = "linux")]
+    // SAFETY: single-threaded startup, installing the platform default handler.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
+}
+
 pub fn confirm_startup() {
-    if let Some(dir) = env::var_os("G3CODE_UPDATE_PENDING").map(PathBuf::from)
-        && let Some(app) = install_path()
-        && dir.parent() == app.parent()
-        && dir
-            .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with(".g3code-update-"))
-    {
+    let Some(app) = install_path() else { return };
+    if let Some(dir) = pending_dir(&app) {
         let _ = fs::remove_file(dir.join("pending"));
     }
+    // A running installer owns cleanup. Attempt recovery off the UI thread
+    // only after this installation has actually opened a window.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = clean_interrupted(&app);
+    });
 }

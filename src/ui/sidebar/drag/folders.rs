@@ -40,7 +40,7 @@ impl FolderDrag {
                 let targets = folders
                     .iter()
                     .filter(|f| {
-                        !thread.running
+                        !thread.has_live_provider()
                             && allowed.contains(&f.key.scope)
                             && f.key.scope != scope
                             && !f.owner.project_archived(f.key.id())

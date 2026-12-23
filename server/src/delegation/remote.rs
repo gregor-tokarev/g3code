@@ -199,6 +199,7 @@ impl Server {
     ) -> Result<Value> {
         let mut events = self.subscribe();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let mut request_stop = cancel;
         loop {
             let state = {
                 let mut e = self.inner.lock().unwrap();
@@ -208,11 +209,12 @@ impl Server {
                     .as_ref()
                     .filter(|_| t.parent.is_none())
                     .context("Unknown linked task.")?;
-                if cancel
+                if request_stop
                     && task.status == DelegationStatus::Running
                     && t.active_turn == Some(task.turn)
                 {
                     e.handle(Request::Interrupt(id))?;
+                    request_stop = false;
                 }
                 let task = e.thread(id)?.delegation.as_ref().unwrap();
                 State {
@@ -225,9 +227,8 @@ impl Server {
                         .and_then(|r| r.pending.clone()),
                 }
             };
-            if cancel
-                || state.status != DelegationStatus::Running
-                || state.question.as_ref().map(|q| q.id) != question
+            if state.status != DelegationStatus::Running
+                || !cancel && state.question.as_ref().map(|q| q.id) != question
             {
                 return Ok(json!(state));
             }
@@ -240,9 +241,16 @@ impl Server {
     }
 }
 
-pub(crate) struct Control(mpsc::Sender<Option<Reply>>);
+pub(crate) struct Control(
+    mpsc::Sender<Option<Reply>>,
+    tokio_util::sync::CancellationToken,
+);
 
 impl Control {
+    pub(crate) fn stopping(&self) -> bool {
+        self.1.is_cancelled()
+    }
+
     pub(crate) fn cancel(&self, reply: Option<Reply>) -> Result<()> {
         if let Err(error) = self.0.try_send(reply) {
             if let Some(reply) = error.into_inner() {
@@ -250,6 +258,7 @@ impl Control {
             }
             bail!("Cancellation already in progress.");
         }
+        self.1.cancel();
         Ok(())
     }
 }
@@ -305,7 +314,8 @@ impl Peer {
         message.selection = Some(Box::new(child.selection.clone()));
         e.save(child, Some(message))?;
         let (tx, rx) = mpsc::channel(1);
-        e.remote_delegations.insert(id, Control(tx));
+        e.remote_delegations
+            .insert(id, Control(tx, Default::default()));
         self.attached = true;
         tokio::spawn(self.watch(Arc::downgrade(owner), id, rx));
         Ok(())

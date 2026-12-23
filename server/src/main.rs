@@ -13,6 +13,10 @@ struct Args {
     #[cfg(unix)]
     #[arg(long)]
     ssh_stdio: bool,
+    /// Detached, local-socket-only engine for SSH sessions.
+    #[cfg(unix)]
+    #[arg(long, hide = true, conflicts_with_all = ["ssh_stdio", "pairing_link_file"])]
+    ssh_worker: bool,
     #[arg(long, default_value = "127.0.0.1:3775")]
     listen: SocketAddr,
     /// Write a single-use standard pairing link to a new private file (valid for five minutes).
@@ -28,6 +32,10 @@ struct Args {
 
 fn main() -> Result<()> {
     #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(g3_server::PROVIDER_HOST_ARG.as_ref()) {
+        return g3_server::run_provider_host();
+    }
+    #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref() == Some(g3_server::PTY_HOLDER_ARG.as_ref()) {
         return g3_server::run_pty_holder();
     }
@@ -39,6 +47,17 @@ fn main() -> Result<()> {
     // SAFETY: still on the sole startup thread before #[tokio::main] starts
     // the async runtime or spawns any worker threads.
     unsafe { g3_server::hydrate_process_env_with_options(force_shell) };
+    #[cfg(unix)]
+    if args.ssh_stdio {
+        // Tokio uses a blocking read for stdin. Once the worker socket
+        // closes we must let SSH see EOF even if its input pipe is open.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(transport::local::ssh(args.base_dir.unwrap_or(data_dir()?)));
+        runtime.shutdown_background();
+        return result;
+    }
     run(args)
 }
 
@@ -46,8 +65,8 @@ fn main() -> Result<()> {
 async fn run(args: Args) -> Result<()> {
     let root = args.base_dir.unwrap_or(data_dir()?);
     #[cfg(unix)]
-    if args.ssh_stdio {
-        return transport::local::ssh(root).await;
+    if args.ssh_worker {
+        return transport::local::ssh_worker(root).await;
     }
     let token = std::env::var("G3_TOKEN").context("G3_TOKEN is required for network access")?;
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -83,8 +102,8 @@ async fn run(args: Args) -> Result<()> {
     eprintln!("G3 Code listening at ws://{}/ws", listener.local_addr()?);
     let result = tokio::select! {
         result=transport::serve(server.clone(),listener,token)=>result,
-        result=tokio::signal::ctrl_c()=>Ok(result?),
+        result=transport::shutdown_signal()=>result.map_err(Into::into),
     };
-    server.release_temporary_links().await;
+    tokio::join!(server.shutdown_runs(), server.release_temporary_links());
     result
 }

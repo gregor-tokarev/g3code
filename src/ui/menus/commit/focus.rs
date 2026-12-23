@@ -204,6 +204,11 @@ impl Workspace {
         form.cursor = stop.clone();
         form.controls.focus(w, cx);
         match stop {
+            Stop::Cancel if self.state.cancel_git && form.submitting.is_some() => {
+                let serial = form.submitting.unwrap();
+                form.error = Some("Cancelling…".into());
+                self.request(Request::CancelGit(serial));
+            }
             Stop::Cancel | Stop::Close => self.act(Act::Dismiss, w, cx),
             Stop::Retry => self.retry_change(),
             Stop::Edit if form.ready() => form.editing = !form.editing,

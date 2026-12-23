@@ -253,7 +253,11 @@ pub(crate) fn dispatch(
             !e.busy.contains_key(&id)
                 && !e.busy.values().any(|p| p == &path)
                 && !e.removing_worktrees.contains(&path)
-                && !e.state.threads.iter().any(|t| t.cwd == path && t.running),
+                && !e
+                    .state
+                    .threads
+                    .iter()
+                    .any(|t| t.cwd == path && t.has_live_provider()),
             "Workspace in use"
         );
         e.validate_recovery(t, &request)?;

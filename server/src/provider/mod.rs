@@ -2,6 +2,8 @@ mod acp;
 mod activity;
 mod claude;
 mod codex;
+#[cfg(unix)]
+pub(crate) mod host;
 mod orchestration;
 mod pi;
 mod suggestions;
@@ -18,6 +20,7 @@ use tokio::{
     process::{ChildStdin, ChildStdout, Command},
     sync::mpsc,
 };
+use tokio_util::sync::CancellationToken;
 
 const PROVIDERS: &[(&str, &str, &str, &[&str])] = &[
     ("Claude", "claude", "claudeAgent", &[]),
@@ -338,6 +341,7 @@ pub enum Update {
     },
     Baseline(tokio::sync::oneshot::Sender<()>),
     Checkpoint(crate::checkpoints::Patch),
+    NativePoint(&'static str, crate::handoff::Point),
     PreparedTask(crate::schedule::PreparedTask),
     Title(Id, Result<String>),
     CreatedPull(Id, std::path::PathBuf, Box<LinkedPull>),
@@ -371,10 +375,22 @@ pub enum Update {
     Question(Question),
     QuestionExpired(Id),
     Done(Result<()>, Option<Box<Sample>>),
+    Background(bool),
+    RetryBackground,
+    ClaimFollowup(tokio::sync::oneshot::Sender<bool>),
+    Parked(Box<Parked>),
+    BackgroundStopped,
+    RetryFinish,
     Suggestion(Id, Option<String>),
 }
 
-pub type Replies = mpsc::Sender<(Id, String, usize)>;
+pub struct Reply {
+    pub id: Id,
+    pub text: String,
+    pub files: usize,
+    pub literal: bool,
+}
+pub type Replies = mpsc::Sender<Reply>;
 pub struct PendingSteer {
     pub text: String,
     pub queued: Option<Id>,
@@ -388,10 +404,46 @@ pub struct Run {
     pub id: Id,
     pub answers: Replies,
     pub task: tokio::task::JoinHandle<()>,
+    pub stop: CancellationToken,
+    pub finished: CancellationToken,
+    pub checkpoint: Option<crate::checkpoints::Patch>,
+    pub native_point: Option<(&'static str, crate::handoff::Point)>,
+    pub ending: Option<Ending>,
     pub pending: Option<Question>,
     pub steer: Option<mpsc::Sender<String>>,
     pub steering: Option<PendingSteer>,
     pub pause_queue: bool,
+    /// Stop pauses only messages that were already queued at that instant.
+    pub paused: std::collections::HashSet<Id>,
+    pub replied: bool,
+    pub queued: Arc<tokio::sync::Notify>,
+    pub dispatching: Option<Id>,
+    pub parked: Option<Box<Parked>>,
+}
+
+impl Run {
+    pub fn followup(&self, thread: &Thread) -> Option<Id> {
+        if !thread.background_only
+            || !self.replied
+            || self.stop.is_cancelled()
+            || self.ending.is_some()
+        {
+            return None;
+        }
+        thread
+            .queue
+            .iter()
+            .find(|p| !self.paused.contains(&p.id))
+            .filter(|p| p.selection == thread.selection)
+            .map(|p| p.id)
+    }
+}
+
+pub struct Ending {
+    pub notice: Option<Message>,
+    pub resume: bool,
+    pub reset: Option<i64>,
+    pub attempts: u32,
 }
 
 pub fn start(
@@ -401,6 +453,7 @@ pub fn start(
     fallback: Option<String>,
     events: mpsc::Sender<(Id, Update)>,
     data_dir: std::path::PathBuf,
+    parked: Option<Box<Parked>>,
 ) -> Run {
     // Each run has one pending question. Reserve its reply slot before
     // committing the answer so the provider cannot run ahead of storage.
@@ -410,9 +463,13 @@ pub fn start(
     let steer = (provider.0.driver_name() == "Codex").then_some(steer);
     let baseline = Arc::new(OnceLock::new());
     let live = baseline.clone();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let queued = Arc::new(tokio::sync::Notify::new());
+    let wake = queued.clone();
     let task = tokio::spawn(async move {
-        // These commands do not modify workspace files.
-        // Do not attribute unrelated edits to them while the user decides.
+        // A status command by itself doesn't edit files. An inherited
+        // background command can still write during or after that request.
         let before = match ProviderCommand::for_driver(
             provider.0.driver_name(),
             &prompt.text,
@@ -424,7 +481,7 @@ pub fn start(
                 | ProviderCommand::Show
                 | ProviderCommand::Pause
                 | ProviderCommand::Feedback(_),
-            ) => {
+            ) if parked.is_none() => {
                 // A known no-op still covers this turn in a longer rewind.
                 if let Ok(cwd) = tokio::fs::canonicalize(&thread.cwd).await {
                     let patch = crate::checkpoints::Patch {
@@ -436,7 +493,10 @@ pub fn start(
                 }
                 None
             }
-            _ => crate::checkpoints::capture(&thread.cwd, &data_dir).await,
+            _ => tokio::select! {
+                _ = cancel.cancelled() => None,
+                snapshot = crate::checkpoints::capture(&thread.cwd, &data_dir) => snapshot,
+            },
         };
         if let Some(snapshot) = &before {
             let _ = live.set(snapshot.clone());
@@ -446,16 +506,28 @@ pub fn start(
             if events.send((id, Update::Baseline(ready))).await.is_err() {
                 return;
             }
-            let _ = wait.await;
+            if wait.await.is_err() {
+                let status = Err(anyhow::anyhow!(
+                    "Could not save the workspace before starting the agent."
+                ));
+                let _ = events.send((id, Update::Done(status, None))).await;
+                return;
+            }
         }
         let result = execute(
             provider,
             thread,
             prompt,
             fallback,
-            replies,
-            steering,
-            events.clone(),
+            TurnChannels {
+                replies,
+                steering,
+                events: events.clone(),
+                cancel,
+                wake,
+            },
+            parked,
+            before.as_ref(),
         )
         .await;
         if let Some(before) = before
@@ -476,17 +548,30 @@ pub fn start(
         limit_reset: None,
         answers,
         task,
+        stop,
+        finished: CancellationToken::new(),
+        checkpoint: None,
+        native_point: None,
+        ending: None,
         pending: None,
         steer,
         steering: None,
         pause_queue: false,
+        paused: Default::default(),
+        replied: false,
+        queued,
+        dispatching: None,
+        parked: None,
     }
 }
 
 struct Session {
+    fork: Option<crate::handoff::Point>,
     tools: crate::gateway::Session,
     codex_open: bool,
     completed_turn: Option<(String, String)>,
+    interrupt: Option<Value>,
+    allow_suggestion: bool,
     run_id: Id,
     thread: Thread,
     prompt: Prompt,
@@ -494,14 +579,39 @@ struct Session {
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     process: GracefulChild,
-    replies: mpsc::Receiver<(Id, String, usize)>,
+    replies: mpsc::Receiver<Reply>,
     events: mpsc::Sender<(Id, Update)>,
+}
+
+/// Each prompt gets fresh permissions, answer routing and a checkpoint.
+/// Codex keeps its initial MCP connections until the process exits.
+pub(crate) struct Parked {
+    process: GracefulChild,
+    input: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    background: claude::Tasks,
+    codex: Option<CodexProcess>,
+    errors: tokio::task::JoinHandle<String>,
+    selection: Selection,
+    program: std::path::PathBuf,
+    args: Vec<String>,
+    runtime: Runtime,
+}
+
+struct CodexProcess {
+    terminals: codex::Terminals,
+    tools: crate::gateway::Session,
+    bridge: Option<orchestration::Bridge>,
 }
 
 #[derive(Default)]
 struct GracefulChild {
     child: Option<tokio::process::Child>,
     graceful: bool,
+    #[cfg(unix)]
+    _lease: Option<std::io::PipeWriter>,
+    #[cfg(unix)]
+    descendants: crate::resources::Descendants,
 }
 
 impl Drop for GracefulChild {
@@ -509,31 +619,86 @@ impl Drop for GracefulChild {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        if !self.graceful {
-            return;
-        }
+        // Runtime shutdown can drop a task in the middle of a graceful
+        // interrupt. Keep the original descendant identities until reaped.
         #[cfg(unix)]
-        if let Some(raw) = child.id().and_then(|id| i32::try_from(id).ok()) {
-            use nix::{
-                sys::signal::{Signal, kill},
-                unistd::Pid,
-            };
-            let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    if tokio::time::timeout(std::time::Duration::from_millis(1500), child.wait())
-                        .await
-                        .is_err()
-                    {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                    }
-                });
-                return;
-            }
+        if let Some(pid) = child.id() {
+            use nix::sys::signal::Signal;
+            self.descendants.capture(pid);
+            self.descendants.signal(Signal::SIGKILL);
+            signal_group(pid, Signal::SIGKILL);
         }
         let _ = child.start_kill();
     }
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
+    if let Ok(id) = i32::try_from(pid)
+        && id > 1
+    {
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(id), signal);
+    }
+}
+
+impl Session {
+    async fn stop(&mut self) {
+        use std::time::Duration;
+        let Some(pid) = self.process.child.as_ref().and_then(|c| c.id()) else {
+            return;
+        };
+        #[cfg(unix)]
+        self.process.descendants.capture(pid);
+        if let Some(frame) = self.interrupt.take()
+            && matches!(
+                tokio::time::timeout(Duration::from_millis(200), self.send(frame)).await,
+                Ok(Ok(()))
+            )
+        {
+            // Give the adapter a chance to cancel remote work and flush its
+            // session. A blocked or unresponsive adapter cannot block Stop.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::Signal;
+            let tree = &mut self.process.descendants;
+            // The process group leader is still ours and unreaped throughout.
+            tree.capture(pid);
+            tree.signal(Signal::SIGTERM);
+            signal_group(pid, Signal::SIGTERM);
+            let grace = if self.process.graceful { 1500 } else { 350 };
+            tokio::time::sleep(Duration::from_millis(grace)).await;
+            tree.capture(pid);
+            tree.signal(Signal::SIGKILL);
+            signal_group(pid, Signal::SIGKILL);
+        }
+        if let Some(mut child) = self.process.child.take() {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+fn copy_environment(base: &std::process::Command, cmd: &mut Command) {
+    cmd.current_dir(base.get_current_dir().expect("provider working directory"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in base.get_envs() {
+        if let Some(value) = value {
+            cmd.env(name, value);
+        } else {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+struct TurnChannels {
+    replies: mpsc::Receiver<Reply>,
+    steering: mpsc::Receiver<String>,
+    events: mpsc::Sender<(Id, Update)>,
+    cancel: CancellationToken,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 async fn execute(
@@ -541,24 +706,52 @@ async fn execute(
     thread: Thread,
     prompt: Prompt,
     fallback: Option<String>,
-    replies: mpsc::Receiver<(Id, String, usize)>,
-    steering: mpsc::Receiver<String>,
-    events: mpsc::Sender<(Id, Update)>,
+    channels: TurnChannels,
+    mut parked: Option<Box<Parked>>,
+    before: Option<&Arc<crate::checkpoints::Snapshot>>,
 ) -> Result<Option<Box<Sample>>> {
+    let TurnChannels {
+        replies,
+        steering,
+        events,
+        cancel,
+        wake,
+    } = channels;
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let selection = &prompt.selection;
-    let (provider, runtime) = provider;
+    let (provider, mut runtime) = provider;
     let driver = provider.driver_name().to_owned();
     let name = driver.as_str();
     let exe = runtime.executable.as_str();
     let args = provider.arguments;
     let program = which::which(exe).context("Agent executable no longer available")?;
-    let mut command = Command::new(program);
+    let restart = parked.as_ref().is_some_and(|old| {
+        let compatible = match (&old.codex, name) {
+            (None, "Claude") => true,
+            (Some(cx), "Codex") => cx.tools.current(&runtime.gateway),
+            _ => false,
+        };
+        !compatible
+            || old.selection != *selection
+            || old.program != program
+            || old.args != args
+            || old.runtime.arguments != runtime.arguments
+            || old.runtime.env != runtime.env
+            || old.runtime.compact != runtime.compact
+    });
+    if restart {
+        drop(parked.take());
+        let _ = events.send((prompt.id, Update::BackgroundStopped)).await;
+    }
+    let mut command = Command::new(&program);
     crate::workspace::clear_checkout_env(&mut command);
     command.envs(&runtime.env);
     command
         .env_remove("G3_TOKEN")
         .env_remove("G3_READ_TOKEN")
-        .args(args)
+        .args(&args)
         .current_dir(&thread.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -578,29 +771,40 @@ async fn execute(
     ] {
         command.env_remove(var);
     }
-    let mut tools = crate::gateway::Session::open(runtime.gateway).await?;
-    let bridge = if thread.delegation.is_none() {
-        match orchestration::serve(&mut tools, &prompt, events.clone()).await {
-            Ok(bridge) => Some(bridge),
-            Err(_) => {
-                // A disabled loopback listener should not prevent ordinary chat.
-                let warning = Update::Part(
-                    "subagent-setup".into(),
-                    Role::Activity,
-                    "Subagents unavailable. Could not open the local tool connection.".into(),
-                    false,
-                    None,
-                    Some(ActivityStatus::Notification),
-                );
-                let _ = events.send((prompt.id, warning)).await;
-                None
-            }
-        }
+    let (mut tools, bridge, mut terminals) = if let Some(cx) =
+        parked.as_mut().and_then(|p| p.codex.take())
+    {
+        runtime.gateway = None;
+        (cx.tools, cx.bridge, cx.terminals)
     } else {
-        None
+        let mut tools = crate::gateway::Session::open(runtime.gateway.take()).await?;
+        let bridge = if thread.delegation.is_none() {
+            match orchestration::serve(&mut tools).await {
+                Ok(bridge) => Some(bridge),
+                Err(_) => {
+                    // A disabled loopback listener should not prevent ordinary chat.
+                    let warning = Update::Part(
+                        "subagent-setup".into(),
+                        Role::Activity,
+                        "Subagents unavailable. Could not open the local tool connection.".into(),
+                        false,
+                        None,
+                        Some(ActivityStatus::Notification),
+                    );
+                    let _ = events.send((prompt.id, warning)).await;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        (tools, bridge, codex::Terminals::default())
     };
+    let mut lease = bridge
+        .as_ref()
+        .map(|b| b.grant(&prompt, events.clone(), name == "Codex"));
     let mut pi_launch = None;
-    if name == "Claude" {
+    if name == "Claude" && parked.is_none() {
         tools.claude(&mut command)?;
         // Preserve explicit system prompt overrides in custom launch arguments.
         if let Some(instructions) = orchestration::instructions(&tools, &thread)
@@ -624,66 +828,199 @@ async fn execute(
         )?);
         command.args(&runtime.arguments);
     }
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "Cannot start {exe} in {}. Check installation and workspace.",
-            thread.cwd.display()
-        )
-    })?;
-    let stderr = child.stderr.take().unwrap();
-    let (lease, secret) = bridge.unzip();
-    let errors = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut last = String::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if !line.is_empty() && secret.as_ref().is_none_or(|s| !line.contains(s)) {
-                last = line.chars().take(1024).collect();
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let secret = bridge.as_ref().map(|b| b.secret.clone());
+    let reused = parked.is_some();
+    let fork = runtime.fork.take();
+    #[cfg(unix)]
+    let claude_config = tools.claude_config_path();
+    let start = |cmd: &mut Command| -> Result<_> {
+        #[cfg(unix)]
+        let (mut child, lease) = host::spawn(cmd, claude_config.as_deref())?;
+        #[cfg(not(unix))]
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "Cannot start {}. Check installation and workspace.",
+                program.display()
+            )
+        })?;
+        let stderr = child.stderr.take().unwrap();
+        let secret = secret.clone();
+        let errors = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut last = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.is_empty() && secret.as_ref().is_none_or(|s| !line.contains(s)) {
+                    last = line.chars().take(1024).collect();
+                }
             }
-        }
-        last
-    });
+            last
+        });
+        let input = child.stdin.take().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let process = GracefulChild {
+            child: Some(child),
+            graceful: name == "Pi",
+            #[cfg(unix)]
+            _lease: Some(lease),
+            #[cfg(unix)]
+            descendants: Default::default(),
+        };
+        Ok((process, input, lines, errors, claude::Tasks::default()))
+    };
+    let (process, input, lines, mut errors, mut background) = if let Some(old) = parked {
+        (
+            old.process,
+            old.input,
+            old.lines,
+            old.errors,
+            old.background,
+        )
+    } else if name == "Claude"
+        && let Some(point) = fork
+    {
+        start(&mut claude::fork_command(&command, point))?
+    } else {
+        start(&mut command)?
+    };
     let mut session = Session {
+        fork,
         tools,
         codex_open: false,
         completed_turn: None,
+        interrupt: match name {
+            "Claude" => Some(
+                json!({"type":"control_request","request_id":Id::new_v4(),"request":{"subtype":"interrupt"}}),
+            ),
+            "Pi" => Some(json!({"type":"abort","id":"g3-stop"})),
+            _ => None,
+        },
+        allow_suggestion: runtime.suggest,
         run_id: prompt.id,
         thread,
         prompt,
         fallback,
         replies,
         events,
-        input: child.stdin.take().unwrap(),
-        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
-        process: GracefulChild {
-            child: Some(child),
-            graceful: name == "Pi",
-        },
+        input,
+        lines,
+        process,
     };
-    let result = match name {
-        "Codex" => {
-            let controls = provider.controls.get(&session.prompt.selection.model);
-            codex::run(&mut session, steering, controls).await
+    if runtime.shortened {
+        session.notice(crate::handoff::SHORTENED).await?;
+    }
+    if restart {
+        session
+            .notice("Background work stopped because the agent or tool settings changed.")
+            .await?;
+    }
+    let drive = async {
+        match name {
+            "Codex" => {
+                let controls = provider.controls.get(&session.prompt.selection.model);
+                codex::run(&mut session, steering, controls, &mut terminals).await?;
+                drop(lease.take());
+                terminals
+                    .finish(&mut session, runtime.unattended, before, &wake)
+                    .await
+            }
+            "Claude" => loop {
+                match claude::run(
+                    &mut session,
+                    &runtime,
+                    &mut background,
+                    wake.clone(),
+                    reused,
+                    before,
+                )
+                .await?
+                {
+                    claude::Outcome::Finished => break Ok(()),
+                    claude::Outcome::MissingFork => {
+                        session.stop().await;
+                        session.use_transcript().await?;
+                        (
+                            session.process,
+                            session.input,
+                            session.lines,
+                            errors,
+                            background,
+                        ) = start(&mut command)?;
+                        session.interrupt = Some(
+                            json!({"type":"control_request","request_id":Id::new_v4(),"request":{"subtype":"interrupt"}}),
+                        );
+                    }
+                }
+            },
+            "Pi" => {
+                let forgot = pi_launch.as_ref().is_some_and(|l| l.forgot_session);
+                pi::run(&mut session, forgot, runtime.pi_command.take()).await
+            }
+            _ => acp::run(&mut session, provider.auth_method.as_deref()).await,
         }
-        "Claude" => claude::run(&mut session, runtime.ask_resume).await,
-        "Pi" => {
-            let forgot = pi_launch.as_ref().is_some_and(|l| l.forgot_session);
-            pi::run(&mut session, forgot, runtime.pi_command).await
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            drop(lease.take());
+            session.stop().await;
+            return Ok(None);
         }
-        _ => acp::run(&mut session, provider.auth_method.as_deref()).await,
+        outcome = drive => outcome,
     };
     drop(lease);
-    let mut child = std::mem::take(&mut session.process);
-    if runtime.suggest && result.is_ok() && (name == "Claude" || session.completed_turn.is_some()) {
-        return Ok(Some(Box::new(Sample::new(
-            child.child.take().unwrap(),
-            session,
-        ))));
+    if result.is_ok() && !background.handoff && !background.is_empty() {
+        // A scheduled task, workflow or delegated child has no user to
+        // manage an indefinite server after its reply has been delivered.
+        session.stop().await;
+        session.emit(Update::BackgroundStopped).await?;
+        session
+            .notice("Background commands stopped when this automated run finished.")
+            .await?;
+        return Ok(None);
+    }
+    if result.is_ok() && (background.handoff || terminals.handoff) {
+        let id = session.run_id;
+        let parked = Parked {
+            process: session.process,
+            input: session.input,
+            lines: session.lines,
+            selection: session.prompt.selection,
+            program,
+            args,
+            runtime,
+            errors,
+            background,
+            codex: terminals.handoff.then_some(CodexProcess {
+                terminals,
+                tools: session.tools,
+                bridge,
+            }),
+        };
+        let _ = session
+            .events
+            .send((id, Update::Parked(Box::new(parked))))
+            .await;
+        return Ok(None);
+    }
+    if session.allow_suggestion
+        && result.is_ok()
+        && (name == "Claude" || session.completed_turn.is_some())
+    {
+        return Ok(Some(Box::new(Sample::new(session))));
     }
     let opening_codex = name == "Codex" && !session.codex_open;
+    // Preserve the exit code for an adapter which failed before the opening
+    // handshake. All other failed turns need the same cleanup as Stop.
+    if result.is_err() && !opening_codex {
+        session.stop().await;
+    }
+    let mut child = std::mem::take(&mut session.process);
     drop(session);
-    let exit = {
-        let wait = child.child.as_mut().unwrap();
-        let exit = match tokio::time::timeout(
+    let exit = if let Some(wait) = child.child.as_mut() {
+        match tokio::time::timeout(
             std::time::Duration::from_millis(if name == "Pi" { 1000 } else { 500 }),
             wait.wait(),
         )
@@ -691,14 +1028,12 @@ async fn execute(
         {
             Ok(Ok(status)) => status.code(),
             Ok(Err(_)) => None,
-            Err(_) => {
-                let _ = wait.kill().await;
-                None
-            }
-        };
-        child.child = None;
-        exit
+            Err(_) => None,
+        }
+    } else {
+        None
     };
+    drop(child);
     drop(pi_launch);
     if let Err(e) = result {
         if e.to_string() == "Turn interrupted" {
@@ -720,6 +1055,7 @@ async fn execute(
             );
         }
         if !runtime.private
+            && !reused
             && let Ok(Ok(last)) =
                 tokio::time::timeout(std::time::Duration::from_millis(100), errors).await
             && !last.is_empty()
@@ -801,6 +1137,26 @@ fn pull_creations(command: &str) -> usize {
 }
 
 impl Session {
+    async fn record_point(&self, driver: &'static str, session: &str, through: &str) -> Result<()> {
+        if let (Ok(session), Ok(through)) = (session.parse(), through.parse()) {
+            self.emit(Update::NativePoint(
+                driver,
+                crate::handoff::Point { session, through },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn use_transcript(&mut self) -> Result<()> {
+        self.fork = None;
+        self.prompt.text = self
+            .fallback
+            .take()
+            .context("No transcript is available at this point")?;
+        self.notice(crate::handoff::SHORTENED).await
+    }
+
     async fn set_goal(&mut self, next: Option<Box<ThreadGoal>>) -> Result<()> {
         if next != self.thread.goal {
             self.emit(Update::Goal(next.clone())).await?;
@@ -901,6 +1257,15 @@ impl Session {
             .await
             .map_err(|_| anyhow::anyhow!("Server closed"))
     }
+    // A wake can be stale if the user edited or removed the prompt. Only
+    // leave the live stream once the engine has reserved a real follow-up.
+    async fn claim_followup(&self) -> Result<bool> {
+        let (reply, claimed) = tokio::sync::oneshot::channel();
+        self.emit(Update::ClaimFollowup(reply)).await?;
+        claimed
+            .await
+            .context("The turn ended before the next message could be sent")
+    }
     async fn part(&self, key: &str, role: Role, text: &str, append: bool) -> Result<()> {
         if !text.is_empty() {
             let status = matches!(role, Role::Activity).then_some(ActivityStatus::Notification);
@@ -942,10 +1307,16 @@ impl Session {
         self.part(&Id::new_v4().to_string(), Role::Activity, text, false)
             .await
     }
+    // Context loss and access decisions must stay visible even when the
+    // desktop folds completed work or hides tool activity.
+    async fn notice(&self, text: &str) -> Result<()> {
+        self.part(&Id::new_v4().to_string(), Role::Notice, text, false)
+            .await
+    }
     async fn ask(&mut self, prompt: String, choices: Vec<String>) -> Result<String> {
         self.ask_with(prompt, choices, QuestionInput::Choice)
             .await
-            .map(|(text, _)| text)
+            .map(|reply| reply.text)
     }
 
     async fn ask_options(&mut self, question: &Value, remaining: &mut usize) -> Result<String> {
@@ -975,9 +1346,9 @@ impl Session {
                 ..Default::default()
             })
         };
-        let (text, count) = self.ask_with(prompt, choices, input).await?;
-        *remaining = remaining.saturating_sub(count);
-        Ok(text)
+        let reply = self.ask_with(prompt, choices, input).await?;
+        *remaining = remaining.saturating_sub(reply.files);
+        Ok(reply.text)
     }
 
     async fn ask_with(
@@ -985,7 +1356,7 @@ impl Session {
         prompt: String,
         choices: Vec<String>,
         input: QuestionInput,
-    ) -> Result<(String, usize)> {
+    ) -> Result<Reply> {
         let id = Id::new_v4();
         self.emit(Update::Question(Question {
             deadline: None,
@@ -993,6 +1364,7 @@ impl Session {
             id,
             thread: self.thread.id,
             prompt,
+            literal_text: matches!(input, QuestionInput::Private) && !choices.is_empty(),
             choices,
             input: Some(input),
         }))
@@ -1015,9 +1387,8 @@ impl Session {
                 }
                 reply = self.replies.recv() => reply.context("Question cancelled")?,
             };
-            let (key, value, count) = reply;
-            if key == id {
-                return Ok((value, count));
+            if reply.id == id {
+                return Ok(reply);
             }
         }
     }

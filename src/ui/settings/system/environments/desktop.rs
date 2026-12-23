@@ -1253,7 +1253,13 @@ impl Workspace {
             } else {
                 route.workspace.read(cx)
             };
-            !view.disconnected && view.state.threads.iter().any(|t| t.running)
+            !view.disconnected
+                && (view
+                    .client
+                    .local
+                    .as_ref()
+                    .is_some_and(g3_server::Server::git_in_progress)
+                    || view.state.threads.iter().any(|t| t.has_live_provider()))
         })
     }
 

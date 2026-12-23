@@ -101,7 +101,12 @@ impl Store {
             usage::migrate(&db)?;
         }
         db.execute_batch(
-            "CREATE INDEX IF NOT EXISTS managed_worktree_path ON managed_worktrees(json_extract(data,'$.candidate.path'));",
+            "CREATE INDEX IF NOT EXISTS managed_worktree_path ON managed_worktrees(json_extract(data,'$.candidate.path'));
+             CREATE TABLE IF NOT EXISTS native_points(
+                 message TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                 provider TEXT NOT NULL, driver TEXT NOT NULL, cwd TEXT NOT NULL,
+                 session TEXT NOT NULL, cursor TEXT NOT NULL
+             ) WITHOUT ROWID;",
         )?;
         Ok(Self(db))
     }
@@ -182,6 +187,8 @@ impl Store {
                 .unwrap_or_default(),
             server_arch: std::env::consts::ARCH.into(),
             server_version: env!("CARGO_PKG_VERSION").into(),
+            local_protocol: crate::LOCAL_PROTOCOL_VERSION,
+            cancel_git: true,
             scratch_workspace_root: fast_scratch_workspace_root(root),
             projects: self.list("SELECT data FROM projects ORDER BY rowid", [])?,
             threads: self.list(
@@ -214,7 +221,7 @@ impl Store {
             }
             if t.has_completed_run.is_none() {
                 let (imported, finished) = self.latest_run(t.id)?;
-                t.has_completed_run = Some(!t.running && finished);
+                t.has_completed_run = Some(!t.has_live_provider() && finished);
                 if imported && t.checkout_selected.is_none() {
                     t.checkout_selected = Some(false);
                 }
@@ -236,22 +243,37 @@ impl Store {
                 t.usage_by_provider
                     .insert(t.selection.provider.clone(), t.usage);
             }
-            if t.running {
+            if t.has_live_provider() {
                 if let Some(turn) = t.active_turn {
                     self.recover_checkpoint(t, turn, root)?;
                 }
+                let notice = if t.background_only {
+                    "Background work stopped when the server closed."
+                } else {
+                    "The server stopped during this turn. Resume the queue or send a message to continue."
+                };
                 t.running = false;
+                t.background_only = false;
+                t.background_edits = false;
                 t.active_turn = None;
-                t.last_error = Some(false);
+                t.last_error = Some(true);
+                t.has_completed_run = Some(true);
+                t.unread = Some(!t.side_chat);
                 t.pause_active_goal();
-                self.commit(
-                    t,
-                    Some(&Message::new(
-                        t.id,
-                        Role::Notice,
-                        "The server stopped during this turn. Resume the queue or send a message to continue.",
-                    )),
+                // A background activity can belong to an earlier prompt.
+                // Repair all live rows in the same transaction as the notice.
+                let mut rows: Vec<Message> = self.list(
+                    "SELECT data FROM messages WHERE thread=?1
+                     AND json_extract(data,'$.activity_status')='Pending'
+                     AND json_extract(data,'$.role')='Activity'
+                     AND NOT coalesce(json_extract(data,'$.imported'),0)",
+                    [t.id.to_string()],
                 )?;
+                for row in &mut rows {
+                    row.mark_interrupted();
+                }
+                rows.push(Message::new(t.id, Role::Notice, notice));
+                self.save_threads(std::slice::from_ref(t), &rows)?;
             }
         }
         Ok(state)
@@ -679,14 +701,17 @@ impl Store {
                 files,
             };
             if let Some(patch) = std::sync::Arc::new(before).interrupted() {
-                return self.checkpoint(t, turn, patch);
+                let tx = self.0.unchecked_transaction()?;
+                self.checkpoint(t, turn, &patch)?;
+                self.put("threads", &t.id.to_string(), t)?;
+                return Ok(tx.commit()?);
             }
         }
         self.discard_baseline(turn)
     }
 
-    pub fn checkpoint(&self, t: &mut Thread, turn: Id, patch: checkpoints::Patch) -> Result<()> {
-        let tx = self.0.unchecked_transaction()?;
+    // Always called inside the transaction that publishes the thread.
+    fn checkpoint(&self, t: &mut Thread, turn: Id, patch: &checkpoints::Patch) -> Result<()> {
         self.snapshot_files(
             turn,
             &patch.cwd,
@@ -694,21 +719,115 @@ impl Store {
             patch.restore.iter().map(|(p, f)| (p, f.as_ref())),
         )?;
         self.0.execute(
-            "INSERT INTO turn_diffs(turn,patch,ignore_space) VALUES(?1,?2,?3)",
+            "INSERT INTO turn_diffs(turn,patch,ignore_space) VALUES(?1,?2,?3)
+             ON CONFLICT(turn) DO UPDATE SET patch=excluded.patch,ignore_space=excluded.ignore_space",
             params![turn.to_string(), patch.full, patch.ignore_space],
         )?;
+        // Replace the provisional foreground diff, never add a second turn.
+        if t.checkpoints.last().is_some_and(|c| c.turn == turn) {
+            t.checkpoints.pop();
+        }
         t.checkpoints.push(TurnCheckpoint {
             turn,
-            can_rollback: !patch.checkout_changed
+            background: t.background_edits,
+            can_rollback: !t.background_edits
+                && !patch.checkout_changed
                 && (t.project.is_none() || patch.branch.as_ref().is_some_and(|b| !b.is_empty())),
             branch: patch.branch.clone(),
             changes: Some(patch.summary()),
             number: t.checkpoints.last().map_or(1, |c| c.number + 1),
             completed: now(),
         });
-        self.put("threads", &t.id.to_string(), t)?;
-        tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn native_point(
+        &self,
+        thread: &Thread,
+        through: Id,
+        provider: &Provider,
+    ) -> Result<Option<crate::handoff::Point>> {
+        let row: Option<(String, String)> = self
+            .0
+            .query_row(
+                "SELECT n.session,n.cursor FROM native_points n JOIN messages m ON n.message=m.id
+             WHERE m.thread=?1 AND m.id=?2 AND n.provider=?3 AND n.driver=?4 AND n.cwd=?5",
+                params![
+                    thread.id.to_string(),
+                    through.to_string(),
+                    provider.name,
+                    provider.driver_name(),
+                    thread.cwd.to_str()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(session, cursor)| {
+            Some(crate::handoff::Point {
+                session: session.parse().ok()?,
+                through: cursor.parse().ok()?,
+            })
+        }))
+    }
+
+    pub fn finish_turn<'a>(
+        &self,
+        thread: &mut Thread,
+        turn: Id,
+        partial: impl Iterator<Item = &'a Message>,
+        notice: Option<&Message>,
+        patch: Option<&checkpoints::Patch>,
+        native: Option<(&str, crate::handoff::Point)>,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for message in partial {
+            self.message(message)?;
+        }
+        if let Some(patch) = patch {
+            self.checkpoint(thread, turn, patch)?;
+        } else {
+            self.discard_baseline(turn)?;
+        }
+        if thread.active_turn.is_none() {
+            thread.background_edits = false;
+        }
+        if let Some(message) = notice {
+            self.message(message)?;
+        } else if let Some((driver, point)) = native
+            && let Some(cwd) = thread.cwd.to_str()
+            && thread
+                .sessions
+                .get(&thread.selection.provider)
+                .and_then(|id| id.parse().ok())
+                == Some(point.session)
+        {
+            // Rewind retains the very last row. "Fork from this response"
+            // retains the reply before any trailing notices or background
+            // status rows. Never step over a user answer or foreground work.
+            self.0.execute(
+                "INSERT OR REPLACE INTO native_points(message,provider,driver,cwd,session,cursor)
+                 SELECT id,?1,?2,?3,?4,?5 FROM messages
+                 WHERE thread=?6 AND rowid > (SELECT rowid FROM messages WHERE id=?7 AND thread=?6)
+                   AND (rowid=(SELECT max(rowid) FROM messages WHERE thread=?6)
+                     OR (rowid=(SELECT max(rowid) FROM messages WHERE thread=?6
+                                  AND (json_extract(data,'$.question') IS NOT NULL
+                                    OR (json_extract(data,'$.role')!='Notice'
+                                      AND NOT (json_extract(data,'$.role')='Activity'
+                                        AND json_extract(data,'$.activity_kind') IS 'Background'))))
+                         AND json_extract(data,'$.role') IN ('Assistant','Plan')))",
+                params![
+                    thread.selection.provider,
+                    driver,
+                    cwd,
+                    point.session.to_string(),
+                    point.through.to_string(),
+                    thread.id.to_string(),
+                    turn.to_string()
+                ],
+            )?;
+        }
+        self.put("threads", &thread.id.to_string(), thread)?;
+        Ok(tx.commit()?)
     }
 
     fn restore_files(&self, t: &Thread, turns: &[Id], root: &Path) -> Result<()> {
@@ -916,14 +1035,39 @@ impl Store {
 
     pub fn save_threads(&self, threads: &[Thread], messages: &[Message]) -> Result<()> {
         let transaction = self.0.unchecked_transaction()?;
+        self.write_threads(threads, messages)?;
+        Ok(transaction.commit()?)
+    }
+
+    fn write_threads(&self, threads: &[Thread], messages: &[Message]) -> Result<()> {
         for t in threads {
             self.put("threads", &t.id.to_string(), t)?;
         }
         for m in messages {
             self.message(m)?;
         }
-        transaction.commit()?;
         Ok(())
+    }
+
+    /// Copy only the native boundaries belonging to the retained prefix.
+    /// Transfers and imported transcripts deliberately use a different path.
+    pub(super) fn save_fork(
+        &self,
+        threads: &[Thread],
+        messages: &[Message],
+        remapped: &HashMap<Id, Id>,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        self.write_threads(threads, messages)?;
+        let mut copy = tx.prepare(
+            "INSERT INTO native_points SELECT ?1,provider,driver,cwd,session,cursor
+             FROM native_points WHERE message=?2",
+        )?;
+        for (original, new) in remapped {
+            copy.execute(params![new.to_string(), original.to_string()])?;
+        }
+        drop(copy);
+        Ok(tx.commit()?)
     }
     /// Committing a received thread and ruling out a late import compete for
     /// the same key. A missing receipt can only be reported after fencing it.

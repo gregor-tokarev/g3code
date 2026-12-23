@@ -13,6 +13,16 @@ fn ids(step: &WorkflowStep) -> Option<(Id, Id)> {
 }
 
 impl Engine {
+    pub(crate) fn workflow_turn(&self, turn: Id) -> bool {
+        self.workflows.durable.runs.iter().any(|r| {
+            r.status == "waiting"
+                && r.steps
+                    .last()
+                    .and_then(ids)
+                    .is_some_and(|(_, id)| id == turn)
+        })
+    }
+
     fn workflow_thread(&mut self, id: Id, step: &str, info: &Value) -> Result<Thread> {
         ensure!(
             info["environment"].is_null(),
@@ -49,7 +59,7 @@ impl Engine {
             );
             let thread = self.thread(thread)?.clone();
             ensure!(
-                !thread.running && thread.queue.is_empty(),
+                !thread.has_live_provider() && thread.queue.is_empty(),
                 "This agent thread is busy."
             );
             return Ok(thread);
@@ -326,6 +336,9 @@ impl Engine {
                     continue;
                 }
                 self.handle(Request::Interrupt(thread))?;
+                // The provider is still stopping. Its notice and checkpoint
+                // must be durable before examining the workflow result.
+                continue;
             }
             let result = self.workflow_agent_result(thread, turn, structured);
             self.workflows.change(|data| {

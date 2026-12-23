@@ -646,7 +646,7 @@ impl Workspace {
             && self.status.missing
             && self.writable_host()
             && self.has_scope(g3_server::transport::pairing::Scope::Read)
-            && !t.running
+            && !t.has_live_provider()
             && !t.side_chat
             && t.delegation.is_none()
             && !t.conversation_locked()

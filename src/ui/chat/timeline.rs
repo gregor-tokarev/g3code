@@ -136,7 +136,7 @@ pub(in crate::ui) fn elapsed(seconds: i64) -> String {
 }
 
 fn completed_command(m: &Message) -> bool {
-    matches!(m.role, api::Role::Activity)
+    foldable_activity(m)
         && m.activity_status() == ActivityStatus::Completed
         && m.text.starts_with("$ ")
 }
@@ -147,6 +147,10 @@ fn failed_activity(m: &Message) -> bool {
             m.activity_status(),
             ActivityStatus::Failed | ActivityStatus::Declined
         )
+}
+
+fn foldable_activity(m: &Message) -> bool {
+    matches!(m.role, api::Role::Activity) && m.activity_kind.is_none()
 }
 
 fn selection_change(old: &Selection, new: &Selection) -> Option<String> {
@@ -1020,6 +1024,7 @@ impl Workspace {
             if zen_hidden
                 || (i < collapse_until
                     && !failed_activity(m)
+                    && m.activity_kind.is_none()
                     && !matches!(m.role, api::Role::Error))
                 || (streaming_reply && text.is_empty() && m.files.is_empty())
             {
@@ -1134,7 +1139,7 @@ impl Workspace {
                         && (interruption.is_none() || current_turn != Some(i))
                         && (stop_group
                             || matches!(last_message.role, api::Role::Assistant | api::Role::Plan))
-                        && steps.iter().any(|n| matches!(n.role, api::Role::Activity));
+                        && steps.iter().any(foldable_activity);
                     if turn_show_group {
                         turn_expanded = self.expanded.contains(&m.id)
                             || steps.iter().any(|s| highlight == Some(s.id));
@@ -1286,8 +1291,11 @@ impl Workspace {
                         child_idx += 1;
                         continue;
                     }
-                    let in_active_turn =
-                        thread.running && current_turn.is_none_or(|start| i > start);
+                    let in_active_turn = (thread.running
+                        && current_turn.is_none_or(|start| i > start))
+                        || (m.activity_kind == Some(api::ActivityKind::Background)
+                            && thread.has_live_provider()
+                            && m.activity_status == Some(ActivityStatus::Pending));
                     if i >= commands_end && !in_active_turn && completed_command(m) {
                         // Each command keeps its own scroll target, even when the group is closed.
                         let count = messages[i..]
@@ -1306,7 +1314,7 @@ impl Workspace {
                             item = item.pb(px(8.));
                         }
                     }
-                    if i >= collapse_until || failed_activity(m) {
+                    if i >= collapse_until || failed_activity(m) || m.activity_kind.is_some() {
                         let grouped = i < commands_end;
                         if let Some(progress) = m.text.strip_prefix("Provider retry · ") {
                             // A steer is another user message in the current run.
@@ -1977,7 +1985,7 @@ impl Workspace {
                     && (interruption.is_none() || current_turn != Some(i))
                     && (stop_group
                         || matches!(last_message.role, api::Role::Assistant | api::Role::Plan))
-                    && steps.iter().any(|n| matches!(n.role, api::Role::Activity));
+                    && steps.iter().any(foldable_activity);
                 if running || show_group {
                     let mut status = row()
                         .group("turn-status")
@@ -2601,7 +2609,7 @@ impl Workspace {
             if !side
                 && !thread.conversation_locked()
                 && !rejected
-                && !thread.running
+                && !thread.has_live_provider()
                 && thread.queue.is_empty()
                 && m.steered_turn.is_none()
             {
@@ -2639,7 +2647,7 @@ impl Workspace {
                 m.text.clone(),
                 cx,
             ));
-            if !side && !thread.running {
+            if !side && !thread.has_live_provider() {
                 tools = tools.child(control(
                     "git-fork",
                     Act::Fork(thread.id, Some(m.id)),
@@ -2759,7 +2767,21 @@ impl Workspace {
             ActivityStatus::Declined => Some("Declined"),
             _ => None,
         };
-        let (glyph, label, detail) = if let Some(command) = first.strip_prefix("$ ") {
+        let (glyph, label, detail) = if message.activity_kind == Some(api::ActivityKind::Agent) {
+            ("bot", "", first)
+        } else if message.activity_kind == Some(api::ActivityKind::Background) {
+            let label = match state {
+                ActivityStatus::Pending if running => "Running in background ·",
+                ActivityStatus::Pending => "Background task stopped ·",
+                ActivityStatus::Failed => "Background task stopped or failed ·",
+                _ => "Background task finished ·",
+            };
+            (
+                "timer",
+                label,
+                first.strip_prefix("Background · ").unwrap_or(first),
+            )
+        } else if let Some(command) = first.strip_prefix("$ ") {
             let command = command
                 .split_once(" -lc ")
                 .map_or(command, |(_, cmd)| cmd.trim_matches('\''));
@@ -2843,6 +2865,7 @@ impl Workspace {
             );
         if !running
             || matches!(status, Some("Declined" | "Failed"))
+            || message.activity_kind == Some(api::ActivityKind::Background)
             || message.approval_summary.is_none()
         {
             activity = activity.child(header);
@@ -2980,6 +3003,11 @@ impl Workspace {
             });
         let offered =
             |label: &str| self.writable_host() && q.choices.iter().any(|choice| choice == label);
+        let (accept, label) = if offered("Allow for this turn") {
+            ("Allow for this turn", "Allow for this turn")
+        } else {
+            ("Allow once", "Approve")
+        };
         let mut actions = row()
             .flex_wrap()
             .gap(px(8.))
@@ -3013,16 +3041,16 @@ impl Workspace {
                         .child("Decline"),
                 )
             })
-            .when(offered("Allow once"), |s| {
+            .when(offered(accept), |s| {
                 s.child(
-                    self.primary("approve", answer("Allow once"), cx)
-                        .aria_label("Approve")
+                    self.primary("approve", answer(accept), cx)
+                        .aria_label(label)
                         .focusable()
                         .tab_stop(true)
                         .focus_visible(|s| s.shadow(self.inset_focus_ring(1.)))
                         .rounded(px(8.))
                         .px(px(10.))
-                        .child("Approve"),
+                        .child(label),
                 )
             });
         if offered("Cancel") || offered("Always allow this session") {

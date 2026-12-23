@@ -4,7 +4,7 @@
 
 An independent, unofficial Rust desktop client and local server for coding agents, based on [T3 Code](https://github.com/pingdotgg/t3code). The desktop uses GPUI Kit. The server and desktop communicate in process or over an authenticated WebSocket. Both use the same Rust engine.
 
-**This is a partial port.** It has its own storage and wire protocol. Existing T3 clients, accounts, and server databases cannot be used interchangeably with G3. See [the December desktop comparison](docs/visual-review/desktop-parity.md), [the manual review of all 672 original screenshot pairs](docs/visual-review/README.md), [coverage and verification](docs/coverage.md) and [measurements](benchmarks/README.md).
+**This is a partial port.** It has its own storage and wire protocol. Existing T3 clients, accounts, and server databases cannot be used interchangeably with G3. See [the desktop comparison](docs/visual-review/desktop-parity.md), [agent and recovery checks](docs/visual-review/agent-reliability.md), [the manual review of all 672 original screenshot pairs](docs/visual-review/README.md), [coverage and verification](docs/coverage.md) and [measurements](benchmarks/README.md).
 
 ## Start on Linux or macOS
 
@@ -66,7 +66,9 @@ The Codex model picker reads the catalog from the installed CLI. Switching to a 
 
 **Settings → Environments** opens the machine map and list. Choose **Add environment → SSH** and enter a host or OpenSSH alias. Username and SSH port are optional. First establish trust in the host key and set up key or agent authentication with OpenSSH. On connection the app can copy the matching bundled Rust server into `~/.g3code/runtime` on the destination and start it over SSH. It reuses an active compatible local server when available. The package includes servers for x86-64 Linux and Apple Silicon macOS. Linux hosts need compatible system libraries.
 
-SSH sessions stay in the same window when you close Settings. Saved SSH connections are tried again when G3 opens. **Open** switches to that machine. The sidebar shows conversations from connected machines. Select a thread to visit its host.
+SSH sessions stay in the same window when you close Settings. **Open** switches to that machine. Select a conversation in the sidebar to visit its host. G3 retries saved SSH connections at launch and reconnects after temporary interruptions. On an updated host the engine can run independently of SSH. An agent or Git job can keep working through a lost connection. When G3 reconnects it checks the workspace identity and restores pending questions.
+
+If a connection breaks during Send, check the conversation, queue and **Stash** before retrying. G3 keeps a local recovery copy of an unconfirmed message and checks the host for it. It never resends that message automatically. An older host may require an update before G3 can reconnect automatically.
 
 For a new conversation, choose a project or **No project**. Click the machine below the unsent draft or press **Cmd+Shift+H** on Mac or **Ctrl+Shift+H** on Linux. In **Run on**, choose the other host. If it lacks the repository, use **Add project** to open or clone it there. Existing attachment paths belong to their source machine. **Settings → Environments → Load balancing** can choose a compatible host for a new draft. Set a host to **Manual only** to keep it out of automatic choices.
 
@@ -94,6 +96,14 @@ Use **Ctrl+T → Side chat** for a separate conversation beside the current one.
 
 For agent questions, use the answer box and review any attachments before submitting. If you stop a run or the provider exits while you type, G3 returns ordinary unfinished answers to the draft. Pi supports interactive input, editor prompts, suggested text and timed questions. When a request expires, its buttons disappear. Choosing **Set up** for an unavailable provider opens that machine’s setup page. You can go back to the draft.
 
+Codex can ask for extra file or network access and for approval to call an MCP tool. Check the requesting agent, paths and duration before allowing access. An **Always allow this session** choice applies to the current Codex session. G3 keeps private form answers out of chat and draft recovery. The tool still receives the values you submit.
+
+Claude shows retry progress after a temporary provider error. When Claude proposes a plan, review the plan card and request changes or implementation in a later message. Saving the proposal does not authorize work.
+
+**Background** means the agent has replied and still has work running. You can send another message to Claude or Codex with the same settings. **Changes** keeps tracking edits. If a command spans several messages, a later edit appears under the turn in progress when the file changed.
+
+Use **Stop background work** in the empty composer before changing the model, permissions or plan mode. Escape interrupts a reply but leaves background work running. Changing the connected tools can also stop a command on the next message. After background work finishes or stops, you can fork or rewind the conversation. Turns that overlap background work support message rewind only. Stop cannot undo a completed action or reliably end a program that detached itself.
+
 By default, Enter steers an active Codex turn with a text follow-up. Ctrl+Enter queues it for the next turn. Settings → Chat lets you change that behavior. When an approval offers **Decline**, sending a replacement instruction declines the request and queues the new instruction first. Use Ctrl+Enter to queue without answering the approval. Check conversation history before retrying a send if the connection drops.
 
 Search for **Response streaming** in the command palette. The desktop shows completed paragraphs and fenced code blocks by default. Choose **Wait for the full response** or **Show as it arrives** to change this. The server still streams the original text, and the desktop shows the context needed for approvals.
@@ -102,7 +112,9 @@ Click a changed line in a diff or the comment icon in the file editor to add fee
 
 Click **Changes** in Thread details to review the **Current turn** while it runs or the **Latest turn** after it finishes. The comparison starts with the files as they were when the turn began. Simultaneous edits to the same checkout can appear together. Use separate worktrees for independent work. Older servers can show saved turns only.
 
-Choose **Edit from here** on a prompt to rewind the conversation and put the prompt and its attachments back in the composer. **Rewind messages only** leaves the files alone. **Rewind and restore files** can overwrite later edits to affected files. It requires write access, complete checkpoints and an isolated scratch folder or a separate Git worktree on the recorded branch. Shared folders, a project’s main checkout and older Git checkpoints without a branch support message rewind only.
+Choose **Edit from here** on a prompt to rewind the conversation and put the prompt and its attachments back in the composer. **Rewind messages only** leaves the files alone. **Rewind and restore files** can overwrite later edits to affected files. It requires write access, complete checkpoints and an isolated scratch folder or a separate Git worktree on the recorded branch. Shared folders, a project’s main checkout, turns that overlap background work and older Git checkpoints without a branch support message rewind only.
+
+When you continue after a fork or rewind, G3 can reopen Codex or Claude history through the selected point, including earlier tool results. This needs the same provider and folder, a recorded point and the original session on that machine. If G3 has to use a shortened copy of the conversation, it shows a notice. That copy leaves out past tool output and attachments.
 
 Open the source menu in **Diff** to choose an earlier **Turn**, the full branch comparison under **Changes**, **Uncommitted** edits or individual **Commits**. Use the flask button to hide or show test files. The totals still cover every file. The folder button opens the file tree.
 
@@ -124,6 +136,8 @@ In a new Git draft, click **Current checkout** to choose **New worktree**. The s
 
 In the current checkout, choosing an unused remote branch creates a local tracking branch. Typing a new name offers to create and switch to it immediately. Choosing a branch that is already checked out in another worktree opens that checkout for this draft. Right-click a branch to copy its name. Right-click the machine row in Thread details to copy the path of an existing checkout.
 
+G3 allows up to ten minutes per Git command for slow steps such as commits with hooks, pushes, clones and worktree creation. On a compatible server, **Cancel operation** in the commit dialog asks Git and its hooks to stop. Check the repository and remote before retrying. Cancellation cannot undo a commit or push that already finished.
+
 In a terminal, use **Ctrl+F** (**Cmd+F** on macOS) to search the retained scrollback. Select text, right-click and choose **Add to chat**. Open the excerpt in the composer to review the selected lines before sending. The excerpt includes the selected output. Check it for private information.
 
 **Ctrl+U** opens Usage. Press **T** for tokens, **C** for estimated costs or **L** for available provider limits. Choose a period and filter by machine or provider. Costs use provider reports, the bundled offline rates or custom model prices. Missing prices and quotas can leave totals incomplete. Estimated API costs can differ from a subscription bill.
@@ -142,7 +156,9 @@ Automatic cleanup keeps a retained conversation tied to its original worktree an
 
 Each task belongs to a thread. It can continue that conversation, start with a fresh agent session in the same thread, or create a new thread on each run. In the last mode the schedule moves to the latest thread. New schedules use Supervised permissions. The separate **Schedule current draft** command uses the draft’s current permissions and attachments. Check which agent and permission level you have chosen before scheduling.
 
-In **Settings → Maintenance**, background activity controls how often G3 checks local providers. **Keep awake while agents work** is optional and requires an OS power management service. Under **Settings → About** (or from the sidebar update button), check for updates against release manifests, verify SHA-256 digests and macOS Team-ID signatures, and apply atomic self-updates with automatic rollback if a new build fails to start. **About → View licenses** includes searchable notices for direct dependencies and bundled assets. The mobile store links there are for the original T3 Code service.
+In **Settings → Maintenance**, background activity controls how often G3 checks local providers. **Keep awake while agents work** requires an OS power management service. When enabled, a local background command such as a development server can keep the computer awake until it stops.
+
+Use **Settings → About** or the sidebar update button to check the latest release. G3 verifies the download’s SHA-256 digest and checks the signing team on macOS. For in-app updates, the installer keeps the previous build until the new desktop opens a window. If startup fails or takes more than two minutes, the installer attempts to restore the previous build. **About → View licenses** includes searchable notices for direct dependencies and bundled assets. The mobile store links there are for the original T3 Code service.
 
 Use the paperclip for file and folder paths. In a local thread, paste an image and click its thumbnail to open or annotate it. Codex receives supported local images directly. Other agents receive paths. Large text pastes can become text attachments. Open supported ZIP and audio attachments to inspect their contents or play them.
 

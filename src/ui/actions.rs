@@ -394,6 +394,7 @@ impl Workspace {
                     | A::Stop
                     | A::Stash
                     | A::Request(Request::Answer(..))
+                    | A::Request(Request::AnswerText(..))
             )
         {
             self.temporary_notice("This connection cannot change threads.".into(), cx);
@@ -1675,7 +1676,7 @@ impl Workspace {
             self.toast = Some("Wait for the delegated agents to finish or stop them first.".into());
             return;
         }
-        if thread.running || !thread.queue.is_empty() {
+        if thread.has_live_provider() || !thread.queue.is_empty() {
             self.toast = Some("Finish the current turn and queue first.".into());
             return;
         }
@@ -1871,7 +1872,7 @@ impl Workspace {
             let serial = if cmd == "/clear" {
                 if self
                     .current()
-                    .is_none_or(|t| t.unsent || t.running || !t.queue.is_empty())
+                    .is_none_or(|t| t.unsent || t.has_live_provider() || !t.queue.is_empty())
                 {
                     self.toast = Some("Finish the current conversation and queue first.".into());
                     return;

@@ -972,7 +972,7 @@ impl Workspace {
         Theme::global(cx).mode.is_dark().hash(&mut h);
         self.preferences.theme_draft_fingerprint().hash(&mut h);
         let live_tick = !self.setting_up.is_empty()
-            || self.state.threads.iter().any(|t| t.running)
+            || self.state.threads.iter().any(|t| t.has_live_provider())
             || self.consoles.iter().any(|c| c.process.is_some());
         if live_tick {
             now().hash(&mut h);
@@ -1071,6 +1071,7 @@ impl Workspace {
             t.project.hash(&mut h);
             std::mem::discriminant(&t.section).hash(&mut h);
             t.running.hash(&mut h);
+            t.background_only.hash(&mut h);
             t.unsent.hash(&mut h);
             t.side_chat.hash(&mut h);
             t.title.hash(&mut h);
@@ -1160,6 +1161,7 @@ impl Workspace {
                 t.group_order.hash(&mut h);
                 t.project.hash(&mut h);
                 t.running.hash(&mut h);
+                t.background_only.hash(&mut h);
                 t.unsent.hash(&mut h);
                 t.side_chat.hash(&mut h);
                 std::mem::discriminant(&t.section).hash(&mut h);

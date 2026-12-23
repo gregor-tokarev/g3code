@@ -368,7 +368,7 @@ impl Workspace {
             let working = |t: &Thread| {
                 t.section == Section::Active
                     && !(owner.groups_enabled() && t.can_group() && t.group.is_some())
-                    && (t.running || owner.setting_up.contains_key(&t.id))
+                    && (t.has_live_provider() || owner.setting_up.contains_key(&t.id))
                     && !owner.questions.contains_key(&t.id)
                     && !self.state.options.hide_working
                     && !self.state.options.group_by_project

@@ -265,7 +265,7 @@ impl Workspace {
                 Some("Unarchive this thread first")
             } else if active {
                 Some("Running")
-            } else if thread.running || !thread.queue.is_empty() {
+            } else if thread.has_live_provider() || !thread.queue.is_empty() {
                 Some("Finish the current turn and queue first")
             } else {
                 None

@@ -513,6 +513,7 @@ impl Workspace {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         thread.id.hash(&mut h);
         thread.running.hash(&mut h);
+        thread.background_only.hash(&mut h);
         thread.active_turn.hash(&mut h);
         self.disconnected.hash(&mut h);
         thread.side_chat.hash(&mut h);

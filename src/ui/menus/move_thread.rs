@@ -61,7 +61,7 @@ impl Workspace {
         let owner = view.as_ref().map_or(&*self, |v| v.read(cx));
         if !owner.state.threads.iter().any(|t| {
             t.id == id
-                && !t.running
+                && !t.has_live_provider()
                 && !t.unsent
                 && t.project
                     .map(|id| owner.project_group_id(id))
@@ -88,12 +88,9 @@ impl Workspace {
             return vec![];
         }
         let owner = view.as_ref().map_or(self, |v| v.read(cx));
-        let Some(t) = owner
-            .state
-            .threads
-            .iter()
-            .find(|t| t.id == id && !t.running && !t.unsent && t.section != Section::Archived)
-        else {
+        let Some(t) = owner.state.threads.iter().find(|t| {
+            t.id == id && !t.has_live_provider() && !t.unsent && t.section != Section::Archived
+        }) else {
             return vec![];
         };
         if self.move_thread.leave_missing.is_some() {

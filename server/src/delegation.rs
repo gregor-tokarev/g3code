@@ -470,6 +470,22 @@ impl Engine {
             Ok(Answer::Cancel(id)) => {
                 if let Some(control) = self.remote_delegations.get(&id) {
                     let _ = control.cancel(Some(reply));
+                } else if let Some(run) = self.runs.get(&id) {
+                    let finished = run.finished.clone();
+                    let owner = Arc::downgrade(owner);
+                    tokio::spawn(async move {
+                        let timed_out =
+                            tokio::time::timeout(Duration::from_secs(15), finished.cancelled())
+                                .await
+                                .is_err();
+                        if let Some(engine) = owner.upgrade() {
+                            let status = engine.lock().unwrap().delegation_status(id, timed_out);
+                            let _ = reply.send(status.map_err(|e| e.to_string()));
+                        }
+                    });
+                } else {
+                    let _ =
+                        reply.send(self.delegation_status(id, false).map_err(|e| e.to_string()));
                 }
             }
             Ok(Answer::Wait(id, deadline)) => {
@@ -582,6 +598,7 @@ impl Engine {
                         return Ok(Answer::Cancel(task_id));
                     }
                     self.handle(Request::Interrupt(task_id))?;
+                    return Ok(Answer::Cancel(task_id));
                 }
                 self.delegation_status(task_id, false).map(Answer::Ready)
             }
@@ -682,7 +699,18 @@ impl Engine {
             "waitTimedOut": timed_out,
         });
         task.describe(&mut status);
-        if let Some(q) = pending {
+        if task.status == DelegationStatus::Running
+            && (self.runs.get(&id).is_some_and(|r| r.stop.is_cancelled())
+                || self
+                    .remote_delegations
+                    .get(&id)
+                    .is_some_and(Control::stopping))
+        {
+            status["status"] = json!("cancelling");
+            status["next"] = json!("Stop was requested. No completion notification is expected.");
+            status["pendingApproval"] = Value::Null;
+            status["hasPendingQuestion"] = json!(false);
+        } else if let Some(q) = pending {
             status["question"] = json!(q.prompt);
             status["next"] = json!(if task.remote.is_some() {
                 "Ask the user to open this child on the linked machine to respond. End this turn and wait for the completion notification."
@@ -760,10 +788,8 @@ impl Engine {
             Some(notice.text.clone())
         } else {
             task.status = DelegationStatus::Completed;
-            // finish() already flushed every buffered delta. Read the last
-            // response in message order, independent of tool activity.
-            self.db
-                .history(t.id)?
+            // Include the final buffered delta before committing the turn.
+            self.history_sync(t.id)?
                 .into_iter()
                 .rev()
                 .find(|m| {
@@ -823,7 +849,7 @@ impl Engine {
         };
         // An earlier failure can leave a paused queue. Preserve its order and
         // keep the report available without restarting paused work.
-        if parent.running || !parent.queue.is_empty() {
+        if parent.has_live_provider() || !parent.queue.is_empty() {
             self.enqueue(parent, prompt)?;
         } else {
             self.launch_turn(parent, prompt)?;

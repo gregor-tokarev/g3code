@@ -190,7 +190,9 @@ impl Workspace {
         let Request::SubmitDraft(thread, prompt) = request else {
             return None;
         };
-        let current = self.current().filter(|t| t.id == *thread && t.running)?;
+        let current = self
+            .current()
+            .filter(|t| t.id == *thread && t.has_live_provider())?;
         Some(PendingFollowUp {
             thread: *thread,
             turn: current.active_turn?,
@@ -223,7 +225,7 @@ impl Workspace {
     }
 
     pub(super) fn resume_action(&self, thread: &api::Thread) -> Option<Edit> {
-        if thread.running
+        if thread.has_live_provider()
             || (self.status.missing && !self.status.restore_worktree)
             || self.disconnected
             || self.queue.editing(thread.id).is_some()
@@ -488,7 +490,7 @@ impl Workspace {
         self.submit_queue_edit(id, intent, window, cx);
     }
 
-    fn can_steer_queued(&self, thread: &api::Thread, prompt: &Prompt) -> bool {
+    pub(in crate::ui) fn can_steer_queued(&self, thread: &api::Thread, prompt: &Prompt) -> bool {
         thread.running
             && thread.active_turn.is_some()
             && !self.disconnected
@@ -940,6 +942,14 @@ impl Workspace {
         let blocked =
             self.disconnected || self.questions.contains_key(&id) || self.queue_saving(id);
         let mut list = col().w_full().flex_none().gap(px(12.));
+        if thread.background_only
+            && thread
+                .queue
+                .first()
+                .is_some_and(|p| p.selection != thread.selection)
+        {
+            list = list.child(muted_label("The next message uses different settings. Stop background work, then resume the queue."));
+        }
         let visible = if count > 3 && !expanded { 2 } else { count };
         let mut handles = self.queue.controls.borrow_mut();
         let mut previous = std::mem::take(&mut *handles);
@@ -1172,7 +1182,7 @@ impl Workspace {
                     );
             } else {
                 let promote = self.can_steer_queued(thread, p);
-                if !thread.running || promote {
+                if !thread.has_live_provider() || promote {
                     let title = if promote {
                         "Send into the current turn"
                     } else {

@@ -140,6 +140,7 @@ pub(super) fn changes(
         git(&["switch", "-c", &name])?;
         new_branch = Some(name);
     }
+    let previous = git(&["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
     let outcome = (|| {
         if !untracked.is_empty() {
             let mut args = vec!["add", "--intent-to-add", "--"];
@@ -153,19 +154,41 @@ pub(super) fn changes(
     if outcome.is_err() && !untracked.is_empty() {
         // Remove only untouched intent entries. Never clear content staged
         // by a hook or another user while the commit was running.
-        if let Ok(after) = status(root) {
-            let mut undo = vec!["reset", "-q", "--"];
-            undo.extend(
-                after
-                    .changes
-                    .iter()
-                    .filter(|c| c.status == " A")
-                    .filter_map(|c| c.path.to_str())
-                    .filter(|p| untracked.contains(p)),
-            );
-            if undo.len() > 3 {
-                let _ = git(&undo);
+        // Cancellation must not also cancel the narrowly scoped cleanup.
+        STOP.sync_scope(CancellationToken::new(), || {
+            if let Ok(after) = status(root) {
+                let mut undo = vec!["reset", "-q", "--"];
+                undo.extend(
+                    after
+                        .changes
+                        .iter()
+                        .filter(|c| c.status == " A")
+                        .filter_map(|c| c.path.to_str())
+                        .filter(|p| untracked.contains(p)),
+                );
+                if undo.len() > 3 {
+                    let _ = git(&undo);
+                }
             }
+        });
+    }
+    if outcome.is_err()
+        && STOP
+            .try_with(CancellationToken::is_cancelled)
+            .unwrap_or(false)
+    {
+        // A post-commit hook runs after the ref has moved. Avoid suggesting
+        // the same commit should simply be retried.
+        let current = STOP.sync_scope(CancellationToken::new(), || {
+            git(&["rev-parse", "--verify", "--quiet", "HEAD"]).ok()
+        });
+        if current != previous
+            && let Some(head) = current
+        {
+            bail!(
+                "HEAD changed to {} before cancellation finished. Check the new commit before retrying.",
+                head.trim()
+            );
         }
     }
     match (outcome, new_branch) {

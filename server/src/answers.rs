@@ -24,6 +24,7 @@ impl Engine {
         id: Id,
         text: String,
         files: Vec<StagedFile>,
+        literal: bool,
     ) -> Result<()> {
         let run = self.runs.get_mut(&thread).context("No active turn")?;
         let q = run
@@ -32,6 +33,10 @@ impl Engine {
             .filter(|q| q.id == id && q.thread == thread && q.turn == run.id)
             .context("Question no longer active")?;
         ensure!(!q.expired(), "Question has expired.");
+        ensure!(
+            !literal || q.literal_text,
+            "This question does not accept a private text reply."
+        );
         ensure!(
             q.allows_text() || q.choices.contains(&text),
             "Choose one of the offered answers."
@@ -97,7 +102,12 @@ impl Engine {
             // Private input and approvals are never copied to the transcript.
             None
         };
-        slot.send((id, answer, files.len()));
+        slot.send(provider::Reply {
+            id,
+            text: answer,
+            files: files.len(),
+            literal,
+        });
         run.pending = None;
         if let Some(m) = message {
             self.emit(Event::Message(m));

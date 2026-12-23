@@ -370,6 +370,8 @@ pub enum Section {
 pub struct TurnCheckpoint {
     #[serde(default)]
     pub can_rollback: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// A path may still exist after switching the underlying branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -580,6 +582,13 @@ pub struct Thread {
     pub unread: Option<bool>,
     pub selection: Selection,
     pub running: bool,
+    /// A reply is complete, but Claude still owns background tasks. The
+    /// composer accepts a new prompt while checkout mutations stay guarded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background_only: bool,
+    /// Persists across a handoff or crash while edits may overlap.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background_edits: bool,
     pub active_turn: Option<Id>,
     /// Keep a missing or interrupted checkpoint distinct from the preceding turn.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -590,6 +599,12 @@ pub struct Thread {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_file_rewind: Option<Id>,
     pub sessions: BTreeMap<String, String>,
+    /// Only the server can resolve this local message to a native cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_through: Option<Id>,
+    /// Claude reports the lifetime cost again on every result and resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_cost: Option<(Id, f64)>,
     /// The current provider's compact status display, keyed by extension.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_statuses: BTreeMap<String, String>,
@@ -623,6 +638,10 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub fn has_live_provider(&self) -> bool {
+        self.running || self.background_only
+    }
+
     pub fn conversation_locked(&self) -> bool {
         matches!(
             self.transfer,
@@ -787,6 +806,8 @@ impl Thread {
         self.limit_resume = None;
         self.startup_retry = None;
         self.sessions.clear();
+        self.resume_through = None;
+        self.claude_cost = None;
         self.extension_statuses.clear();
         self.agent_tasks.clear();
         self.goal = None;
@@ -902,7 +923,11 @@ impl Question {
             && self.choices.iter().all(|label| {
                 matches!(
                     label.as_str(),
-                    "Allow once" | "Decline" | "Cancel" | "Always allow this session"
+                    "Allow once"
+                        | "Allow for this turn"
+                        | "Decline"
+                        | "Cancel"
+                        | "Always allow this session"
                 )
             })
             && self.choices.iter().any(|s| s != "Cancel")
@@ -1096,8 +1121,14 @@ pub enum MachineKind {
     Unknown,
 }
 
+/// Increment only when local sockets and SSH can no longer safely share
+/// commands across releases. Additive capabilities are negotiated below.
+pub const LOCAL_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub local_protocol: u32,
     /// Stable per server data directory. Older servers cannot accept a move.
     #[serde(default)]
     pub environment_id: Id,
@@ -1125,6 +1156,8 @@ pub struct Snapshot {
     pub thread_groups: bool,
     #[serde(default)]
     pub live_turn_diff: bool,
+    #[serde(default)]
+    pub cancel_git: bool,
     #[serde(default)]
     pub pull_actions: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1482,12 +1515,21 @@ pub struct Message {
     pub approval_summary: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_status: Option<ActivityStatus>,
+    /// Long-running tasks have their own summary outside the folded tool log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_kind: Option<ActivityKind>,
     pub id: Id,
     pub thread: Id,
     pub role: Role,
     pub text: String,
     pub timestamp: i64,
     pub files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityKind {
+    Agent,
+    Background,
 }
 
 /// Older rows only stored a display prefix. Keep reading those rows while
@@ -1513,6 +1555,22 @@ impl ActivityStatus {
 }
 
 impl Message {
+    pub(crate) fn mark_interrupted(&mut self) {
+        self.activity_status = Some(ActivityStatus::Failed);
+        let label = self
+            .text
+            .strip_prefix(ActivityStatus::Pending.prefix())
+            .unwrap_or(&self.text);
+        let prefix = ActivityStatus::Failed.prefix();
+        self.text = if self.activity_kind == Some(ActivityKind::Agent) {
+            let (title, details) = label.split_at(label.find('\n').unwrap_or(label.len()));
+            let name = title.rsplit_once(" · ").map_or(title, |(name, _)| name);
+            format!("{prefix}{name} · interrupted{details}")
+        } else {
+            format!("{prefix}{label}")
+        };
+    }
+
     pub fn activity_status(&self) -> ActivityStatus {
         self.activity_status.unwrap_or_else(|| {
             use ActivityStatus::*;
@@ -1544,6 +1602,7 @@ impl Message {
             interrupted_prompt: None,
             approval_summary: None,
             activity_status: None,
+            activity_kind: None,
             html: None,
             role,
             text: text.into(),
@@ -1900,6 +1959,31 @@ pub struct LocalRef {
 }
 
 impl WorkspaceAction {
+    pub(crate) fn concurrent_read(&self) -> bool {
+        self.can_view_project() || matches!(self, Self::TurnDiff(..))
+    }
+
+    pub fn writes_git(&self) -> bool {
+        matches!(
+            self,
+            Self::Switch(_)
+                | Self::SwitchRemote(_)
+                | Self::Branch(_)
+                | Self::Commit(_)
+                | Self::CommitChanges { .. }
+                | Self::Stage(_)
+                | Self::Unstage(_)
+                | Self::Pull
+                | Self::Push
+                | Self::PushReviewed(_)
+                | Self::Publish(_)
+                | Self::Worktree(_)
+                | Self::NewPullRequest(..)
+                | Self::ChangePull { .. }
+                | Self::Init
+        )
+    }
+
     /// The device can supply a draft id, never a workspace path or a write.
     pub(crate) fn can_view_project(&self) -> bool {
         use WorkspaceAction as A;
@@ -2494,11 +2578,15 @@ pub enum Request {
     SubmitInWorktree(Id, Box<WorktreeRequest>, Prompt),
     SubmitModels(Id, Box<ModelBatch>),
     CancelWorktree(Id, Id),
+    /// Only the originating connection can cancel its outstanding command.
+    CancelGit(u64),
     Redirect(Id, Id, Prompt),
     Steer(Id, Id, String),
     SteerQueued(Id, Id, Id),
     Interrupt(Id),
     Answer(Id, Id, String),
+    /// Text typed into a private field, even when it equals a button label.
+    AnswerText(Id, Id, String),
     AnswerWithFiles {
         thread: Id,
         question: Id,
@@ -2580,6 +2668,9 @@ pub struct Question {
     pub thread: Id,
     pub prompt: String,
     pub choices: Vec<String>,
+    /// Only new servers can distinguish literal private text from a choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub literal_text: bool,
     /// Absent when a client is talking to an earlier server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<QuestionInput>,

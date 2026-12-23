@@ -23,6 +23,13 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+use tokio_util::sync::CancellationToken;
+
+// Workspace operations run synchronously on the blocking pool. Scope
+// cancellation to the request and every Git subprocess it launches.
+tokio::task_local! {
+    pub(super) static STOP: CancellationToken;
+}
 
 pub(crate) fn run(root: &Path, exe: &str, args: &[&str]) -> Result<String> {
     run_command(root, exe, args, None)?.context("Unexpected output limit")
@@ -34,7 +41,24 @@ pub(super) fn run_command(
     args: &[&str],
     limit: Option<usize>,
 ) -> Result<Option<String>> {
-    run_with_timeout(root, exe, args, limit, 120)
+    // Hooks, transfers and checkout filters can legitimately run much
+    // longer than status and other interactive reads.
+    let mut command = args;
+    while let ["-c", _, rest @ ..] = command {
+        command = rest;
+    }
+    let seconds = match (exe, command) {
+        (
+            "git",
+            [
+                "commit" | "push" | "pull" | "fetch" | "clone" | "switch" | "checkout" | "add",
+                ..,
+            ],
+        )
+        | ("git", ["worktree", "add" | "remove", ..] | ["submodule", "update", ..]) => 600,
+        _ => 120,
+    };
+    run_with_timeout(root, exe, args, limit, seconds)
 }
 
 pub(super) fn run_with_timeout(
@@ -74,6 +98,8 @@ fn execute_command(
 ) -> Result<Option<String>> {
     use tokio::io::AsyncReadExt;
 
+    let stop = STOP.try_with(Clone::clone).unwrap_or_default();
+    ensure!(!stop.is_cancelled(), "Workspace operation cancelled.");
     let mut command = tokio::process::Command::new(exe);
     clear_checkout_env(&mut command);
     if exe == "git" && matches!(args.first().copied(), Some("status" | "diff")) {
@@ -132,21 +158,40 @@ fn execute_command(
         output.stdout = bytes;
         Ok(Some(output))
     };
-    let output = tokio::runtime::Handle::current()
-        .block_on(async { tokio::time::timeout(Duration::from_secs(seconds), finished).await })
-        .map_err(|_| {
-            #[cfg(unix)]
-            if let Some(id) = group {
-                use nix::{
-                    sys::signal::{Signal, killpg},
-                    unistd::Pid,
-                };
-                let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
+    let output = tokio::runtime::Handle::current().block_on(async {
+        // Keep ownership of the future (and Child) through the grace period.
+        // Dropping wait_with_output at the first timeout invokes kill_on_drop
+        // before Git can remove its own locks.
+        tokio::pin!(finished);
+        let cancelled = tokio::select! {
+            biased;
+            output = &mut finished => return Ok(output?),
+            _ = stop.cancelled() => true,
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => false,
+        };
+        #[cfg(unix)]
+        if let Some(id) = group {
+            use nix::{
+                sys::signal::{Signal, killpg},
+                unistd::Pid,
+            };
+            let group = Pid::from_raw(id as i32);
+            let _ = killpg(group, Signal::SIGTERM);
+            let grace = if cancelled {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(5)
+            };
+            if tokio::time::timeout(grace, &mut finished).await.is_err() {
+                let _ = killpg(group, Signal::SIGKILL);
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut finished).await;
             }
-            anyhow::anyhow!(
-                "{exe} timed out after {seconds} seconds. Check the repository before retrying."
-            )
-        })??;
+        }
+        if cancelled {
+            bail!("{exe} cancelled. Check the repository before retrying.")
+        }
+        bail!("{exe} timed out after {seconds} seconds. Check the repository before retrying.")
+    })?;
     let Some(output) = output else {
         return Ok(None);
     };
@@ -863,6 +908,22 @@ struct CachedRepoEntry {
 
 static REPO_CACHE: LazyLock<Mutex<HashMap<RepoCacheKey, CachedRepoEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Concurrent status requests share the first successful refresh via the
+// normal stamp-validated cache. No global lock is held while Git is running.
+fn status_gate(cwd: &Path) -> Arc<Mutex<()>> {
+    use std::sync::Weak;
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut gates = GATES.lock().unwrap();
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(gate) = gates.get(cwd).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(cwd.to_owned(), Arc::downgrade(&gate));
+    gate
+}
 
 fn cache_lookup(
     key: &RepoCacheKey,
@@ -1912,7 +1973,49 @@ pub(super) fn create_worktree(
         dest,
         &base,
     ]) {
+        // A post-checkout hook can still be running after Git registered
+        // the new worktree. Preserve the checkout (including hook edits)
+        // and let the normal owner registration make it recoverable.
+        if path.join(".git").is_file()
+            && linked_checkout(&path).is_some_and(|(_, name)| name == branch.as_str())
+        {
+            invalidate_repo_cache(root);
+            return Ok(R::WorktreeWarning(
+                path,
+                format!(
+                    "Checkout hook did not finish. It will not rerun on the next send. {error:#}"
+                ),
+            ));
+        }
         let _ = fs::remove_dir(&path);
+        // Git may have created the ref before a cancelled checkout. Only
+        // discard an unclaimed, server-generated temporary name that is
+        // still at the exact commit we asked Git to check out.
+        if !path.exists()
+            && progress.as_ref().is_some_and(|job| {
+                job.cancelled.is_cancelled() && job.temporary_branch.as_ref() == Some(branch)
+            })
+            && matches!(base.len(), 40 | 64)
+            && base.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            STOP.sync_scope(CancellationToken::new(), || {
+                if git(&["worktree", "list", "--porcelain", "-z"]).is_ok_and(|list| {
+                    !list
+                        .split('\0')
+                        .any(|line| line.strip_prefix("branch ") == Some(&reference))
+                }) {
+                    let _ = git(&[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "update-ref",
+                        "--no-deref",
+                        "-d",
+                        &reference,
+                        &base,
+                    ]);
+                }
+            });
+        }
         return Err(error);
     }
     invalidate_repo_cache(root);
@@ -2099,6 +2202,8 @@ pub fn execute(root: &Path, home: &Path, action: A) -> Result<R> {
             Ok(R::Saved(path, hash))
         }
         A::Status => {
+            let gate = status_gate(&cwd);
+            let _refresh = gate.lock().unwrap_or_else(|e| e.into_inner());
             let key = RepoCacheKey::Status(cwd.clone());
             let cache_ctx = match cache_lookup(&key, &cwd) {
                 Some((_, _, _, Some(cached))) => return Ok(cached),

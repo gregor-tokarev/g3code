@@ -1164,6 +1164,9 @@ impl Workspace {
                 {
                     Act::Dismiss
                 } else if let Some(turn) = t.active_turn {
+                    if !self.can_steer_queued(t, queued) {
+                        return None;
+                    }
                     Act::Request(Request::SteerQueued(t.id, turn, queued.id))
                 } else {
                     Act::Request(Request::Edit(t.id, Edit::ResumeQueued(queued.id)))
@@ -1321,6 +1324,8 @@ impl Workspace {
                 let t = self.current().filter(|t| !t.unsent)?;
                 Act::Settle(t.id, t.section != Section::Settled)
             }
+            // Escape interrupts a reply. Once it has arrived, require an
+            // explicit Stop to avoid killing a server while dismissing UI.
             "thread.stop"
                 if self.current()?.running
                     && !self.side_input_focused(window, cx)

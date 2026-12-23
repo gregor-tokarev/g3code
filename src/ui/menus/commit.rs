@@ -1087,7 +1087,19 @@ impl Workspace {
             .gap(px(8.))
             .px(px(24.))
             .py(px(16.))
-            .child(action("abandon-change", "Cancel", Stop::Cancel));
+            .child(action(
+                "abandon-change",
+                if form.submitting.is_some() {
+                    if self.state.cancel_git {
+                        "Cancel operation"
+                    } else {
+                        "Close"
+                    }
+                } else {
+                    "Cancel"
+                },
+                Stop::Cancel,
+            ));
         if !generate && !form.feature {
             footer = footer.child(action(
                 "feature-commit",

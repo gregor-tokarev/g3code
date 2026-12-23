@@ -336,7 +336,7 @@ impl Workspace {
         }
         let failure = if t.limit_resume.is_some() {
             Some(("Usage limit reached", rgb(0xf6a723)))
-        } else if !t.running
+        } else if !t.has_live_provider()
             && t.last_error.unwrap_or_else(|| {
                 self.messages
                     .last()

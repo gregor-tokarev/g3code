@@ -167,6 +167,9 @@ pub(super) async fn run(session: &mut Session, auth_method: Option<&str>) -> Res
                             .into();
                     }
                     loading = false;
+                    session.interrupt = Some(
+                        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+                    );
                     if can_load {
                         session.emit(Update::Session(id.clone())).await?;
                     }

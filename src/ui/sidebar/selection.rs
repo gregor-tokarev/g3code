@@ -494,7 +494,7 @@ impl Workspace {
                 continue;
             }
             if (op == Delete
-                && (card.thread.running
+                && (card.thread.has_live_provider()
                     || owner.submissions.values().any(|s| s.0 == id)
                     || owner.rewinding.values().any(|t| *t == id)
                     || owner.drafts.contains_key(&id)))

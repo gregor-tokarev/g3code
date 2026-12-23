@@ -41,7 +41,7 @@ impl Engine {
         self.scheduling
             && t.section == Section::Active
             && !t.never_settle
-            && !t.running
+            && !t.has_live_provider()
             && !t.unsent
             && t.queue.is_empty()
             && t.tasks.is_empty()
@@ -213,7 +213,7 @@ pub(super) fn checkout(
         if !separate {
             ensure!(
                 !e.state.threads.iter().any(|t| t.cwd == path
-                    && (t.running
+                    && (t.has_live_provider()
                         || !t.queue.is_empty()
                         || t.tasks.iter().any(|job| job.next.is_some()))),
                 "A thread is using this checkout"

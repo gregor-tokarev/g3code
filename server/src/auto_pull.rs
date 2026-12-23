@@ -60,7 +60,7 @@ fn idle(e: &Engine, project: &Project) -> bool {
         && !e.busy.values().any(|path| path.starts_with(root))
         && !e.state.threads.iter().any(|t| {
             t.cwd.starts_with(root)
-                && (t.running
+                && (t.has_live_provider()
                     || !t.queue.is_empty()
                     || e.setting_up.contains_key(&t.id)
                     || !e.terminals.list(t.id).is_empty())

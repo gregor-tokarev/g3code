@@ -280,7 +280,7 @@ impl Workspace {
                         Some("Save or discard the open file on that machine first.".into());
                     return;
                 }
-                if t.running
+                if t.has_live_provider()
                     && matches!(
                         edit,
                         Edit::Organize(Section::Archived, _) | Edit::Promote(_)
