@@ -4,7 +4,7 @@
   <name>G3 Code</name>
   <summary>Manage coding projects and conversations</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-MITNC-1.0 AND MIT</project_license>
+  <project_license>MIT</project_license>
   <description>
     <p>Work with coding agents in local or remote projects. Explore files, review changes, and run commands from one desktop workspace.</p>
   </description>

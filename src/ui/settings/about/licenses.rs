@@ -18,17 +18,14 @@ static NOTICES: LazyLock<Vec<Notice>> = LazyLock::new(|| {
     // Run refresh_notices.py when a direct dependency in Cargo.lock changes.
     let mut notices: Vec<Notice> =
         serde_json::from_str(include_str!("crates.json")).expect("bundled crate notices");
-    // LICENSE holds our own terms first, then the upstream MIT license.
-    let (own, upstream) = include_str!("../../../../LICENSE")
-        .split_once("Upstream T3 Code license")
-        .expect("upstream section in LICENSE");
+    let license_text = include_str!("../../../../LICENSE");
     for (name, license, bundles, source, text) in [
         (
             "G3 Code",
-            "MITNC-1.0",
+            "MIT",
             "Desktop, Server",
             "https://github.com/gregor-tokarev/g3code",
-            own.trim_end(),
+            license_text,
         ),
         (
             "Inter",
@@ -67,7 +64,7 @@ static NOTICES: LazyLock<Vec<Notice>> = LazyLock::new(|| {
             "MIT",
             "Desktop, Server",
             "https://github.com/pingdotgg/t3code",
-            upstream.trim_start_matches(['-', '\r', '\n']),
+            license_text,
         ),
     ] {
         notices.push(Notice {
