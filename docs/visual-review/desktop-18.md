@@ -1,6 +1,6 @@
 # Desktop review through build 396
 
-The comparison uses T3 Code 0.1.15 and an independent Rust desktop in disposable Linux profiles on Sokolov. The image names below are searchable in the offline review. The paired images include intermediate builds, repeated actions and failures. A changed label, interaction or layout still counts as a difference even when both applications complete the task.
+The comparison uses T3 Code 0.1.15 and an independent Rust desktop in disposable Linux profiles on the Linux test machine. The image names below are searchable in the offline review. The paired images include intermediate builds, repeated actions and failures. A changed label, interaction or layout still counts as a difference even when both applications complete the task.
 
 ## Files, sidebar and focus
 
@@ -22,4 +22,4 @@ The comparison uses T3 Code 0.1.15 and an independent Rust desktop in disposable
 
 ## Verification limits
 
-The package uses the 514 files listed in its source manifest. The [performance comparison](../../benchmarks/README.md) uses the executable extracted from the Debian package. The file-menu review covered keyboard focus, hover and font measurement. It did not certify the entire UI. On ZRail the extracted Apple Silicon application passed ad hoc signature verification, launched and answered its status command. The welcome image came from a separate capture build with the same source. Accessibility and screen recording were unavailable. The macOS interactions and performance remain unverified.
+The package uses the 514 files listed in its source manifest. The internal performance comparison uses the executable extracted from the Debian package. The file-menu review covered keyboard focus, hover and font measurement. It did not certify the entire UI. On the macOS host the extracted Apple Silicon application passed ad hoc signature verification, launched and answered its status command. The welcome image came from a separate capture build with the same source. Accessibility and screen recording were unavailable. The macOS interactions and performance remain unverified.

@@ -27,7 +27,7 @@ We also paired two disposable G3 servers and inspected the graph, help, connecti
 | environment/match | Searching sok dims the device and gives one result in both. Field has different focus and padding. | Search field and map text need alignment. |
 | environment/match-enter | Selected machine centers correctly. Help below references a missing Labs option in T3. | Keep real server version and supported actions. |
 | environment/missing | No machine by that name and two dimmed nodes are present. Field border differs. | Same focus treatment as match. |
-| environment/ssh | Two additional credentials squeeze username and port, with different remote-link copy. | Removed both extra fields. Connected to ZRail using Host, Username and Port. |
+| environment/ssh | Two additional credentials squeeze username and port, with different remote-link copy. | Removed both extra fields. Connected to the macOS host using Host, Username and Port. |
 | environment/ssh-empty | G3 has bare red text and a narrower username. T3 has a red alert without an icon. | Added the alert, fixed tab order and port width, then removed the extra icon seen in the first follow-up. |
 | environment/ssh-picker | The focused host above the extra fields matches in location. Focus outline differs and selection previously led to a token. | Selecting a suggestion connects directly. |
 | environment/zoom | Enlarged route and offscreen nodes agree. Dotted background and glyphs vary. | Preserve interactive zoom and clipping. |

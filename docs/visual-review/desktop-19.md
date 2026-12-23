@@ -1,6 +1,6 @@
 # Desktop review through build 408
 
-I used the released T3 Code 0.1.15 and G3 on separate Linux desktops on Sokolov with disposable profiles. Search the offline comparison by the capture names below. They include earlier builds that show why a change was needed.
+I used the released T3 Code 0.1.15 and G3 on separate Linux desktops on the Linux test machine with disposable profiles. Search the offline comparison by the capture names below. They include earlier builds that show why a change was needed.
 
 ## Adding a project
 
@@ -32,4 +32,4 @@ The original 672 pairs and their follow-ups span different versions and profiles
 
 The 13 captures beginning with `b409-` show build 408 extracted from the Debian package. I repeated the desktop checks for Ctrl+P, opening the file with a line break, dismissing a menu extending outside the panel, model selection, filtering and resizing, the one-click scope dropdown, the Environments map and the Local folder browser. In the 1100 × 780 Radeon benchmark image, 182,782 pixels differ in at least one RGB channel. Of those, 4,498 differ by at least 16 levels in a channel. The search label, attachment icon and prompt still show small offsets.
 
-The [performance measurements](../../benchmarks/README.md) use the Linux executable extracted from the Debian package. Both builds used the same manifest of 514 files. On ZRail I verified the ad hoc signature of the extracted Apple Silicon application, launched it and read its status. A separate capture build rendered the welcome view at 2200 × 1452. The Mac did not grant Accessibility or screen recording access. I could not compare interactive Mac screens or time Mac input.
+The internal performance measurements use the Linux executable extracted from the Debian package. Both builds used the same manifest of 514 files. On the macOS host I verified the ad hoc signature of the extracted Apple Silicon application, launched it and read its status. A separate capture build rendered the welcome view at 2200 × 1452. The Mac did not grant Accessibility or screen recording access. I could not compare interactive Mac screens or time Mac input.

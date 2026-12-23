@@ -12,7 +12,7 @@ With wrapping disabled, Tab twice reached Copy code and the code body. I scrolle
 
 Each row records my inspection of the archived T3 and G3 images. The disposition concerns the specific control in that row. A shared control can have the same issue on several screens. The earlier G3 build in a capture can differ from the current source. Session content, provider capabilities, focus, and repository state can change independently of the screen layout.
 
-The follow-up on Sokolov covered these 73 chat and 69 panel comparisons, plus the six `models/side-*` rows counted in [Settings](settings.md). I opened the corresponding screens in the Linux desktop and saved 148 new captures in the local `target/pass4/shots` tree. They span successive release builds and isolated workspaces. They show the closest states I could reach with the installed agents and host. For example, the live Codex approval offered fewer options than the archived one. There are still visible differences.
+The follow-up on the Linux test machine covered these 73 chat and 69 panel comparisons, plus the six `models/side-*` rows counted in [Settings](settings.md). I opened the corresponding screens in the Linux desktop and saved 148 new captures in the local `target/pass4/shots` tree. They span successive release builds and isolated workspaces. They show the closest states I could reach with the installed agents and host. For example, the live Codex approval offered fewer options than the archived one. There are still visible differences.
 
 ## Conversations and drafts
 
@@ -166,7 +166,7 @@ The follow-up on Sokolov covered these 73 chat and 69 panel comparisons, plus th
 | panels/terminal-tabs | Terminal 3 is active in both. The tooltip is offset. | Hover anchor differs |
 | panels/thread-fresh | Both have the compact Initialize Git action in details. | Same call to action |
 
-## Additional live checks on Sokolov
+## Additional live checks on the Linux test machine
 
 I used the packaged desktop with an isolated profile and a copy of the sample repository. The folder picker listed docs and src. In the composer, I selected an empty directory from the @ menu with Down and Tab. In the Markdown preview I checked and unchecked Passport and read the file after each click. The marker changed on disk both times. The Cyrillic front matter and the second task were preserved. Following the notes link and opening Cargo.toml and README.md brought the latest tab into view. I also ran git status in the terminal, split it into stacked panes and selected text in the first pane.
 

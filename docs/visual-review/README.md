@@ -28,13 +28,13 @@ The [desktop review](desktop-18.md) identifies the builds and actions behind the
 
 ## Build 382 and earlier follow-ups
 
-Through build 382 the gallery included 28,299 additional paired captures from successive builds. The last 46 in that group include 40 desktop interactions in the extracted Linux package and six pairs from the [performance runs](../../benchmarks/README.md).
+Through build 382 the gallery included 28,299 additional paired captures from successive builds. The last 46 in that group include 40 desktop interactions in the extracted Linux package and six pairs from the internal performance runs.
 
 In the extracted package I opened Local folder and saw Desktop, Documents and Projects before typing. I opened Projects and compared the seven children in order. From Threads I expanded and collapsed the model list, filtered to four Sol models and clicked Environments. The map opened. The remote link and SSH forms no longer show a separate server port or token. The apps still use different pairing protocols. Cancel preserved the name and Read only selection in the invitation dialog. Closing Settings and reopening the dialog cleared them. I left without generating a link.
 
 Shift+Tab in Ctrl+P stayed in the picker. Searching for `pine *.tsv` in Ctrl+Shift+F and pressing Enter opened Forest.tsv at line 2. In the narrow layout I found a focus difference after closing that file sheet with Escape. Widening the window and pressing Tab reached Attach in T3 and the project title in G3. The selected line’s gutter shading, model list scrolling near Show less, hover hints, typography and several defaults still differ.
 
-I launched the extracted Apple Silicon app on ZRail and verified the signature and CLI. The macOS screenshot is from a capture build of the same source. The host did not grant interactive accessibility or screen recording access.
+I launched the extracted Apple Silicon app on the macOS host and verified the signature and CLI. The macOS screenshot is from a capture build of the same source. The host did not grant interactive accessibility or screen recording access.
 
 ## What the earlier review missed
 
@@ -52,7 +52,7 @@ Opening a settings page and counting its screenshot missed states reached after 
 - Exercised saved GitHub views, filters, linking an existing public pull request, its ellipsis and right-click menus, unlinking and focus return. The review did not create or change a pull request. A keyboard sequence sent “show linked” to the isolated scratch conversation before the command palette opened. The agent replied. The palette path was subsequently verified separately.
 - Approved a supervised agent command and inspected the expanded output. Declined another command with a redirect. Reopened a draft containing a side-chat reference. A parent conversation correctly recalled the answer from the referenced side chat.
 - Opened the scheduled task form, changed the model, reasoning, timing and workspace, saved a paused task and ran it manually. It created a separate worktree and received a Codex reply. Checked voice and typography settings, time zone, provider setup, license search and the Android QR dialog.
-- On ZRail, built for Apple Silicon, captured the GPUI welcome screen, verified the ad-hoc signature after extracting the distribution archive, started that application, and checked its CLI status. No interactive macOS sweep or macOS latency comparison was completed.
+- On the macOS host, built for Apple Silicon, captured the GPUI welcome screen, verified the ad-hoc signature after extracting the distribution archive, started that application, and checked its CLI status. No interactive macOS sweep or macOS latency comparison was completed.
 - Reopened the project source list from a Git URL and with the Back button. Checked Down, Ctrl+N, Ctrl+F, the Enter and Ctrl+Enter action hints, the theme swatches, and refresh labels in both GitHub inboxes.
 - Verified that provider refresh retains the prior sign-in state while checking. Opened and cancelled both updater confirmations. Edited the Advanced maintenance intervals, toggled Pause on battery and reopened the controls.
 - Picked an empty folder from the composer, toggled a Markdown task twice and checked both saves on disk. Opened the tab overflow list, selected terminal output, resized the command editor from 72 to 196 pixels and picked a commit from the submenu to open its five-file split diff.
@@ -184,7 +184,7 @@ The first drawing can take several seconds to appear. Syntax colors, fine detail
 
 ### Follow-up comparisons through build 206
 
-I returned to the [Threads model picker and Add Environment dialog](environment.md#returning-from-the-threads-model-picker). I also checked the [default branch warning and push destinations](git-summary.md#named-remotes-and-default-branch-prompts) with disposable local repositories. The [folder browser](folders.md), [chat link and selection](chat.md) and [custom model editor](threads.md) reviews include wide and compact layouts. The [Linux timing samples](../../benchmarks/README.md) measure three shortcuts on a completed conversation. They cannot establish visual or functional equivalence.
+I returned to the [Threads model picker and Add Environment dialog](environment.md#returning-from-the-threads-model-picker). I also checked the [default branch warning and push destinations](git-summary.md#named-remotes-and-default-branch-prompts) with disposable local repositories. The [folder browser](folders.md), [chat link and selection](chat.md) and [custom model editor](threads.md) reviews include wide and compact layouts. The internal Linux timing samples measure three shortcuts on a completed conversation. They cannot establish visual or functional equivalence.
 
 ### Resource warnings
 
@@ -204,13 +204,13 @@ I reopened [Threads and SSH](environment.md#combined-build-210), [the project ch
 | pressure-popup210, 18 583 360 121 | 10,383 | 2,833 |
 | GitReviewPush210, 112 277 576 226 | 56,998 | 2,807 |
 
-The [distribution measurements](../../benchmarks/README.md) use the Linux binary extracted from the package. On ZRail I captured the Apple Silicon welcome window at 2200 × 1452, verified the ad-hoc signature after extracting the archive, started the extracted application and checked status. Accessibility and Screen Recording were unavailable. This leaves the Mac controls, paired Mac screenshots and Mac performance unverified.
+The internal distribution measurements use the Linux binary extracted from the package. On the macOS host I captured the Apple Silicon welcome window at 2200 × 1452, verified the ad-hoc signature after extracting the archive, started the extracted application and checked status. Accessibility and Screen Recording were unavailable. This leaves the Mac controls, paired Mac screenshots and Mac performance unverified.
 
 ### Follow-up comparisons through build 216
 
-The offline gallery includes 14,633 additional comparisons from several builds. The 617 additions since build 210 include 131 [file link](chat.md) pairs, 170 [project and worktree settings](threads.md) pairs, 170 [diff](diff.md) pairs, 142 pairs covering [commands](search.md), [project creation](folders.md), [Git](git-summary.md) and Sharing, plus four [GPU comparison](../../benchmarks/README.md) pairs. The same-size archive includes intermediate failures and captures during transitions. A pair count does not establish a visual match.
+The offline gallery includes 14,633 additional comparisons from several builds. The 617 additions since build 210 include 131 [file link](chat.md) pairs, 170 [project and worktree settings](threads.md) pairs, 170 [diff](diff.md) pairs, 142 pairs covering [commands](search.md), [project creation](folders.md), [Git](git-summary.md) and Sharing, plus four GPU comparison pairs. The same-size archive includes intermediate failures and captures during transitions. A pair count does not establish a visual match.
 
-I used Tab and Shift+Tab on file links, checked selected Markdown on the clipboard and opened a local file. I compared inherited workspace resets and usage switches and checked expanded context around three changed lines. The detailed notes link the remaining differences to captured states. In Sharing, I typed a sample client label, pressed Tab, compared presets, scrolled and resized to 468 × 595. Build 216 still lacked keyboard indicators and the responsive pairing sheet. No invitation was submitted during this comparison. The Apple Silicon archive passed signature checks, started on ZRail and returned CLI status. A capture-enabled build rendered the welcome window. The OS did not grant screen capture or input automation.
+I used Tab and Shift+Tab on file links, checked selected Markdown on the clipboard and opened a local file. I compared inherited workspace resets and usage switches and checked expanded context around three changed lines. The detailed notes link the remaining differences to captured states. In Sharing, I typed a sample client label, pressed Tab, compared presets, scrolled and resized to 468 × 595. Build 216 still lacked keyboard indicators and the responsive pairing sheet. No invitation was submitted during this comparison. The Apple Silicon archive passed signature checks, started on the macOS host and returned CLI status. A capture-enabled build rendered the welcome window. The OS did not grant screen capture or input automation.
 
 ### Follow-up comparisons through build 249
 
@@ -219,7 +219,7 @@ The offline viewer includes 17,467 additional pairs across multiple builds, incl
 - I went from the [Threads picker](threads.md#switching-between-pointer-and-keyboard-in-the-model-list) to [Environments](environment.md#opening-from-threads-in-build-249) and opened each connection method. A separate pass covered pairing links and the compact sharing dialog.
 - I used the [panel launcher](chrome.md#following-focus-out-of-the-launcher), profile list and keyboard controls, checked the draft breadcrumb, then followed the [project picker](folders.md#from-the-draft-heading-in-build-249) to Local folder. I also checked the [commit dialog](git-summary.md) in a disposable checkout.
 - Reviewers compared [chat selections and Find](chat.md#selection-actions-above-find), [file gutters and diff comments](diff.md) and [theme contrast and focus](settings.md). The follow-ups include checks at 400 pixels wide and across the point where the selection controls wrap.
-- The Linux distribution captures include the initial draft, the reopened conversation with its sign-in warning, the state used for measurement and the end of each run. The [measurements](../../benchmarks/README.md) cover the palette, Settings and sidebar. On ZRail, the extracted ad-hoc signed Apple Silicon app started and returned status. A separate capture build produced the welcome image. I could not exercise macOS controls or capture the original Mac desktop with the OS permissions available.
+- The Linux distribution captures include the initial draft, the reopened conversation with its sign-in warning, the state used for measurement and the end of each run. The internal measurements cover the palette, Settings and sidebar. On the macOS host, the extracted ad-hoc signed Apple Silicon app started and returned status. A separate capture build produced the welcome image. I could not exercise macOS controls or capture the original Mac desktop with the OS permissions available.
 
 Remaining differences include the profile menu's stationary hover, the bottom edge of Show more, keyboard hint timing and position, the text on Sharing, and line spacing in some mixed-file diffs. The Mac image has no paired reference. The earlier 672 pairs still have differences and have not all been recaptured on build 249.
 
@@ -241,7 +241,7 @@ The table gives examples at 1300 × 780 on the two Linux desktops. Search Additi
 | DWithDetails276 | 358 368 150 136 | 2,285 | 1,958 |
 | ThirdTab277 | 470 60 280 232 | 63,929 | 1,790 |
 
-The [Linux timing and memory report](../../benchmarks/README.md) distinguishes the two builds and rendering modes. I verified the Apple Silicon package on ZRail by extracting it, checking its ad-hoc signature, starting it and requesting status. The separate capture build produced a 2200 × 1452 welcome window. I could not operate the Mac controls or collect equivalent T3 captures with the available macOS permissions.
+The internal Linux timing and memory report distinguishes the two builds and rendering modes. I verified the Apple Silicon package on the macOS host by extracting it, checking its ad-hoc signature, starting it and requesting status. The separate capture build produced a 2200 × 1452 welcome window. I could not operate the Mac controls or collect equivalent T3 captures with the available macOS permissions.
 
 ### Follow-up comparisons through build 325
 
@@ -264,7 +264,7 @@ These are 1300 × 780 Linux captures of build 325. The crop columns give left, t
 | final325-willow-after | 760 0 251 184 | 2,284 | 1,267 |
 | final325-willow-prompt | 394 305 512 170 | 10,288 | 5,690 |
 
-The Apple Silicon app passed ad-hoc signature verification after extraction on ZRail. I launched it and used the status command. A separate build from the same sources captured the 2200 × 1452 welcome screen. The host denied Accessibility and screen capture. I could not compare Mac pointer input, the original Mac window or Mac performance. See the [measurements](../../benchmarks/README.md) for the two Linux runs.
+The Apple Silicon app passed ad-hoc signature verification after extraction on the macOS host. I launched it and used the status command. A separate build from the same sources captured the 2200 × 1452 welcome screen. The host denied Accessibility and screen capture. I could not compare Mac pointer input, the original Mac window or Mac performance. Internal benchmark measurements cover the two Linux runs.
 
 ### Follow-up comparisons through build 361
 
@@ -283,13 +283,13 @@ The additional states archive includes the following follow-ups to build 325. Th
 | [Side chat](side-chat.md) | 205 | Restoring tabs, close actions, moving a conversation to the main view |
 | [Turn and title errors](turn-approval.md) | 274 | Stop during startup, Resume, dismissing and copying diagnostics, automatic fallback and manual regeneration |
 | [Packaged desktop](composer-followup.md#packaged-desktop) | 37 | Local folder, keyboard completion, Ctrl+P, the wrong focus after Shift+Tab, filtering and paging |
-| [Benchmark windows](../../benchmarks/README.md) | 15 | Nine pairs from build 357 and six from build 361, with and without GPU acceleration |
+| Benchmark windows | 15 | Nine pairs from build 357 and six from build 361, with and without GPU acceleration |
 
 Through build 361 the viewer includes 27,117 additional pairs, of which 2,576 followed build 325. I kept the failed keyboard interactions in the gallery. These include an unintended visit to Voice settings while using the file picker.
 
 The provider rejected the local requests. Those runs verify interruption, the actual retry input and the error displays. They do not establish a completed turn or approval on this build. After inspecting the failed prompts I also hid Edit from here for an immediate rejection without a checkpoint. The paired images predate that change.
 
-The Apple Silicon archive passed ad-hoc signature verification after extraction on ZRail. I launched the extracted app, ran its status command and inspected a 2200 × 1452 welcome capture from a separate build with GPUI capture enabled. The macOS window controls and pointer paths remain unverified. The [performance notes](../../benchmarks/README.md) cover the Linux packages.
+The Apple Silicon archive passed ad-hoc signature verification after extraction on the macOS host. I launched the extracted app, ran its status command and inspected a 2200 × 1452 welcome capture from a separate build with GPUI capture enabled. The macOS window controls and pointer paths remain unverified. The internal performance notes cover the Linux packages.
 
 ## Shared rendering changes
 
