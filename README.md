@@ -9,7 +9,9 @@
 https://github.com/user-attachments/assets/b7eacd78-88d0-4231-aa46-709835f2fdb7
 
 <p align="center">
-  <a href="https://github.com/gregor-tokarev/g3code/releases/latest">Download</a>
+  <a href="https://github.com/gregor-tokarev/g3code/releases/latest">Download</a> ·
+  <a href="docs/guide.md">Guide</a> ·
+  <a href="docs/coverage.md">Coverage</a>
 </p>
 
 Or install with Homebrew on macOS:

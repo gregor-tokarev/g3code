@@ -1,0 +1,63 @@
+name: Bug report
+description: Report a crash, UI glitch, or broken workflow in G3 Code
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe what went wrong and what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we trigger this?
+      placeholder: |
+        1. Open G3 Code
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: G3 Code version
+      description: Find it under Settings → About (or run `g3code --version`).
+      placeholder: "0.1.16"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system & architecture
+      options:
+        - macOS (Apple Silicon)
+        - Linux (x86_64)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install method
+      options:
+        - Homebrew cask
+        - macOS DMG / .app.zip
+        - Linux AppImage
+        - Linux .deb
+        - Linux .rpm
+        - Tarball
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: agent
+    attributes:
+      label: Agent CLI (if relevant)
+      placeholder: "Claude Code, Codex, Pi, ACP..."
